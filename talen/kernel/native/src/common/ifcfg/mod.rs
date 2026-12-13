@@ -248,27 +248,38 @@ pub(crate) use netlink_wire::RouteMessage;
 ))]
 pub(crate) use netlink_wire::RouteType;
 
+// The netlink facade below has exactly one consumer:
+// `instance::public_ipv6_provider::linux`, which itself only exists under
+// `public-ipv6-provider`. A `tun`-only build (the shipped node) turns
+// `linux-netlink` on without that feature, so these delegations are compiled but
+// unreachable there. Expected, not rot -- and the dead-code lint stays armed for
+// the rest of this module.
 #[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg_attr(not(feature = "public-ipv6-provider"), allow(dead_code))]
 pub(crate) fn list_ipv6_route_messages() -> Result<Vec<RouteMessage>, Error> {
     netlink::NetlinkIfConfiger::list_ipv6_route_messages()
 }
 
 #[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg_attr(not(feature = "public-ipv6-provider"), allow(dead_code))]
 pub(crate) fn get_interface_index(name: &str) -> Result<u32, Error> {
     netlink::NetlinkIfConfiger::get_interface_index(name)
 }
 
 #[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg_attr(not(feature = "public-ipv6-provider"), allow(dead_code))]
 pub(crate) fn add_ipv6_ndp_proxy(name: &str, address: Ipv6Addr) -> Result<(), Error> {
     netlink::NetlinkIfConfiger::add_ipv6_ndp_proxy(name, address)
 }
 
 #[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg_attr(not(feature = "public-ipv6-provider"), allow(dead_code))]
 pub(crate) fn remove_ipv6_ndp_proxy(name: &str, address: Ipv6Addr) -> Result<(), Error> {
     netlink::NetlinkIfConfiger::remove_ipv6_ndp_proxy(name, address)
 }
 
 #[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg_attr(not(feature = "public-ipv6-provider"), allow(dead_code))]
 pub(crate) fn list_ipv6_ndp_proxy(
     name: &str,
 ) -> Result<std::collections::BTreeSet<Ipv6Addr>, Error> {

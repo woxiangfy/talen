@@ -726,13 +726,29 @@ mod tests {
 
     #[test]
     fn logging_defaults_to_an_info_file_next_to_the_config() {
-        let log = run_options(&["--config", r"C:\pf\talen\config.toml"]).log;
+        // Built from components rather than a `C:\pf\talen\config.toml` literal:
+        // on a host whose separator is `/` that literal has no parent at all, so
+        // the expectation would only hold on Windows.
+        let dir = PathBuf::from("pf").join("talen");
+        let config = dir.join("config.toml");
+        let log = run_options(&["--config", config.to_str().unwrap()]).log;
         assert_eq!(log.file, LevelFilter::Info);
-        assert_eq!(log.dir, PathBuf::from(r"C:\pf\talen"));
+        assert_eq!(log.dir, dir);
         assert_eq!(log.file_name, "talen.log");
         assert_eq!(log.size_mb, DEFAULT_LOG_SIZE_MB);
         assert_eq!(log.count, DEFAULT_LOG_COUNT);
         assert_eq!(log.console, Some(LevelFilter::Info));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn logging_keeps_a_drive_absolute_config_directory() {
+        // The portable-copy layout this project ships: the drive-letter path the
+        // platform-independent test cannot express.
+        let dir = PathBuf::from(r"C:\pf\talen");
+        let config = dir.join("config.toml");
+        let log = run_options(&["--config", config.to_str().unwrap()]).log;
+        assert_eq!(log.dir, dir);
     }
 
     #[test]
