@@ -7,11 +7,11 @@
 use std::{path::Path, time::Duration};
 
 use anyhow::Context as _;
-use easytier::{
+use serde::{Deserialize, Serialize};
+use talen_native::{
     common::config::{ConfigFileControl, TomlConfig, load_toml_config_from_path},
     instance::factory::NativeInstanceManager,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::fsutil;
 

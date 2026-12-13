@@ -18,7 +18,7 @@ use boringtun::{
     },
     x25519::{PublicKey, StaticSecret},
 };
-use easytier_core::gateway::vpn_portal::{PortalClientConfig, PortalSession};
+use talen_core::gateway::vpn_portal::{PortalClientConfig, PortalSession};
 use rand::rngs::OsRng;
 use tokio::{
     sync::{Mutex, mpsc, watch},

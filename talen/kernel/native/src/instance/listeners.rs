@@ -3,10 +3,10 @@ use std::fmt::Debug;
 
 #[cfg(any(unix, feature = "faketcp"))]
 use async_trait::async_trait;
-use easytier_core::listener::{
+use talen_core::listener::{
     ExternalListenerFactory, ExternalListenerRequest, transport::AcceptedTransport,
 };
-use easytier_core::socket::SocketListener;
+use talen_core::socket::SocketListener;
 
 #[cfg(feature = "faketcp")]
 use crate::common::netns::NetNS;
@@ -185,7 +185,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_adapters_exchange_bytes_and_unlink_listener() {
-        use easytier_core::connectivity::composite::ConnectorRuntime;
+        use talen_core::connectivity::composite::ConnectorRuntime;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let directory = tempfile::tempdir().unwrap();

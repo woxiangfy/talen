@@ -1,9 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
-use easytier_core::gateway::magic_dns::{
+use talen_core::gateway::magic_dns::{
     MagicDnsRoutePublisher, MagicDnsRouteSnapshot, normalized_dns, run_magic_dns_route_publisher,
 };
-use easytier_core::instance::CorePacketPlane;
+use talen_core::instance::CorePacketPlane;
 use tokio::task::JoinSet;
 
 use crate::{

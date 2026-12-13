@@ -1,3 +1,3 @@
 pub mod standalone;
 
-pub use easytier_core::rpc::{RpcController, bidirect, client, server, service_registry};
+pub use talen_core::rpc::{RpcController, bidirect, client, server, service_registry};

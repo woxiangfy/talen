@@ -25,7 +25,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::common::error::Error;
 #[cfg(any(mobile, all(test, unix)))]
 use crate::instance::virtual_nic::VirtualNic;
-use easytier_core::{
+use talen_core::{
     packet::ZCPacket,
     tunnel::{
         Tunnel, ZCPacketSink, ZCPacketStream,
@@ -1529,7 +1529,7 @@ mod tests {
 
     use super::SharedVirtualNicFlowAddr as FlowAddr;
     use super::*;
-    use easytier_core::tunnel::{
+    use talen_core::tunnel::{
         TunnelError, ring::create_ring_tunnel_pair, wrapper::TunnelWrapper,
     };
     use futures::FutureExt;

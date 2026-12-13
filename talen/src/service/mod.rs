@@ -130,7 +130,7 @@ pub fn dispatch(variant: Variant, command: ServiceCommand) -> Result<()> {
             // Refuse before touching the service manager: a definition whose
             // configuration does not load would only crash-loop, and the SCM
             // recovery actions would give up after a few attempts.
-            easytier::common::config::load_toml_config_from_path(&install.run.config)
+            talen_native::common::config::load_toml_config_from_path(&install.run.config)
                 .with_context(|| {
                     format!(
                         "refusing to install the service: configuration {} does not load",

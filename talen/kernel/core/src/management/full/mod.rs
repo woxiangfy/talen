@@ -20,10 +20,10 @@ mod web_client;
 use std::sync::Arc;
 
 #[cfg(any(not(feature = "management"), test))]
-use easytier_proto::api::config::ConfigRpcServer;
-use easytier_proto::api::manage::WebClientServiceServer;
+use talen_proto::api::config::ConfigRpcServer;
+use talen_proto::api::manage::WebClientServiceServer;
 #[cfg(feature = "management")]
-use easytier_proto::{
+use talen_proto::{
     api::logger::{LoggerRpc, LoggerRpcServer},
     rpc_types::controller::BaseController,
 };
@@ -61,17 +61,17 @@ pub use web_client::{ConfigServerEndpoint, WebClient, WebClientConfig};
 pub use super::instance_rpc::full::call_instance_json_rpc;
 
 pub fn config_source_from_rpc(source: i32) -> Option<ConfigSource> {
-    match easytier_proto::api::manage::ConfigSource::try_from(source).ok() {
-        Some(easytier_proto::api::manage::ConfigSource::Web) => Some(ConfigSource::Web),
-        Some(easytier_proto::api::manage::ConfigSource::User) => Some(ConfigSource::User),
+    match talen_proto::api::manage::ConfigSource::try_from(source).ok() {
+        Some(talen_proto::api::manage::ConfigSource::Web) => Some(ConfigSource::Web),
+        Some(talen_proto::api::manage::ConfigSource::User) => Some(ConfigSource::User),
         _ => None,
     }
 }
 
 pub fn config_source_to_rpc(source: ConfigSource) -> i32 {
     match source {
-        ConfigSource::User => easytier_proto::api::manage::ConfigSource::User as i32,
-        ConfigSource::Web => easytier_proto::api::manage::ConfigSource::Web as i32,
+        ConfigSource::User => talen_proto::api::manage::ConfigSource::User as i32,
+        ConfigSource::Web => talen_proto::api::manage::ConfigSource::Web as i32,
     }
 }
 

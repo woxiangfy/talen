@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | 维护中（每轮清理后更新） |
-| 最近更新 | 2026-12-12 |
+| 最近更新 | 2026-12-13 |
 | 基线 | EasyTier 2.7.1 的 fork（`kernel/` 为受控拷贝） |
 | 判据 | 「能不能改」看**是否改变对外行为或协议**，不看「名字像不像别人的」 |
 
@@ -105,25 +105,28 @@ UA 改动**不涉及握手内容**，对端不会因此不认——真正会互�
 
 ## 3. 待决策
 
-### 3.0 lib 名（日志 target）— 优先级最高
+### 3.0 lib 名（日志 target）— 已完成
 
-实测证据（`tlm` 空 STUN 启动日志）：
+原实测证据（`tlm` 空 STUN 启动日志）：
 
 ```
 2026-12-12T08:23:46.974Z INFO  easytier_core::peers::acl::processor: ACL rules built: 0 inbound, 0 outbound, 0 forward
 2026-12-12T08:23:46.981Z WARN  easytier_core::connectivity::stun::collector: no STUN servers configured: ...
 ```
 
-每行日志的 target 就是 crate 名，因此 `easytier_core::` 会出现在**所有**日志行里——这是本轮清理后最显眼的残留，优先级高于 §3.1–§3.4。
+每行日志的 target 就是 crate 名，因此 `easytier_core::` 会出现在**所有**日志行里。
 
-两条路径：
+已按路径 A 执行（2026-12-13）：
 
-| 路径 | 做法 | 代价 / 风险 |
-|---|---|---|
-| A. 改 lib 名（根治） | `core/Cargo.toml`、`proto/Cargo.toml`、`native/Cargo.toml` 的 `[lib] name` 改为 `talen_core` / `talen_proto` / `talen`，并全仓替换 401 行 `use easytier_*` | 机械替换，编译器全量校验；需同跑 1000+ 单测。注意 `easytier-proto/faketcp` 这类 feature 路径用的是**包名**（连字符），与 lib 名解耦，不受影响 |
-| B. 只改展示层 | `common/log/mod.rs` 的 `format_line` / `FileSink::emit` 打印前映射前缀（`easytier_core::` → `talen::`） | 改动 10 行以内，但会造成「日志显示的名字」与「`--log-level` 过滤用的 target」不一致，排障时易踩坑。不推荐单独使用 |
+- `[lib] name`：`talen_core` / `talen_proto` / `talen_native`。native 用 `talen_native` 而非 `talen`，因为产品 crate 的 lib 名已是 `talen`，同名会在同一依赖图里冲突；
+- workspace 依赖键 `easytier` / `easytier-core` / `easytier-proto` 改为 `talen-native` / `talen-core` / `talen-proto`，成员侧（`talen`、`core`、`native`）同步，feature 路径（`talen-core/...`、`talen-proto/...`）一并更新；
+- 全仓 `easytier_core::` / `easytier_proto::` / `easytier::` → `talen_core::` / `talen_proto::` / `talen_native::`，涉及 133 个 `.rs` 文件；
+- `[[bin]] easytier-core` / `easytier-cli`、CLI 品牌文案、`easytier.flag` proto 注解、`easytier_host` WASI 模块名与协议内常量**未动**（见 §3.2），`CARGO_BIN_EXE_easytier-core` 与 `NEXTEST_BIN_EXE_easytier_core` 仍有效。
 
-判断：**A 是正确解**。它属独立一轮的机械重构，本轮不做，登记在此。
+验证：`check -p talen --all-targets --features ui`、`check -p talen-native --features cli`、`check -p talen-native --features full`、`check -p talen --no-default-features --all-targets`、`test -p talen-core --lib`（1009 passed）、`test -p talen`、`test -p talen-native --features cli --no-run`、`clippy -p talen --all-targets` 均通过；`Cargo.lock` 无变化。
+
+备选路径 B（只改展示层）不再需要：日志 target 现在直接是 `talen_core::…`，与 `RUST_LOG` 过滤值一致。
+
 
 ### 3.1 四个 git 依赖指向上游 org
 
@@ -187,16 +190,17 @@ UA 改动**不涉及握手内容**，对端不会因此不认——真正会互�
 
 ## 4. 当前品牌残留量化
 
-口径：`grep -rn -i 'easytier' talen --include=*.rs | wc -l`
+口径：`git grep -n -i easytier -- 'talen/**/*.rs'` 的匹配行数（2026-12-13 复核）。
 
 | 分类（互斥） | 行数 |
 |---|---|
-| `use easytier_*` / crate 路径 | 401 |
-| 遗留 bin 源码内、且不含上述路径（`easytier-cli.rs` 为主） | 33 |
-| 其余（标识符、注释、测试数据、§2 保留项） | 481 |
-| **合计** | **915** |
+| crate 路径（`use easytier*`、`easytier::`、`easytier_core/proto/native::`） | 410 |
+| 遗留 bin 源码内、且不含上述路径（`easytier-cli.rs` 为主） | 28 |
+| 其余（标识符、注释、测试数据、§2 保留项） | 479 |
+| **合计** | **917** |
 
-`kernel/core/src` 内已无任何第三方域名或 `easytier.cn`（仅 `config/mod.rs` 有一段说明「为什么默认值必须是空的」的注释）。
+`kernel/core/src` 内已无实际使用中的第三方域名：唯一一处 `easytier.cn` 出现在
+`config/mod.rs` 的注释里，作为「默认 STUN 必须为空」的反例。
 
 ---
 

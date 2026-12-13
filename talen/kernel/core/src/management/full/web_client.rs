@@ -5,7 +5,7 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
-use easytier_proto::{
+use talen_proto::{
     rpc_types::controller::BaseController,
     web::{
         DeviceOsInfo, GetFeatureRequest, GetFeatureResponse, HeartbeatRequest, HeartbeatResponse,
@@ -560,7 +560,7 @@ impl WebClientSession {
 
     async fn get_feature(
         &self,
-    ) -> Result<GetFeatureResponse, easytier_proto::rpc_types::error::Error> {
+    ) -> Result<GetFeatureResponse, talen_proto::rpc_types::error::Error> {
         let client = self
             .rpc
             .rpc_client()

@@ -21,4 +21,4 @@ pub mod tunnel;
 #[cfg(any(test, target_os = "wasi"))]
 pub mod wasi;
 
-pub(crate) use easytier_proto as proto;
+pub(crate) use talen_proto as proto;

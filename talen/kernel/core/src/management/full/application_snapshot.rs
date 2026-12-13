@@ -229,7 +229,7 @@ mod tests {
         ApplicationSnapshot {
             schema_version: 1,
             configs: vec![StoredConfig {
-                config: easytier_proto::api::manage::NetworkConfig {
+                config: talen_proto::api::manage::NetworkConfig {
                     instance_id: Some(uuid::Uuid::new_v4().to_string()),
                     ..Default::default()
                 },

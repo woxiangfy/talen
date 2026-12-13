@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use easytier_core::{
+use talen_core::{
     config::peers::HostRoutingPolicy,
     instance::{CoreConnectivityMode, CoreInstanceHostConfig},
     peers::credential_manager::CredentialStorage,
@@ -99,8 +99,8 @@ pub(crate) fn runtime_peer_credential_storage(
 #[cfg(test)]
 pub(crate) fn test_core_instance_config(
     global_ctx: &ArcGlobalCtx,
-) -> easytier_core::instance::CoreInstanceConfig {
-    use easytier_core::config::toml::{ConfigLoader as _, TomlConfig};
+) -> talen_core::instance::CoreInstanceConfig {
+    use talen_core::config::toml::{ConfigLoader as _, TomlConfig};
 
     let config = TomlConfig::new_from_str(&global_ctx.config.dump())
         .expect("test configuration should round-trip through TOML");
@@ -110,16 +110,16 @@ pub(crate) fn test_core_instance_config(
     let mut host = runtime_core_host_config();
     let hostname = global_ctx.get_hostname();
     host.hostname_fallback = (!hostname.is_empty()).then_some(hostname);
-    easytier_core::instance::CoreInstanceConfig::from_toml_with_host(&config, &host)
+    talen_core::instance::CoreInstanceConfig::from_toml_with_host(&config, &host)
         .expect("test configuration should normalize")
 }
 
 #[cfg(test)]
 pub(crate) fn test_runtime_instance_config(
     global_ctx: &ArcGlobalCtx,
-) -> easytier_core::config::runtime::CoreInstanceRuntimeConfig {
+) -> talen_core::config::runtime::CoreInstanceRuntimeConfig {
     let config = test_core_instance_config(global_ctx);
-    easytier_core::config::runtime::CoreInstanceRuntimeConfig {
+    talen_core::config::runtime::CoreInstanceRuntimeConfig {
         services: config.connectivity.runtime,
         peer: Arc::new(config.peer.snapshot),
     }
@@ -127,7 +127,7 @@ pub(crate) fn test_runtime_instance_config(
 
 #[cfg(test)]
 mod tests {
-    use easytier_core::{
+    use talen_core::{
         config::toml::TomlConfig,
         events::{CoreEvent, CoreEventSink},
     };
@@ -161,10 +161,10 @@ mod tests {
         let cleared = TomlConfig::new_from_str("hostname = \"\"").unwrap();
 
         let initial =
-            easytier_core::instance::CoreInstanceConfig::from_toml_with_host(&initial, &host)
+            talen_core::instance::CoreInstanceConfig::from_toml_with_host(&initial, &host)
                 .unwrap();
         let cleared =
-            easytier_core::instance::CoreInstanceConfig::from_toml_with_host(&cleared, &host)
+            talen_core::instance::CoreInstanceConfig::from_toml_with_host(&cleared, &host)
                 .unwrap();
 
         assert_eq!(
@@ -223,7 +223,7 @@ mod tests {
     #[cfg(feature = "management-rpc")]
     #[test]
     fn credential_storage_is_active_without_management_feature() {
-        use easytier_core::config::toml::ConfigLoader as _;
+        use talen_core::config::toml::ConfigLoader as _;
 
         let global_ctx = get_mock_global_ctx();
         let path = std::env::temp_dir().join(format!(

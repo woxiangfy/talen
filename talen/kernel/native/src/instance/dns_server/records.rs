@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use easytier_core::gateway::magic_dns::MagicDnsRecordSnapshot;
+use talen_core::gateway::magic_dns::MagicDnsRecordSnapshot;
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordSet, RecordType, RrKey, rdata::SOA};
 use hickory_server::{authority::ZoneType, store::in_memory::InMemoryAuthority};
 

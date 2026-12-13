@@ -8,11 +8,11 @@ use crate::management::remote_client::{ListNetworkProps, RemoteClientManager, St
 use crate::rpc::bidirect::BidirectRpcManager;
 use async_trait::async_trait;
 use dashmap::{DashMap, DashSet};
-use easytier_proto::api::config::{ConfigRpc, ConfigRpcClientFactory, VpnPortalClientPatch};
-use easytier_proto::api::logger::{LoggerRpc, LoggerRpcClientFactory, SetLoggerConfigRequest};
-use easytier_proto::api::manage::RunNetworkInstanceRequest;
-use easytier_proto::api::manage::{WebClientService, WebClientServiceClientFactory};
-use easytier_proto::rpc_types::controller::BaseController;
+use talen_proto::api::config::{ConfigRpc, ConfigRpcClientFactory, VpnPortalClientPatch};
+use talen_proto::api::logger::{LoggerRpc, LoggerRpcClientFactory, SetLoggerConfigRequest};
+use talen_proto::api::manage::RunNetworkInstanceRequest;
+use talen_proto::api::manage::{WebClientService, WebClientServiceClientFactory};
+use talen_proto::rpc_types::controller::BaseController;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -866,7 +866,7 @@ impl<H: ManagementHost> RemoteClientManager<H, ApplicationConfig, anyhow::Error>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use easytier_proto::api::manage::NetworkConfig;
+    use talen_proto::api::manage::NetworkConfig;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Default)]

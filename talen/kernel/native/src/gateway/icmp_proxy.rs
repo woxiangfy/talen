@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use easytier_core::{
+use talen_core::{
     gateway::proxy::icmp_host::{IcmpProxyHost, IcmpProxySocket, ProxyRuntimeError},
     socket::SocketContext,
 };

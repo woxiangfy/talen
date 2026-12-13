@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use easytier_core::peers::credential_manager::CredentialStorage;
+use talen_core::peers::credential_manager::CredentialStorage;
 
 struct FileCredentialStorage {
     path: PathBuf,

@@ -37,12 +37,12 @@ use crate::{
 };
 use anyhow::Context;
 use cidr::Ipv4Inet;
-use easytier_core::config::toml::ConfigLoader as _;
-use easytier_core::gateway::magic_dns::{
+use talen_core::config::toml::ConfigLoader as _;
+use talen_core::gateway::magic_dns::{
     MagicDnsQuery, MagicDnsQueryResolver, MagicDnsQueryResult, MagicDnsRecordSnapshot,
     MagicDnsRecordStore, MagicDnsResolverRegistration, MagicDnsRoute,
 };
-use easytier_core::instance::CorePacketPlane;
+use talen_core::instance::CorePacketPlane;
 use hickory_proto::op::{Edns, Header, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::LowerName;
 use hickory_proto::serialize::binary::{BinDecodable, BinEncoder};
@@ -642,7 +642,7 @@ impl MagicDnsServerInstance {
         // an invalid configuration must not win the listener and then fail or
         // tear down the shared server.
         let default_zone = zone::dns_domain(&global_ctx.config)?;
-        let configured = easytier_core::gateway::magic_dns::normalized_dns(&global_ctx.config)
+        let configured = talen_core::gateway::magic_dns::normalized_dns(&global_ctx.config)
             .context("Invalid local DNS configuration")?;
         let owner_instance_id = global_ctx.config.get_id().to_string();
         let route_store = MagicDnsRecordStore::default();
@@ -913,8 +913,8 @@ impl MagicDnsServerInstance {
 mod tests {
     use super::*;
     use crate::proto::api::instance::Route;
-    use easytier_core::config::toml::{DnsConfig, DnsZoneConfig};
-    use easytier_proto::core_config::{DnsRecordRaw, DnsRecordType};
+    use talen_core::config::toml::{DnsConfig, DnsZoneConfig};
+    use talen_proto::core_config::{DnsRecordRaw, DnsRecordType};
     use hickory_proto::{
         op::{Message, Query},
         rr::{RData, RecordType},
@@ -2027,10 +2027,10 @@ mod tests {
                 &[record("nas", DnsRecordType::A, "$INCLUDE /etc/hosts", None)],
             )]),
         ] {
-            assert!(easytier_core::gateway::magic_dns::configured_zones(Some(&dns)).is_err());
+            assert!(talen_core::gateway::magic_dns::configured_zones(Some(&dns)).is_err());
         }
         assert!(
-            easytier_core::gateway::magic_dns::configured_zones(None)
+            talen_core::gateway::magic_dns::configured_zones(None)
                 .unwrap()
                 .is_empty()
         );

@@ -10,14 +10,11 @@ categories = ["network-programming"]
 license-file = "../LICENSE"
 
 [lib]
-name = "easytier_core"
+name = "talen_core"
 # rlib only: the cdylib artifact exists upstream for FFI/wasm bindings, which
 # this repository does not build. Keeping it also trips a rustc ICE in
 # rmeta encoding on x86_64-pc-windows-gnu.
 crate-type = ["rlib"]
-
-[package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
 
 [dependencies]
 optionize.workspace = true
@@ -37,7 +34,7 @@ crossbeam-utils.workspace = true
 dashmap.workspace = true
 bon.workspace = true
 hickory-proto = { version = "0.25.2", default-features = false, features = ["text-parsing"] }
-easytier-proto = { workspace = true, features = ["core"] }
+talen-proto = { workspace = true, features = ["core"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 guarden.workspace = true
 hmac.workspace = true
@@ -100,21 +97,13 @@ aes-gcm = { version = "0.10.3", optional = true }
 chacha20poly1305 = { version = "0.10.1", optional = true }
 openssl = { version = "0.10", optional = true, features = ["vendored"] }
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-getrandom-02 = { package = "getrandom", version = "0.2.17", features = ["js"] }
-getrandom-03 = { package = "getrandom", version = "0.3.4", features = ["wasm_js"] }
-ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"], optional = true }
-rustls-pki-types = { version = "1.15.1", features = ["web"], optional = true }
-uuid = { workspace = true, features = ["js"] }
-wasm-bindgen = "0.2"
-
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { workspace = true, features = ["net"] }
 
 [features]
 default = ["aes-gcm", "endpoint-discovery", "extended-services", "management", "tcp-hole-punch"]
 aes-gcm = ["dep:aes-gcm"]
-browser-config = ["config-write", "easytier-proto/api", "easytier-proto/json-rpc"]
+browser-config = ["config-write", "talen-proto/api", "talen-proto/json-rpc"]
 chacha20 = ["dep:chacha20poly1305"]
 openssl-crypto = ["dep:openssl"]
 ring-crypto = ["dep:ring"]
@@ -129,7 +118,6 @@ endpoint-discovery = [
     "dep:hyper-util",
     "dep:ring",
     "dep:rustls",
-    "dep:rustls-pki-types",
     "dep:tokio-rustls",
     "dep:webpki-roots",
 ]
@@ -149,8 +137,8 @@ extended-services = [
     "proxy-cidr-monitor",
 ]
 web-client = ["management-rpc", "config-write"]
-management = ["web-client", "extended-services", "rich-config-errors", "easytier-proto/json-rpc"]
-management-rpc = ["easytier-proto/api"]
+management = ["web-client", "extended-services", "rich-config-errors", "talen-proto/json-rpc"]
+management-rpc = ["talen-proto/api"]
 proxy-cidr-monitor = []
 rich-config-errors = ["dep:ariadne"]
 tcp-hole-punch = []
@@ -188,12 +176,3 @@ prost-reflect.workspace = true
 
 [target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
-
-[package.metadata.cargo-machete]
-ignored = [
-    # Enable browser entropy backends for transitive rand/snow/AEAD dependencies.
-    "getrandom-02",
-    "getrandom-03",
-    # Enable browser time for rustls certificate validation.
-    "rustls-pki-types",
-]

@@ -22,7 +22,7 @@ use cidr::IpCidr;
 use clap::{
     Arg, ArgMatches, CommandFactory, FromArgMatches, Parser, builder::TypedValueParser as _,
 };
-use easytier_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
+use talen_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
 use guarden::defer;
 use prost_types::field_descriptor_proto::Type;
 use rust_i18n::t;
@@ -1271,7 +1271,7 @@ async fn run_main(
     log::init_with_default_console_targets(
         &cli.logging_options,
         true,
-        &["CORE", "easytier_core::instance::manager"],
+        &["CORE", "talen_core::instance::manager"],
     )?;
 
     let manager = Arc::new(
@@ -1835,7 +1835,7 @@ mod tests {
             cli.network_options.merge_into(&config).unwrap();
             assert_eq!(config.get_dhcp_config(), expected);
             let normalized =
-                easytier_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
+                talen_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
             assert_eq!(
                 normalized.connectivity.runtime.dhcp_ipv4,
                 expected.enabled()
@@ -1863,7 +1863,7 @@ mod tests {
             assert_eq!(config.get_dhcpv6_config(), expected);
             assert!(config.get_dhcp());
             let normalized =
-                easytier_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
+                talen_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
             assert_eq!(
                 normalized.connectivity.runtime.dhcp_ipv6,
                 expected.enabled()

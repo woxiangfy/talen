@@ -25,7 +25,7 @@ ui = ["dep:rand", "dep:toml", "dep:windows"]
 
 [dependencies]
 anyhow.workspace = true
-easytier = { workspace = true, features = [
+talen-native = { workspace = true, features = [
     "aes-gcm",
     "dhcp-ipv4",
     "icmp-proxy",

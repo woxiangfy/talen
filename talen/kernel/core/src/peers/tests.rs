@@ -1,7 +1,7 @@
 use std::{pin::Pin, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use easytier_proto::common::{Flags, SecureModeConfig};
+use talen_proto::common::{Flags, SecureModeConfig};
 use futures::{SinkExt as _, StreamExt as _};
 use hmac::Hmac;
 use sha2::Sha256;

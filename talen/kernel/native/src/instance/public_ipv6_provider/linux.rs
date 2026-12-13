@@ -14,10 +14,10 @@ use crate::common::{
 };
 use anyhow::Context;
 use cidr::{Ipv6Cidr, Ipv6Inet};
-use easytier_core::config::peers::PublicIpv6ProviderConfig;
-use easytier_core::peers::public_ipv6::is_global_routable_public_ipv6_prefix;
-use easytier_core::peers::public_ipv6::provider::PublicIpv6NdpTarget;
-use easytier_core::peers::public_ipv6::provider::{
+use talen_core::config::peers::PublicIpv6ProviderConfig;
+use talen_core::peers::public_ipv6::is_global_routable_public_ipv6_prefix;
+use talen_core::peers::public_ipv6::provider::PublicIpv6NdpTarget;
+use talen_core::peers::public_ipv6::provider::{
     PublicIpv6NdpDesired, PublicIpv6PlatformError, PublicIpv6PlatformObservation,
     PublicIpv6ProviderPlatform,
 };
@@ -1376,22 +1376,22 @@ mod tests {
         global_ctx.set_tun_device_ready(tun_if.clone());
 
         let platform = super::RuntimePublicIpv6ProviderPlatform::new(&global_ctx);
-        let runtime_config = easytier_core::config::runtime::CoreRuntimeConfigStore::new(
-            easytier_core::config::runtime::CoreRuntimeConfig {
+        let runtime_config = talen_core::config::runtime::CoreRuntimeConfigStore::new(
+            talen_core::config::runtime::CoreRuntimeConfig {
                 public_ipv6_provider: test_core_instance_config(&global_ctx)
                     .connectivity
                     .runtime
                     .public_ipv6_provider,
                 ..Default::default()
             },
-            Arc::new(easytier_core::config::peers::PeerRuntimeSnapshot::default()),
+            Arc::new(talen_core::config::peers::PeerRuntimeSnapshot::default()),
         );
-        let runtime = easytier_core::peers::public_ipv6::CorePublicIpv6Runtime::new(
+        let runtime = talen_core::peers::public_ipv6::CorePublicIpv6Runtime::new(
             runtime_config.clone(),
             global_ctx.clone(),
             global_ctx.clone(),
         );
-        let service = easytier_core::peers::public_ipv6::provider::PublicIpv6ProviderService::new(
+        let service = talen_core::peers::public_ipv6::provider::PublicIpv6ProviderService::new(
             platform,
             runtime_config,
             runtime,
@@ -1473,22 +1473,22 @@ mod tests {
         global_ctx.set_tun_device_ready(tun_if);
 
         let platform = super::RuntimePublicIpv6ProviderPlatform::new(&global_ctx);
-        let runtime_config = easytier_core::config::runtime::CoreRuntimeConfigStore::new(
-            easytier_core::config::runtime::CoreRuntimeConfig {
+        let runtime_config = talen_core::config::runtime::CoreRuntimeConfigStore::new(
+            talen_core::config::runtime::CoreRuntimeConfig {
                 public_ipv6_provider: test_core_instance_config(&global_ctx)
                     .connectivity
                     .runtime
                     .public_ipv6_provider,
                 ..Default::default()
             },
-            Arc::new(easytier_core::config::peers::PeerRuntimeSnapshot::default()),
+            Arc::new(talen_core::config::peers::PeerRuntimeSnapshot::default()),
         );
-        let runtime = easytier_core::peers::public_ipv6::CorePublicIpv6Runtime::new(
+        let runtime = talen_core::peers::public_ipv6::CorePublicIpv6Runtime::new(
             runtime_config.clone(),
             global_ctx.clone(),
             global_ctx.clone(),
         );
-        let service = easytier_core::peers::public_ipv6::provider::PublicIpv6ProviderService::new(
+        let service = talen_core::peers::public_ipv6::provider::PublicIpv6ProviderService::new(
             platform,
             runtime_config,
             runtime,

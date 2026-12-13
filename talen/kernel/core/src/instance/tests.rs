@@ -724,7 +724,7 @@ mod portable_runtime {
             management::InstanceManagementRpc,
         };
         use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-        use easytier_proto::{
+        use talen_proto::{
             api::config::{ConfigRpc, GetConfigRequest, InstanceConfigPatch, PatchConfigRequest},
             api::instance::{
                 PeerManageRpc, ShowNodeInfoRequest,
@@ -775,7 +775,7 @@ network_secret = "network-secret"
             .show_node_info(
                 BaseController::default(),
                 ShowNodeInfoRequest {
-                    instance: Some(easytier_proto::api::instance::InstanceIdentifier {
+                    instance: Some(talen_proto::api::instance::InstanceIdentifier {
                         selector: Some(Selector::InstanceSelector(InstanceSelector {
                             name: Some("managed-by-name".to_owned()),
                         })),
@@ -789,7 +789,7 @@ network_secret = "network-secret"
         assert_eq!(node.hostname, "core-owned-config");
         assert!(node.config.contains("instance_name = \"managed-by-name\""));
 
-        let selector = || easytier_proto::api::instance::InstanceIdentifier {
+        let selector = || talen_proto::api::instance::InstanceIdentifier {
             selector: Some(Selector::InstanceSelector(InstanceSelector {
                 name: Some("managed-by-name".to_owned()),
             })),
@@ -799,7 +799,7 @@ network_secret = "network-secret"
             PatchConfigRequest {
                 patch: Some(InstanceConfigPatch {
                     hostname: Some("patched-in-core".to_owned()),
-                    dns: Some(easytier_proto::core_config::DnsConfigRaw {
+                    dns: Some(talen_proto::core_config::DnsConfigRaw {
                         domain: Some("saved.test".to_owned()),
                         ..Default::default()
                     }),
@@ -881,7 +881,7 @@ network_secret = "network-secret"
 
         let error = crate::management::apply_config_patch(
             &instance,
-            easytier_proto::api::config::InstanceConfigPatch {
+            talen_proto::api::config::InstanceConfigPatch {
                 hostname: Some("too-early".to_owned()),
                 ..Default::default()
             },
@@ -896,7 +896,7 @@ network_secret = "network-secret"
     #[cfg(feature = "management")]
     #[tokio::test]
     async fn manual_route_patch_preserves_empty_mode_without_restart() {
-        use easytier_proto::api::config::{ConfigPatchAction, InstanceConfigPatch, RoutePatch};
+        use talen_proto::api::config::{ConfigPatchAction, InstanceConfigPatch, RoutePatch};
 
         let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
         let config = TomlConfig::new_from_str(
@@ -979,7 +979,7 @@ network_secret = "network-secret"
     #[tokio::test]
     async fn managed_credential_patch_is_durable_atomic_and_does_not_restart() {
         use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-        use easytier_proto::api::{
+        use talen_proto::api::{
             config::InstanceConfigPatch,
             manage::{ManagedCredentialConfig, ManagedCredentialSet},
         };
@@ -1073,7 +1073,7 @@ source = "web"
     #[cfg(feature = "management")]
     #[tokio::test]
     async fn ordinary_config_patch_is_durable_before_commit() {
-        use easytier_proto::api::config::InstanceConfigPatch;
+        use talen_proto::api::config::InstanceConfigPatch;
 
         let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
         let config = TomlConfig::new_from_str(
@@ -1095,7 +1095,7 @@ source = "web"
         instance.start().await.unwrap();
         let patch = InstanceConfigPatch {
             hostname: Some("after".to_owned()),
-            dns: Some(easytier_proto::core_config::DnsConfigRaw {
+            dns: Some(talen_proto::core_config::DnsConfigRaw {
                 domain: Some("saved.test".to_owned()),
                 ..Default::default()
             }),
@@ -1140,7 +1140,7 @@ source = "web"
     #[cfg(all(feature = "management", feature = "vpn-portal"))]
     #[tokio::test]
     async fn portal_client_patch_restores_durable_state_after_failures() {
-        use easytier_proto::api::{
+        use talen_proto::api::{
             config::{ConfigPatchAction, InstanceConfigPatch, VpnPortalClientPatch},
             manage::VpnPortalClientConfig,
         };
@@ -1275,7 +1275,7 @@ source = "web"
     #[cfg(all(feature = "management", not(feature = "proxy-smoltcp-stack")))]
     #[tokio::test]
     async fn unavailable_gateway_patch_does_not_commit_shared_toml() {
-        use easytier_proto::{
+        use talen_proto::{
             api::config::{ConfigPatchAction, InstanceConfigPatch, PortForwardPatch},
             common::{PortForwardConfigPb, SocketType},
         };
@@ -1346,7 +1346,7 @@ source = "web"
     #[cfg(all(feature = "management", feature = "vpn-portal"))]
     #[tokio::test]
     async fn rejected_portal_address_patch_does_not_commit_shared_toml() {
-        use easytier_proto::api::config::InstanceConfigPatch;
+        use talen_proto::api::config::InstanceConfigPatch;
 
         let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
         let instance = CoreInstance::from_toml(
@@ -1412,7 +1412,7 @@ virtual_ip = "10.82.0.2/24"
     #[cfg(feature = "web-client")]
     #[tokio::test]
     async fn ignored_gateway_patch_remains_in_toml_config() {
-        use easytier_proto::{
+        use talen_proto::{
             api::config::{ConfigPatchAction, InstanceConfigPatch, PortForwardPatch, UrlPatch},
             common::{PortForwardConfigPb, SocketType},
         };
@@ -1834,7 +1834,7 @@ virtual_ip = "10.82.0.2/24"
                 InstanceMutationHooks, ProcessManagementRpc,
             },
         };
-        use easytier_proto::{
+        use talen_proto::{
             api::manage::{DeleteNetworkInstanceRequest, WebClientService},
             rpc_types::controller::BaseController,
         };
@@ -2009,7 +2009,7 @@ virtual_ip = "10.82.0.2/24"
             },
             rpc::service_registry::ServiceRegistry,
         };
-        use easytier_proto::{
+        use talen_proto::{
             api::manage::{
                 DeleteNetworkInstanceRequest, ListNetworkInstanceRequest, NetworkConfig,
                 NetworkingMethod, RunNetworkInstanceRequest, WebClientService,
@@ -2125,7 +2125,7 @@ virtual_ip = "10.82.0.2/24"
             instance::manager::InstanceFactory,
             management::{InstanceManager, ProcessManagementRpc, UnsupportedConfigFileStorage},
         };
-        use easytier_proto::{
+        use talen_proto::{
             api::manage::{CollectNetworkInfoRequest, WebClientService},
             rpc_types::controller::BaseController,
         };
@@ -2430,7 +2430,7 @@ virtual_ip = "10.82.0.2/24"
                 InstanceMutationHooks, ProcessManagementRpc,
             },
         };
-        use easytier_proto::{
+        use talen_proto::{
             api::manage::{
                 NetworkConfig, NetworkingMethod, RunNetworkInstanceRequest, WebClientService,
             },
@@ -3003,7 +3003,7 @@ virtual_ip = "10.82.0.2/24"
     #[cfg(all(feature = "management", feature = "proxy-smoltcp-stack"))]
     mod port_forward_reload {
         use super::*;
-        use easytier_proto::api::config::{
+        use talen_proto::api::config::{
             ConfigPatchAction, InstanceConfigPatch, PortForwardPatch,
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

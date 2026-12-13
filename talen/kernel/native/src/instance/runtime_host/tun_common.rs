@@ -1,8 +1,8 @@
 use std::sync::{Arc, OnceLock};
 
 #[cfg(not(mobile))]
-use easytier_core::instance::CorePacketPlane;
-use easytier_core::{gateway::dhcp::DhcpAddresses, host::packet::HostPacketReceiver};
+use talen_core::instance::CorePacketPlane;
+use talen_core::{gateway::dhcp::DhcpAddresses, host::packet::HostPacketReceiver};
 #[cfg(not(mobile))]
 use futures::FutureExt as _;
 #[cfg(not(mobile))]
@@ -195,7 +195,7 @@ impl NativeDhcpHost {
 
 #[cfg(test)]
 mod tests {
-    use easytier_core::{config::toml::TomlConfig, process_runtime::CoreProcessRuntime};
+    use talen_core::{config::toml::TomlConfig, process_runtime::CoreProcessRuntime};
 
     use super::*;
     use crate::{common::global_ctx::GlobalCtxEvent, instance::test_instance::TestInstance};

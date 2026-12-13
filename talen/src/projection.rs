@@ -6,9 +6,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use easytier::instance::factory::NativeInstanceManager;
-use easytier::proto::core_peer::peer::Route;
 use serde::{Deserialize, Serialize};
+use talen_native::instance::factory::NativeInstanceManager;
+use talen_native::proto::core_peer::peer::Route;
 
 /// The peer set is the union of two tables: the route table lists everyone the
 /// node can reach, the connection table lists everyone it holds a socket to.
@@ -339,7 +339,7 @@ pub(crate) async fn collect_peer_rows(manager: &NativeInstanceManager) -> Vec<Pe
     out
 }
 
-fn ipv4_cidr(route: &easytier::proto::core_peer::peer::Route) -> Option<String> {
+fn ipv4_cidr(route: &talen_native::proto::core_peer::peer::Route) -> Option<String> {
     route.ipv4_addr.as_ref().and_then(|inet| {
         inet.address.as_ref().map(|address| {
             format!(
@@ -593,18 +593,18 @@ mod tests {
     #[test]
     fn public_servers_sort_first_then_by_address() {
         let mut public = route(1, 1, 1);
-        public.ipv4_addr = Some(easytier::proto::common::Ipv4Inet {
-            address: Some(easytier::proto::common::Ipv4Addr { addr: 0x0a00_0002 }),
+        public.ipv4_addr = Some(talen_native::proto::common::Ipv4Inet {
+            address: Some(talen_native::proto::common::Ipv4Addr { addr: 0x0a00_0002 }),
             network_length: 24,
         });
-        public.feature_flag = Some(easytier::proto::common::PeerFeatureFlag {
+        public.feature_flag = Some(talen_native::proto::common::PeerFeatureFlag {
             is_public_server: true,
             ..Default::default()
         });
 
         let mut plain = route(2, 2, 1);
-        plain.ipv4_addr = Some(easytier::proto::common::Ipv4Inet {
-            address: Some(easytier::proto::common::Ipv4Addr { addr: 0x0a00_0001 }),
+        plain.ipv4_addr = Some(talen_native::proto::common::Ipv4Inet {
+            address: Some(talen_native::proto::common::Ipv4Addr { addr: 0x0a00_0001 }),
             network_length: 24,
         });
 

@@ -1,9 +1,9 @@
-pub(crate) use easytier_core::gateway::magic_dns::{dns_domain, parse_origin};
+pub(crate) use talen_core::gateway::magic_dns::{dns_domain, parse_origin};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use easytier_core::config::toml::TomlConfigLoader;
+    use talen_core::config::toml::TomlConfigLoader;
     #[test]
     fn dns_domain_prefers_dns_domain_and_falls_back_to_legacy_flag() {
         let loader = TomlConfigLoader::new_from_str("").unwrap();

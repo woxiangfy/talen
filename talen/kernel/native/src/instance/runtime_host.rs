@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 #[cfg(feature = "web-client")]
-use easytier_core::config::runtime::CoreInstanceRuntimeConfig;
-use easytier_core::{
+use talen_core::config::runtime::CoreInstanceRuntimeConfig;
+use talen_core::{
     gateway::dhcp::DhcpHost, host::packet::HostPacketReceiver, instance::CorePacketPlane,
 };
 use tokio::sync::Mutex;
@@ -209,7 +209,7 @@ mod tests {
 
     #[cfg(feature = "web-client")]
     fn runtime_config(config: &TomlConfig) -> CoreInstanceRuntimeConfig {
-        let normalized = easytier_core::instance::CoreInstanceConfig::from_toml(config).unwrap();
+        let normalized = talen_core::instance::CoreInstanceConfig::from_toml(config).unwrap();
         CoreInstanceRuntimeConfig {
             services: normalized.connectivity.runtime,
             peer: Arc::new(normalized.peer.snapshot),
@@ -233,7 +233,7 @@ mod tests {
     #[cfg(feature = "web-client")]
     #[test]
     fn runtime_host_synchronizes_normalized_config_without_management() {
-        use easytier_core::{config::toml::ConfigLoader as _, instance::InstanceRuntimeHost as _};
+        use talen_core::{config::toml::ConfigLoader as _, instance::InstanceRuntimeHost as _};
 
         let config = TomlConfig::default();
         config.set_hostname(Some("before".to_owned()));
@@ -277,7 +277,7 @@ mod tests {
     #[cfg(feature = "web-client")]
     #[test]
     fn runtime_host_preserves_dhcp_ipv4_during_config_synchronization() {
-        use easytier_core::{config::toml::ConfigLoader as _, instance::InstanceRuntimeHost as _};
+        use talen_core::{config::toml::ConfigLoader as _, instance::InstanceRuntimeHost as _};
 
         let config = TomlConfig::default();
         config.set_dhcp(true);

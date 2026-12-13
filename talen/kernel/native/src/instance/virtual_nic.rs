@@ -14,7 +14,7 @@ use crate::common::{
     netns::NetNS,
 };
 
-use easytier_core::{
+use talen_core::{
     host::packet::{HostPacket, HostPacketReceiver},
     instance::CorePacketPlane,
     packet::{TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
@@ -1079,11 +1079,11 @@ impl NicCtx {
         let flags = global_ctx.get_flags();
         let mut mtu = flags.mtu;
         if flags.enable_encryption {
-            mtu -= easytier_core::packet::StandardAeadTail::SIZE as u32;
+            mtu -= talen_core::packet::StandardAeadTail::SIZE as u32;
         }
         if flags.enable_udp_fec {
             mtu = mtu
-                .checked_sub(easytier_core::packet::FEC_MAX_OVERHEAD as u32)
+                .checked_sub(talen_core::packet::FEC_MAX_OVERHEAD as u32)
                 .expect("UDP FEC MTU was validated when normalizing the instance config");
         }
 
@@ -1807,7 +1807,7 @@ mod tests {
             },
             instance::test_instance::TestInstance,
         };
-        use easytier_core::process_runtime::CoreProcessRuntime;
+        use talen_core::process_runtime::CoreProcessRuntime;
 
         let process = CoreProcessRuntime::new();
         let registry = TestInstance::new_shared_virtual_nic_registry();
@@ -1900,7 +1900,7 @@ mod tests {
     async fn mobile_configuration_registers_ipv6_and_tracks_public_updates() {
         use std::{net::UdpSocket, process::Command, sync::Arc, time::Duration};
 
-        use easytier_core::{
+        use talen_core::{
             host::packet::{HostPacket, HostPacketChannelSink, HostPacketReceiver},
             process_runtime::CoreProcessRuntime,
         };

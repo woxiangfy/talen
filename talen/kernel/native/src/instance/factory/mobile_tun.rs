@@ -8,7 +8,7 @@ use crate::instance::shared_virtual_nic::{
     SharedIfConfig, SharedIfConfigClaims, SharedIfConfigConflict, SharedIpv4Route,
 };
 #[cfg(mobile)]
-use easytier_core::instance::CoreInstanceState;
+use talen_core::instance::CoreInstanceState;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct MobileTunConfig {

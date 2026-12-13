@@ -1,6 +1,6 @@
 use std::{net::Ipv4Addr, process::Command, sync::Arc, time::Duration};
 
-use easytier_core::{config::PeerId, process_runtime::CoreProcessRuntime};
+use talen_core::{config::PeerId, process_runtime::CoreProcessRuntime};
 
 use super::{
     InstanceTestExt as _, create_netns, del_netns, drop_insts, network::TestNetwork, ping_test,
@@ -124,7 +124,7 @@ async fn wait_tun_ready(instance: &Instance, expected: &str) {
 }
 
 fn proxy_route_exists(
-    routes: &[easytier_proto::core_peer::peer::Route],
+    routes: &[talen_proto::core_peer::peer::Route],
     peer_id: PeerId,
     proxy_cidr: &str,
 ) -> bool {
@@ -376,7 +376,7 @@ async fn failed_claim_update_closes_all_members_and_allows_recreation() {
 #[serial_test::serial]
 async fn shared_tun_survives_creator_executor_shutdown() {
     use crate::instance::factory::native_instance_manager_with_runtime;
-    use easytier_core::instance::manager::ConfigFileControl;
+    use talen_core::instance::manager::ConfigFileControl;
 
     let local_ns = TestNetnsGuard::new(short_name("sve"), "10.234.1.2/24", "fd44::2/64");
     let peer_ns = TestNetnsGuard::new(short_name("svp"), "10.234.2.2/24", "fd45::2/64");
@@ -612,7 +612,7 @@ async fn same_namespace_members_share_tun_across_independent_networks(#[case] dh
         "10.144.250.1/24",
     );
     if dhcpv6 {
-        first_config.set_dhcpv6_config(easytier_core::config::DhcpConfig::Cidr(
+        first_config.set_dhcpv6_config(talen_core::config::DhcpConfig::Cidr(
             "fd42:a::/64".parse().unwrap(),
         ));
     }
@@ -626,7 +626,7 @@ async fn same_namespace_members_share_tun_across_independent_networks(#[case] dh
         "10.144.251.1/24",
     );
     if dhcpv6 {
-        second_config.set_dhcpv6_config(easytier_core::config::DhcpConfig::Cidr(
+        second_config.set_dhcpv6_config(talen_core::config::DhcpConfig::Cidr(
             "fd42:b::/64".parse().unwrap(),
         ));
     }

@@ -34,9 +34,6 @@ dashmap = "6.2.1"
 delegate = "0.13.5"
 derive_more = { version = "2.1.1", features = ["full"] }
 educe = "0.8.1"
-easytier = { package = "talen-native", version = "2.7.1", path = "talen/kernel/native", default-features = false }
-easytier-core = { package = "talen-core", version = "2.7.1", path = "talen/kernel/core", default-features = false }
-easytier-proto = { package = "talen-proto", version = "2.7.1", path = "talen/kernel/proto", default-features = false }
 futures = { version = "0.3", default-features = false }
 gethostname = "1.1"
 guarden = "0.3"
@@ -82,6 +79,9 @@ smoltcp = { version = "0.14.0", default-features = false }
 strum = "0.28.0"
 stun_codec = "0.4.0"
 sys-locale = "0.3"
+talen-core = { version = "2.7.1", path = "talen/kernel/core", default-features = false }
+talen-native = { version = "2.7.1", path = "talen/kernel/native", default-features = false }
+talen-proto = { version = "2.7.1", path = "talen/kernel/proto", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0"
 tokio = { version = "1.53", default-features = false }
@@ -92,7 +92,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false }
 url = "2.5"
 uuid = "1.26.1"
-winapi = "0.3.9"
 windows = "0.62"
 windows-service = "0.8.1"
 windows-sys = "0.61"

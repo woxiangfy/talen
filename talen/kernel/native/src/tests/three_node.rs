@@ -9,7 +9,7 @@ use std::{
 
 #[cfg(feature = "wireguard")]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use easytier_core::{
+use talen_core::{
     connectivity::protocol::raw::TunnelDialer,
     foundation::stats::{LabelSet, LabelType, MetricName, MetricSnapshot},
     process_runtime::CoreProcessRuntime,
@@ -83,7 +83,7 @@ fn core_udp_dialer(url: url::Url) -> impl TunnelDialer {
 
 async fn reload_instance_acl(inst: &Instance, acl: Option<&crate::proto::acl::Acl>) {
     let mut config = test_runtime_instance_config(&inst.get_global_ctx());
-    config.services.acl = easytier_core::config::peers::AclRuleConfig {
+    config.services.acl = talen_core::config::peers::AclRuleConfig {
         acl: acl.cloned(),
         ..Default::default()
     };
@@ -109,9 +109,9 @@ use crate::{
 };
 
 #[cfg(feature = "wireguard")]
-use easytier_core::gateway::vpn_portal::PortalClientState;
+use talen_core::gateway::vpn_portal::PortalClientState;
 #[cfg(feature = "wireguard")]
-use easytier_proto::api::{
+use talen_proto::api::{
     config::{ConfigPatchAction, InstanceConfigPatch, VpnPortalClientPatch},
     manage::VpnPortalClientConfig as VpnPortalClientConfigPb,
 };
@@ -2571,7 +2571,7 @@ pub async fn wireguard_vpn_portal_dynamic_clients() {
     .await;
 
     // 不重启实例，通过配置补丁动态添加第二个客户端
-    easytier_core::management::apply_config_patch(
+    talen_core::management::apply_config_patch(
         &core,
         InstanceConfigPatch {
             vpn_portal_clients: vec![VpnPortalClientPatch {
@@ -2601,7 +2601,7 @@ pub async fn wireguard_vpn_portal_dynamic_clients() {
     );
 
     // 拒绝的补丁不能污染共享 TOML 模型：重复添加 client-b 必须整体失败
-    let error = easytier_core::management::apply_config_patch(
+    let error = talen_core::management::apply_config_patch(
         &core,
         InstanceConfigPatch {
             vpn_portal_clients: vec![VpnPortalClientPatch {
@@ -2664,7 +2664,7 @@ pub async fn wireguard_vpn_portal_dynamic_clients() {
     .await;
 
     // 动态移除 client-a：其会话被拆除，client-b 保持在线
-    easytier_core::management::apply_config_patch(
+    talen_core::management::apply_config_patch(
         &core,
         InstanceConfigPatch {
             vpn_portal_clients: vec![VpnPortalClientPatch {
@@ -2887,7 +2887,7 @@ pub async fn foreign_network_functional_cluster() {
 async fn foreign_network_advertises_listeners_for_direct_connect(
     #[values("tcp", "udp")] protocol: &str,
 ) {
-    use easytier_proto::{
+    use talen_proto::{
         peer_rpc::{DirectConnectorRpc, DirectConnectorRpcClientFactory, GetIpListRequest},
         rpc_types::controller::BaseController,
     };
@@ -3555,26 +3555,26 @@ async fn assert_peer_admission_blocked(inst: &Instance, url: url::Url) {
     let core = inst.get_core_instance();
     let connect = async {
         let connected = match url.scheme() {
-            "tcp" => easytier_core::connectivity::transport::ConnectedTransport::Tcp(
-                easytier_core::socket::tcp::VirtualTcpSocketFactory::connect_tcp(
+            "tcp" => talen_core::connectivity::transport::ConnectedTransport::Tcp(
+                talen_core::socket::tcp::VirtualTcpSocketFactory::connect_tcp(
                     host.as_ref(),
-                    easytier_core::socket::tcp::TcpConnectOptions::direct_connect(target),
+                    talen_core::socket::tcp::TcpConnectOptions::direct_connect(target),
                 )
                 .await?,
             ),
-            "udp" => easytier_core::connectivity::transport::ConnectedTransport::Udp(
-                easytier_core::connectivity::transport::connect_udp(
+            "udp" => talen_core::connectivity::transport::ConnectedTransport::Udp(
+                talen_core::connectivity::transport::connect_udp(
                     host,
                     target,
                     Vec::new(),
-                    easytier_core::socket::udp::UdpBindOptions::direct_connect(),
-                    easytier_core::connectivity::transport::UdpSessionMode::EasyTierMux,
+                    talen_core::socket::udp::UdpBindOptions::direct_connect(),
+                    talen_core::connectivity::transport::UdpSessionMode::EasyTierMux,
                 )
                 .await?,
             ),
             scheme => panic!("unsupported test scheme: {scheme}"),
         };
-        let tunnel = easytier_core::connectivity::protocol::ClientProtocolUpgrader::upgrade_client(
+        let tunnel = talen_core::connectivity::protocol::ClientProtocolUpgrader::upgrade_client(
             protocol.as_ref(),
             connected,
             url,
@@ -5628,7 +5628,7 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
             }
             cfg.set_ipv6(None);
             cfg.set_dhcp(dhcp_ipv4);
-            cfg.set_dhcpv6_config(easytier_core::config::DhcpConfig::Cidr(
+            cfg.set_dhcpv6_config(talen_core::config::DhcpConfig::Cidr(
                 "fd42:1234::/64".parse().unwrap(),
             ));
             cfg
@@ -5704,7 +5704,7 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
     )
     .await;
     for (index, inst) in insts.iter().enumerate() {
-        let info = easytier_core::management::network_instance_running_info(
+        let info = talen_core::management::network_instance_running_info(
             inst.get_core_instance().as_ref(),
         )
         .await
@@ -5713,9 +5713,9 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
             info.my_node_info.unwrap().virtual_ipv6,
             Some(addresses[index].into())
         );
-        easytier_core::management::apply_config_patch(
+        talen_core::management::apply_config_patch(
             &inst.get_core_instance(),
-            easytier_proto::api::config::InstanceConfigPatch {
+            talen_proto::api::config::InstanceConfigPatch {
                 ipv6: Some("fd55::1/64".parse::<cidr::Ipv6Inet>().unwrap().into()),
                 ..Default::default()
             },

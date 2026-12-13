@@ -4,7 +4,7 @@
 
 use crate::proto::common::TunnelInfo;
 use anyhow::Context;
-use easytier_core::{
+use talen_core::{
     connectivity::{
         protocol::{ServerProtocolAdmission, ServerTunnelAcceptor},
         transport::ConnectedUdpSession,
@@ -664,7 +664,7 @@ impl ServerTunnelAcceptor for QuicAcceptedSession {
 mod tests {
     use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-    use easytier_core::{
+    use talen_core::{
         connectivity::{
             protocol::ServerProtocolAdmissionController,
             transport::{UdpSessionMode, connect_udp},

@@ -13,7 +13,7 @@ use std::{collections::HashMap, fmt, net::SocketAddr, time::Duration};
 use std::net::IpAddr;
 
 use bytes::Bytes;
-use easytier_core::socket::{
+use talen_core::socket::{
     tcp::TcpConnectOptions,
     udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
 };

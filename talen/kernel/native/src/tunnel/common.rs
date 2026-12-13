@@ -2,7 +2,7 @@ use bon::builder;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::common::netns::NetNS;
-use easytier_core::tunnel::TunnelError;
+use talen_core::tunnel::TunnelError;
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 
 pub(crate) fn get_interface_name_by_ip(local_ip: &IpAddr) -> Option<String> {
@@ -260,7 +260,7 @@ pub(crate) mod tests {
     use tokio_util::bytes::{BufMut, Bytes, BytesMut};
     use tokio_util::task::AbortOnDropHandle;
 
-    use easytier_core::{
+    use talen_core::{
         connectivity::protocol::raw::TunnelDialer,
         packet::ZCPacket,
         socket::SocketListener,
@@ -509,7 +509,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn echo_server_stops_on_read_error() {
-        use easytier_core::tunnel::{TunnelError, wrapper::TunnelWrapper};
+        use talen_core::tunnel::{TunnelError, wrapper::TunnelWrapper};
 
         let mut failed = false;
         let reader = futures::stream::poll_fn(move |_| {

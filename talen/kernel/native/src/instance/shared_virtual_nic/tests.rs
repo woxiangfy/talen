@@ -16,7 +16,7 @@ async fn idle_shared_nic_releases_name_while_registry_remains_alive() {
         common::config::{ConfigLoader, TomlConfigLoader},
         instance::test_instance::TestInstance,
     };
-    use easytier_core::process_runtime::CoreProcessRuntime;
+    use talen_core::process_runtime::CoreProcessRuntime;
     use std::time::Duration;
 
     let name = "et_test_idle_shared";

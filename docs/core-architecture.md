@@ -9,16 +9,16 @@ design rather than the migration history.
 
 The refactor has three principal crate roles:
 
-- `easytier-core` owns portable EasyTier configuration, protocol state,
+- `talen-core` owns portable configuration, protocol state,
   routing, peer state, connectivity orchestration, packet processing, and
   instance lifecycle.
-- `easytier` is the native composition root. It owns operating-system
+- `talen-native` is the native composition root. It owns operating-system
   resources, native protocol engines, process integration, CLI and native
   presentation.
-- `easytier-proto` owns generated protobuf and RPC types, descriptor data, and
+- `talen-proto` owns generated protobuf and RPC types, descriptor data, and
   the feature slices needed by core and presentation users.
 
-`easytier-core` is designed to compile without direct operating-system network
+`talen-core` is designed to compile without direct operating-system network
 access. It supports native hosts through Rust traits and has a target-only WASI
 adapter and ABI implementation under `talen/kernel/core/src/wasi`.
 
@@ -54,7 +54,7 @@ architectural boundary.
 The principal dependency direction is:
 
 ```text
-easytier-proto <- easytier-core <- easytier
+talen-proto <- talen-core <- talen-native
 ```
 
 Presentation crates and platform integrations consume these crates. Portable

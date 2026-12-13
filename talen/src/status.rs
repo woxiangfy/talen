@@ -10,8 +10,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use easytier::instance::factory::NativeInstanceManager;
 use serde::{Deserialize, Serialize};
+use talen_native::instance::factory::NativeInstanceManager;
 
 use crate::fsutil;
 

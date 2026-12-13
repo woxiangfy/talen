@@ -3,13 +3,13 @@
 use std::net::SocketAddr;
 
 use anyhow::Context;
-use easytier_proto::{api::manage, common::FlagsPatch};
+use talen_proto::{api::manage, common::FlagsPatch};
 
 #[cfg(all(
     feature = "browser-config",
     any(test, all(target_arch = "wasm32", target_os = "unknown"))
 ))]
-use easytier_proto::common::Flags;
+use talen_proto::common::Flags;
 use optionize::{Optionizable, Optionized};
 
 use crate::config::{
@@ -55,8 +55,8 @@ pub fn add_proxy_network_to_config(
     Ok(())
 }
 
-pub type NetworkingMethod = easytier_proto::api::manage::NetworkingMethod;
-pub type NetworkConfig = easytier_proto::api::manage::NetworkConfig;
+pub type NetworkingMethod = talen_proto::api::manage::NetworkingMethod;
+pub type NetworkConfig = talen_proto::api::manage::NetworkConfig;
 
 pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.latency_first = flags.latency_first;
@@ -473,7 +473,7 @@ impl NetworkConfigExt for NetworkConfig {
 
         if let Some(credential_secret) = credential_secret {
             cfg.set_secure_mode(Some(normalize_secure_mode_config(
-                easytier_proto::common::SecureModeConfig {
+                talen_proto::common::SecureModeConfig {
                     enabled: true,
                     local_private_key: Some(credential_secret),
                     local_public_key: None,
@@ -712,7 +712,7 @@ mod tests {
     #![allow(deprecated)]
 
     use super::*;
-    use easytier_proto::common::Flags;
+    use talen_proto::common::Flags;
 
     #[test]
     fn dns_records_survive_toml_and_form_edits() {
@@ -1098,7 +1098,7 @@ records = [
     fn declared_api_names_match_the_projection() {
         use prost_reflect::{DescriptorPool, Value};
 
-        let pool = DescriptorPool::decode(easytier_proto::ALL_DESCRIPTOR_BYTES).unwrap();
+        let pool = DescriptorPool::decode(talen_proto::ALL_DESCRIPTOR_BYTES).unwrap();
         let flags = pool.get_message_by_name("common.Flags").unwrap();
         let extension = pool.get_extension_by_name("easytier.flag").unwrap();
 

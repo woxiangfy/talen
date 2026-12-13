@@ -1,4 +1,4 @@
-use easytier_core::gateway::dhcp::{DhcpAddresses, DhcpApplyOutcome, DhcpApplyPermit, DhcpHost};
+use talen_core::gateway::dhcp::{DhcpAddresses, DhcpApplyOutcome, DhcpApplyPermit, DhcpHost};
 
 #[cfg(feature = "tun")]
 use super::tun_common::NativeDhcpHost;

@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use easytier::instance::factory::NativeInstanceManager;
 use serde::{Deserialize, Serialize};
+use talen_native::instance::factory::NativeInstanceManager;
 
 use crate::{ipc, projection, status};
 

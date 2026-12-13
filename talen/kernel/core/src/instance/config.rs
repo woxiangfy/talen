@@ -26,7 +26,7 @@ use crate::{
     tunnel::encrypt::algorithm_is_available,
 };
 
-use easytier_proto::common::CompressionAlgoPb;
+use talen_proto::common::CompressionAlgoPb;
 
 use super::{CoreConnectivityConfig, CoreConnectivityMode, CoreInstanceConfig};
 

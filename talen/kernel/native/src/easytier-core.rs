@@ -1,4 +1,4 @@
-use easytier::core;
+use talen_native::core;
 
 #[cfg(all(feature = "mimalloc", not(feature = "jemalloc")))]
 use mimalloc::MiMalloc;

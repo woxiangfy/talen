@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use easytier_core::{
+use talen_core::{
     config::toml::TomlConfig, connectivity::stun::StunSocketMapper, instance::CoreInstance,
     process_runtime::CoreProcessRuntime,
 };
@@ -75,7 +75,7 @@ impl TestInstance {
         process_runtime: Arc<CoreProcessRuntime>,
         #[cfg(feature = "tun")] shared_virtual_nic_registry: ArcSharedVirtualNicRegistry,
         customize: impl FnOnce(
-            &mut easytier_core::instance::CoreHostAdapters<
+            &mut talen_core::instance::CoreHostAdapters<
                 crate::instance::host::NativeInstanceHost,
             >,
         ),
@@ -130,13 +130,13 @@ impl TestConfigPatcher {
         &self,
         patch: crate::proto::api::config::InstanceConfigPatch,
     ) -> anyhow::Result<()> {
-        easytier_core::management::apply_config_patch(&self.core, patch, None).await
+        talen_core::management::apply_config_patch(&self.core, patch, None).await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use easytier_core::config::{
+    use talen_core::config::{
         normalize_secure_mode_config,
         toml::{ConfigLoader as _, TomlConfig},
     };

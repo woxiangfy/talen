@@ -12,7 +12,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use easytier_proto::common::Flags;
+use talen_proto::common::Flags;
 use guarden::defer;
 use tokio::sync::{
     Mutex, RwLock, RwLockReadGuard,
@@ -1644,7 +1644,7 @@ mod tests {
     };
 
     use dashmap::DashMap;
-    use easytier_proto::common::{Flags, PeerFeatureFlag};
+    use talen_proto::common::{Flags, PeerFeatureFlag};
 
     use super::{
         ForeignNetworkEntry, ForeignNetworkManager, ForeignNetworkManagerData,

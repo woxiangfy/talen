@@ -1,11 +1,11 @@
-use easytier_proto::core_config::{DnsRecordRaw, DnsRecordType};
+use talen_proto::core_config::{DnsRecordRaw, DnsRecordType};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cidr::Ipv4Inet;
-use easytier_core::{
+use talen_core::{
     config::toml::{DnsConfig, DnsZoneConfig},
     host::packet::{HostPacket, HostPacketChannelSink, HostPacketReceiver},
     process_runtime::CoreProcessRuntime,
@@ -407,7 +407,7 @@ async fn test_magic_dns_update_replaces_records_for_same_client() {
 
 #[cfg(target_os = "linux")]
 async fn dns_address(server: &MagicDnsServerInstance, name: &str) -> Option<Ipv4Addr> {
-    use easytier_core::gateway::magic_dns::{MagicDnsQuery, MagicDnsQueryResolver};
+    use talen_core::gateway::magic_dns::{MagicDnsQuery, MagicDnsQueryResolver};
     use hickory_proto::op::{Message, Query};
 
     let mut message = Message::new();
@@ -420,8 +420,8 @@ async fn dns_address(server: &MagicDnsServerInstance, name: &str) -> Option<Ipv4
         })
         .await;
     let bytes = match bytes {
-        easytier_core::gateway::magic_dns::MagicDnsQueryResult::Response(bytes) => bytes,
-        easytier_core::gateway::magic_dns::MagicDnsQueryResult::Forward { response, .. } => {
+        talen_core::gateway::magic_dns::MagicDnsQueryResult::Response(bytes) => bytes,
+        talen_core::gateway::magic_dns::MagicDnsQueryResult::Forward { response, .. } => {
             response.await
         }
     }

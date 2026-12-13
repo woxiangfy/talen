@@ -6,11 +6,11 @@ use std::{
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use easytier_core::connectivity::composite::ConnectorRuntime as _;
-use easytier_core::peers::public_ipv6::PublicIpv6Host;
-use easytier_core::socket::{NetNamespace, SocketContext};
-use easytier_core::tunnel::effective_encryption_uses_xor;
-use easytier_core::{
+use talen_core::connectivity::composite::ConnectorRuntime as _;
+use talen_core::peers::public_ipv6::PublicIpv6Host;
+use talen_core::socket::{NetNamespace, SocketContext};
+use talen_core::tunnel::effective_encryption_uses_xor;
+use talen_core::{
     config::{PeerId, peers::PeerRuntimeSnapshot, runtime::CoreInstanceRuntimeConfig},
     instance::{CoreInstanceConfig, CoreInstanceHostConfig},
 };
@@ -454,7 +454,7 @@ pub mod tests {
                 config.set_dhcpv6(dhcp_ipv6);
                 let global_ctx = GlobalCtx::new(config.clone());
                 let normalized =
-                    easytier_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
+                    talen_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
                 let routes = &normalized.peer.snapshot.runtime.core.routes;
                 assert_eq!(global_ctx.get_ipv4().is_some(), !dhcp_ipv4);
                 assert_eq!(global_ctx.get_ipv6().is_some(), !dhcp_ipv6);
@@ -501,7 +501,7 @@ pub mod tests {
         ]));
         let host = crate::instance::config::compact_runtime_core_host_config();
         let normalized =
-            easytier_core::instance::CoreInstanceConfig::from_toml_with_host(&config, &host)
+            talen_core::instance::CoreInstanceConfig::from_toml_with_host(&config, &host)
                 .unwrap();
 
         let global_ctx = GlobalCtx::new_with_runtime_config(config.clone(), &normalized, &host);

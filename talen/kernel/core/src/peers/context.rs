@@ -11,7 +11,7 @@ use std::{
 use arc_swap::ArcSwap;
 use cidr::{Ipv4Cidr, Ipv4Inet, Ipv6Cidr, Ipv6Inet};
 use dashmap::DashMap;
-use easytier_proto::{
+use talen_proto::{
     acl::Acl,
     common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo, TunnelInfo},
     peer_rpc::{PeerGroupInfo, TrustedCredentialPubkeyProof},
@@ -49,8 +49,8 @@ const PEER_EVENT_CAPACITY: usize = 100;
 pub(crate) enum PeerEvent {
     PeerAdded(PeerId),
     PeerRemoved(PeerId),
-    PeerConnAdded(easytier_proto::core_peer::peer::PeerConnInfo),
-    PeerConnRemoved(easytier_proto::core_peer::peer::PeerConnInfo),
+    PeerConnAdded(talen_proto::core_peer::peer::PeerConnInfo),
+    PeerConnRemoved(talen_proto::core_peer::peer::PeerConnInfo),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1217,15 +1217,15 @@ pub(crate) mod tests {
     #[test]
     fn host_input_derives_acl_groups_and_preserves_explicit_inputs() {
         let acl = Acl {
-            acl_v1: Some(easytier_proto::acl::AclV1 {
+            acl_v1: Some(talen_proto::acl::AclV1 {
                 chains: Vec::new(),
-                group: Some(easytier_proto::acl::GroupInfo {
+                group: Some(talen_proto::acl::GroupInfo {
                     declares: vec![
-                        easytier_proto::acl::GroupIdentity {
+                        talen_proto::acl::GroupIdentity {
                             group_name: "ops".to_owned(),
                             group_secret: "ops-secret".to_owned(),
                         },
-                        easytier_proto::acl::GroupIdentity {
+                        talen_proto::acl::GroupIdentity {
                             group_name: "audit".to_owned(),
                             group_secret: "audit-secret".to_owned(),
                         },
@@ -1591,10 +1591,10 @@ pub(crate) mod tests {
         let mut flags = Flags::default();
         flags.p2p_only = true;
         let acl = Acl {
-            acl_v1: Some(easytier_proto::acl::AclV1 {
+            acl_v1: Some(talen_proto::acl::AclV1 {
                 chains: Vec::new(),
-                group: Some(easytier_proto::acl::GroupInfo {
-                    declares: vec![easytier_proto::acl::GroupIdentity {
+                group: Some(talen_proto::acl::GroupInfo {
+                    declares: vec![talen_proto::acl::GroupIdentity {
                         group_name: "ops".to_string(),
                         group_secret: "group-secret".to_string(),
                     }],

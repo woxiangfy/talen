@@ -42,14 +42,14 @@ git push origin main --tags
 
 | 平台 | 文件 | 内容 |
 | --- | --- | --- |
-| Windows x86_64 | `talen-<version>-windows-x86_64.zip` | `tl.exe`（full）、`tlm.exe`（mini）、`wintun.dll`、`BUILD-INFO.txt`、`LICENSE` |
-| Linux x86_64 | `talen-<version>-linux-x86_64-musl.tar.gz` | `tl`（full）、`tlm`（mini）、`BUILD-INFO.txt`、`LICENSE` |
+| Windows x86_64 | `talen-<version>-windows-x86_64.zip` | `tl.exe`（full）、`tlm.exe`（mini）、`wintun.dll`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Linux x86_64 | `talen-<version>-linux-x86_64-musl.tar.gz` | `tl`（full）、`tlm`（mini）、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
 
 - Windows 是 MSVC + 静态 CRT（`.cargo/config.toml` 的 `crt-static`），目标机
   不需要 VC 运行库；`wintun.dll` 必须与 exe 同目录才能启用真实网卡模式。
 - Linux 是 musl 静态链接，不依赖发行版 glibc 版本。
-- `Packet.dll` 虽与 `wintun.dll` 一起存放在上游 `third_party`，但没有任何代码
-  路径引用它，**不随包发布**。
+- `Packet.dll` 虽与 `wintun.dll` 一起存放在上游 `third_party`，但产品路径
+  （`-p talen`）不引用它，**不随包发布**。
 - 两个平台各产出一份 `.sha256`，`publish` 合并为 `SHA256SUMS.txt` 并逐个复核
   后再上传，所以 Release 里的校验和是下载回来验过的。
 - 每个包在打包**之前**会执行 `tl --version` 与 `tlm --version`，断言输出等于
@@ -86,7 +86,7 @@ tag 的代码。
 - `NOTICE` 记录上游出处（派生自 EasyTier 2.7.1，保留原作者与上游版权声明）、
   随包二进制清单，以及 LGPL-3.0 对静态链接单文件的可重链接说明。
 
-仍未闭环的一项：`wintun.dll` 与 `Packet.dll` 的**独立许可文本**尚未随包提供，
+仍未闭环的一项：`wintun.dll`（随发布包分发）与 `Packet.dll`（仅保留在源码树 `third_party/`，不进发布包）的**独立许可文本**尚未随包提供，
 `NOTICE` 里已如实列为已知缺口。这一步需要在 `third_party/` 下确定许可文本的
 落位方式后再纳入门禁，现阶段不影响构建，但**对外正式分发前应补齐**。
 
@@ -99,7 +99,7 @@ tag 的代码。
   已发布的 tag。
 - `tl --version 输出 '...'，期望 'tl 0.1.0'`：构建产物与 tag 版本不符，通常是有
   未提交的版本改动或缓存污染；release 构建用 `--locked`，依赖解析不会漂移。
-- `tl 不是静态链接`：musl 目标配置被覆盖，检查 `.cargo/config.toml` 的
-  `x86_64-unknown-linux-musl` 段。
+- `tl 依赖动态链接器（存在 PT_INTERP）`：musl 目标配置被覆盖，检查
+  `.cargo/config.toml` 的 `x86_64-unknown-linux-musl` 段。
 - `release already exists`：不会出现 —— 同 tag 重跑会走 `gh release upload
   --clobber` 覆盖资产；但如果只是想修一个包，优先用干跑验证后再推送 tag。

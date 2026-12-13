@@ -4,10 +4,10 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[cfg(any(feature = "management-rpc", test))]
-use easytier_core::instance::manager::InstanceManager;
+use talen_core::instance::manager::InstanceManager;
 #[cfg(feature = "management-rpc")]
-use easytier_core::management::ProcessRuntimeProvider;
-use easytier_core::{
+use talen_core::management::ProcessRuntimeProvider;
+use talen_core::{
     config::toml::{ConfigLoader as _, TomlConfig},
     instance::{CoreInstance, manager::InstanceFactory},
     process_runtime::CoreProcessRuntime,
@@ -33,7 +33,7 @@ pub use mobile_tun::{attach_mobile_tun_fd, get_mobile_tun_config};
 pub type NativeInstanceManager = InstanceManager<NativeInstanceFactory>;
 #[cfg(feature = "management")]
 pub type NativeProcessManagement =
-    easytier_core::management::ProcessManagement<NativeInstanceFactory>;
+    talen_core::management::ProcessManagement<NativeInstanceFactory>;
 
 #[cfg(feature = "management-rpc")]
 pub fn native_instance_manager() -> NativeInstanceManager {
@@ -89,12 +89,12 @@ pub fn native_compact_instance_manager_with_runtime(
 #[cfg(feature = "management")]
 pub fn native_process_management(
     instances: Arc<NativeInstanceManager>,
-    hooks: Arc<dyn easytier_core::management::InstanceMutationHooks>,
+    hooks: Arc<dyn talen_core::management::InstanceMutationHooks>,
 ) -> NativeProcessManagement {
     NativeProcessManagement::new(
         instances,
         hooks,
-        Arc::new(easytier_core::management::UnsupportedConfigFileStorage),
+        Arc::new(talen_core::management::UnsupportedConfigFileStorage),
     )
 }
 
@@ -209,7 +209,7 @@ impl ProcessRuntimeProvider for NativeInstanceFactory {
 mod tests {
     use std::{future::pending, time::Duration};
 
-    use easytier_core::instance::{CoreInstanceState, manager::ConfigFileControl};
+    use talen_core::instance::{CoreInstanceState, manager::ConfigFileControl};
     use tokio::runtime::RuntimeFlavor;
 
     use super::*;
@@ -440,11 +440,11 @@ mod tests {
     #[cfg(all(feature = "smoltcp", feature = "management"))]
     #[test]
     fn hot_added_port_forwards_outlive_the_callers_runtime() {
-        use easytier_core::{
+        use talen_core::{
             config::{gateway::PortForwardConfig, runtime::CoreInstanceRuntimeConfig},
             instance::CoreInstanceConfig,
         };
-        use easytier_proto::api::config::{
+        use talen_proto::api::config::{
             ConfigPatchAction, InstanceConfigPatch, PortForwardPatch,
         };
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -489,7 +489,7 @@ mod tests {
                     drop(tcp_reservation);
                     drop(udp_reservation);
                     if via_patch {
-                        easytier_core::management::apply_config_patch(
+                        talen_core::management::apply_config_patch(
                             &instance,
                             InstanceConfigPatch {
                                 port_forwards: forwards

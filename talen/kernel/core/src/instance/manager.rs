@@ -23,7 +23,7 @@ use crate::{
     management::network_instance_running_info,
 };
 #[cfg(feature = "web-client")]
-use easytier_proto::api::manage::NetworkInstanceRunningInfo;
+use talen_proto::api::manage::NetworkInstanceRunningInfo;
 
 /// Stable identity required by the instance collection.
 pub trait ManagedInstance: Send + Sync + 'static {

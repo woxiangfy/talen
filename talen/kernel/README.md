@@ -23,6 +23,20 @@ Policy:
 
 ## Change log
 
+- 2026-12-13 — `ifcfg/win` migrated off `winapi`: `IN_ADDR` / `IN6_ADDR` /
+  `SOCKADDR_*` / `NET_LUID_LH` and the netioapi calls now come from
+  `windows 0.62`, and errors are returned as raw `u32` status codes for
+  `format_win_error`. `winapi` is no longer a direct dependency of any crate
+  here; it survives only transitively (`network-interface`, `quanta`,
+  `parking_lot_core 0.8`).
+- 2026-12-13 — Dropped the `wasm32-unknown-unknown` export path: wasm-pack
+  metadata, the browser-only dependencies (`getrandom` js backends,
+  `wasm-bindgen`, `rustls-pki-types` web, `uuid` js), and their only consumer
+  `core/src/config/browser.rs`. The `wasm32-wasip1` guest path
+  (`wasm-host-tunnel`) is unchanged.
+- 2026-12-13 — Removed the `thunk-rs` build dependency (VC-LTL5 + YY-Thunks
+  Windows 7 shim). The product targets Windows 10/11 only, so builds no longer
+  need `VC_LTL` / `YY_THUNKS` or the download step in `native/build/main.rs`.
 - 2026-12-11 — `core` builds `rlib` only. The `cdylib` artifact exists upstream
   for FFI/wasm bindings, which this repository does not build, and requesting
   both crate types trips a rustc ICE in rmeta encoding on

@@ -17,7 +17,7 @@ use std::{
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use easytier_core::{
+use talen_core::{
     config::toml::VpnPortalConfig,
     gateway::vpn_portal::{
         PortalClientConfig, PortalClientConfigPlan, PortalHost, PortalListener, PortalSession,
@@ -60,7 +60,7 @@ impl PortalSocket {
     async fn rebind(&self) {
         self.socket.write().await.take();
         loop {
-            easytier_core::socket::retry::wait().await;
+            talen_core::socket::retry::wait().await;
             match native_host_runtime().bind_udp(self.options.clone()).await {
                 Ok(socket) => {
                     *self.socket.write().await = Some(socket);

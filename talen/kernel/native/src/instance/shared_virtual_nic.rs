@@ -15,7 +15,7 @@ use tokio::{
 };
 
 use crate::common::error::Error;
-use easytier_core::tunnel::Tunnel;
+use talen_core::tunnel::Tunnel;
 
 use super::virtual_nic::{VirtualNic, VirtualNicConfig};
 

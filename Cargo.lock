@@ -1970,11 +1970,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -5202,8 +5200,6 @@ dependencies = [
  "crossbeam-utils",
  "dashmap",
  "futures",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
  "guarden",
  "hickory-proto",
  "hmac 0.12.1",
@@ -5228,7 +5224,6 @@ dependencies = [
  "reed-solomon-erasure",
  "ring",
  "rustls",
- "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -5246,7 +5241,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "wasm-bindgen",
  "webpki-roots",
  "wildmatch",
  "x25519-dalek 2.0.1",
@@ -5363,7 +5357,6 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
- "winapi",
  "windows",
  "windows-service",
  "winreg",

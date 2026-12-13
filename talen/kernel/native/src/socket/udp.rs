@@ -5,11 +5,11 @@ use std::{
 
 use async_trait::async_trait;
 #[cfg(any(feature = "wireguard", test))]
-use easytier_core::socket::{
+use talen_core::socket::{
     NetNamespace,
     udp::{UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionSocketListener},
 };
-use easytier_core::socket::{
+use talen_core::socket::{
     SocketContext,
     udp::{
         UdpBindOptions, UdpSocketPurpose, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
@@ -17,7 +17,7 @@ use easytier_core::socket::{
     },
 };
 #[cfg(unix)]
-use easytier_core::socket::udp::{
+use talen_core::socket::udp::{
     MAX_UDP_DATAGRAM_SIZE, MAX_UDP_SESSION_DATAGRAM_SIZE, UdpSocketDatagram,
 };
 use tokio::net::UdpSocket;
@@ -199,7 +199,7 @@ impl VirtualUdpSocketFactory for RuntimeUdpSocketFactory {
 
 #[cfg(test)]
 mod tests {
-    use easytier_core::{
+    use talen_core::{
         socket::SocketListener,
         socket::udp::{
             UdpSessionListenRequest, send_v4_hole_punch_control_packet,
@@ -230,8 +230,8 @@ mod tests {
                         .await
                         .expect_err("another socket must not share a bound receive endpoint");
                     assert!(matches!(
-                        error.downcast_ref::<easytier_core::tunnel::TunnelError>(),
-                        Some(easytier_core::tunnel::TunnelError::IOError(error))
+                        error.downcast_ref::<talen_core::tunnel::TunnelError>(),
+                        Some(talen_core::tunnel::TunnelError::IOError(error))
                             if error.kind() == std::io::ErrorKind::AddrInUse
                     ));
                 }

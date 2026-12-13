@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::Context as _;
-use easytier::instance::factory::NativeInstanceManager;
+use talen_native::instance::factory::NativeInstanceManager;
 use tokio::net::{TcpListener, TcpStream};
 
 mod auth;

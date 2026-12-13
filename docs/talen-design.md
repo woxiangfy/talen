@@ -46,7 +46,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
   - **mini**：单个可执行文件，后台运行，无界面、无管理端口、无流量曲线，只提供基础运行状态（进程存活、实例状态、本机地址、在线节点数）。
 - 两个变体的网络能力一致：TCP/UDP 组网、TUN、UDP 打洞、STUN、AES-GCM、子网代理、端口转发、ICMP 代理、ACL、凭证、日志、服务注册。
 - 与上游 EasyTier 节点保持协议互通（同 network_name / network_secret / 加密算法 / MTU）。
-- 体积：目标 full 在 Windows / Linux 控制在 8 MB 以内（Windows 侧另含必须落盘的 wintun.dll），mini 再低约 0.7 MB。2026-12-12 实测两变体均约 11.4 MB，**未达目标**，见 §11.5。
+- 体积：目标 full 在 Windows / Linux 控制在 8 MB 以内（Windows 侧另含必须落盘的 wintun.dll），mini 再低约 0.7 MB。2026-12-13 实测两变体均约 12.9 MB，**未达目标**，见 §11.5。
 - 代码完全自有：源码在本仓库内，可自由删改，不依赖上游发布节奏；两变体同源构建，不维护两套实现。
 
 ### 1.4 边界与非目标
@@ -99,7 +99,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 | 界面 | 独立 Tauri GUI / 独立 Web 面板 | full 内嵌静态页面；mini 无 |
 | 管理通道 | 本地 RPC + CLI | full 回环 HTTP + 进程内；mini 只读状态 |
 | 配置来源 | 文件 / 配置服务器 | full 界面 + 文件；mini 仅文件与命令行 |
-| 产物 | 6 个文件，77.9 MB（GUI 另发） | 两变体各 1 个文件，实测各约 11.4 MB（目标 6–7 MB，未达） |
+| 产物 | 6 个文件，77.9 MB（GUI 另发） | 两变体各 1 个文件，实测各约 12.9 MB（目标 6–7 MB，未达） |
 
 ---
 
@@ -313,7 +313,7 @@ E1 的实际范围不是一处 cfg：需要把 `credential_manager` 模块移出
 | **合计 mini（Windows，strip 后，不含 wintun.dll）** | **约 5.8–6.8 MB**；wintun.dll 另计 0.41 MB |
 | **Windows 落盘总量（full，可执行文件 + wintun.dll）** | **约 7–8 MB** |
 
-依据：官方 mini 变体在同等编译选项下已做到 5 MB 以内（其特性集包含 management-rpc，即本方案保留的部分）。本方案 full 在其上增加界面与配置能力；mini 只增加基础状态输出，减去页面资源。最终以实测为准：2026-12-12 在 Windows x86_64 用 `cargo build --release` 实测 full / mini 均约 11.4 MB，见 §11.5。实测高于本节估算，部分原因是当前 release profile 使用 `opt-level = 3` + LTO + strip，而非本节估算所设的 `opt-level = z`。
+依据：官方 mini 变体在同等编译选项下已做到 5 MB 以内（其特性集包含 management-rpc，即本方案保留的部分）。本方案 full 在其上增加界面与配置能力；mini 只增加基础状态输出，减去页面资源。最终以实测为准：2026-12-13 在 Windows x86_64 用 `cargo build --release` 实测 full / mini 均约 12.9 MB，见 §11.5。实测高于本节估算，部分原因是当前 release profile 使用 `opt-level = 3` + LTO + strip，而非本节估算所设的 `opt-level = z`。
 
 ### 8.2 单文件可行性
 
@@ -337,7 +337,7 @@ feature 差异需要单独验证：对端启用 zstd / lzo / QUIC / KCP / IPv6 �
 | 可移出代码 | 约 4.4 万行（19%） | web / gui / contrib 源码；已归档到 `archive/upstream/`，不再参与构建与依赖审计 |
 | 依赖规模 | 1,126 个包 | 升级与安全响应面 |
 | 测试存量 | 1,700+ 处 | 改内核时的回归资产 |
-| git 依赖 | 5 个 | 已全部固定到具体 rev（不再跟随分支）；本地化尚未完成，取决于上游仓库可用性 |
+| git 依赖 | 4 个 | 已全部固定到具体 rev（不再跟随分支）；本地化尚未完成，取决于上游仓库可用性 |
 
 结论：web / gui / contrib 等子 crate 已归档到 `archive/upstream/`，不再参与构建、不进入 Cargo.lock，构建与安全扫描面下降约五分之一。内核与依赖仍是主要成本；方案通过“协议冻结 + 缩小平台 + 默认关闭可选能力”把年度变更面压到最低。
 
@@ -345,7 +345,7 @@ feature 差异需要单独验证：对端启用 zstd / lzo / QUIC / KCP / IPv6 �
 
 | 能力 | 结论 | 依据 | 残余风险 |
 |---|---|---|---|
-| 体积（目标 full 6–7 MB / mini 5–6 MB） | 未达 | 两变体共享 `ui` 特性，实测各约 11.4 MB（§11.5） | 需接受约 11.4 MB，或继续裁剪依赖 |
+| 体积（目标 full 6–7 MB / mini 5–6 MB） | 未达 | 两变体共享 `ui` 特性，实测各约 12.9 MB（§11.5） | 需接受约 12.9 MB，或继续裁剪依赖 |
 | 单文件 | 可行 | 资源静态嵌入 | Windows 驱动必须落盘一次 |
 | 零构建界面 | 可行 | 单个静态 HTML，无构建链与第三方运行时 | 页面功能需手工维护 |
 | 实例管理 / 只读状态 | 可行 | `InstanceManager` 返回句柄，`CoreInstance` 已有快照接口 | 必须保留 management-rpc |
@@ -361,7 +361,7 @@ feature 差异需要单独验证：对端启用 zstd / lzo / QUIC / KCP / IPv6 �
 | 风险 | 影响 | 架构级应对 |
 |---|---|---|
 | 不再跟随上游后错过安全修复 | 漏洞响应滞后 | 关注公告，必要时在本仓库自行修复；关键模块保留回归测试 |
-| 上游依赖的 5 个 git 仓库消失 | 无法构建 | 已全部 pin 到具体 rev；本地化完成后才能摆脱该依赖（待办） |
+| 上游依赖的 4 个 git 仓库消失 | 无法构建 | 已全部 pin 到具体 rev；本地化完成后才能摆脱该依赖（待办） |
 | 协议被无意修改 | 与官方节点断连 | 协议与加密冻结；变更需单独立项 |
 | 页面为自写单页 | 扩展靠手工维护 | 页面无外部依赖、无构建链；按区块增量实现，接口由产品层校验 |
 | Windows 驱动 / 杀软 | 启动失败或误报 | 官方驱动 + 哈希校验 + 旁置回退；不引入 WinDivert |
@@ -483,14 +483,14 @@ easytier-windows-x86_64/
 
 ### 11.5 P0–P2 实测（Windows x86_64）
 
-首轮 2026-12-10；状态通道、日志与 `trace` 改造后于 2026-12-12 复测（`cargo test -p talen` 73 个用例、`cargo build --release -p talen` 零警告）。
+首轮 2026-12-10；状态通道、日志与 `trace` 改造后于 2026-12-12 复测（`cargo test -p talen` 73 个用例、`cargo build --release -p talen` 零警告）。2026-12-13 在 Win32 绑定迁移（`winapi` → `windows 0.62`）与 wasm 段落清理后重新构建，体积复测见下表；功能用例仍以 2026-12-12 那轮为准。
 
 构建：`cargo build --release -p talen`；特性集合 `aes-gcm, dhcp-ipv4, icmp-proxy, logging, proxy-cidr-monitor, smoltcp, tun, management-rpc, endpoint-discovery`（未启用 `management`）。
 
 | 产物 | 体积 |
 |---|---|
-| `tlm.exe` | 11.4 MB（11,901,440 B） |
-| `tl.exe` | 11.4 MB（11,901,440 B） |
+| `tlm.exe` | 12.9 MB（13,535,232 B） |
+| `tl.exe` | 12.9 MB（13,535,232 B） |
 
 说明：
 

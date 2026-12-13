@@ -7,12 +7,12 @@ use strum::VariantArray as _;
 #[cfg(feature = "management")]
 use tokio::io::AsyncReadExt as _;
 
-use easytier_core::config::MappedListenerPolicy;
+use talen_core::config::MappedListenerPolicy;
 #[cfg(feature = "management")]
-pub use easytier_core::config::api_input::{
+pub use talen_core::config::api_input::{
     NetworkConfig, NetworkConfigExt, NetworkingMethod, add_proxy_network_to_config,
 };
-pub use easytier_core::config::toml::*;
+pub use talen_core::config::toml::*;
 
 #[cfg(feature = "management")]
 use crate::common::env_parser;
@@ -21,7 +21,7 @@ use crate::common::log;
 use crate::tunnel::IpScheme;
 
 #[cfg(feature = "management")]
-pub use easytier_core::management::{config_source_from_rpc, config_source_to_rpc};
+pub use talen_core::management::{config_source_from_rpc, config_source_to_rpc};
 
 pub fn mapped_listener_policy() -> MappedListenerPolicy {
     MappedListenerPolicy::new(IpScheme::VARIANTS.iter().map(ToString::to_string))
@@ -72,7 +72,7 @@ fn ignored_logging_sections(config_str: &str) -> Vec<&'static str> {
 }
 
 #[cfg(feature = "management-rpc")]
-pub use easytier_core::management::{ConfigFileControl, ConfigFilePermission};
+pub use talen_core::management::{ConfigFileControl, ConfigFilePermission};
 
 #[cfg(feature = "management")]
 pub async fn config_file_control_from_path(path: PathBuf) -> ConfigFileControl {

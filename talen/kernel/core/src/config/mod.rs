@@ -4,12 +4,6 @@
 pub mod api;
 #[cfg(any(feature = "web-client", feature = "browser-config"))]
 pub mod api_input;
-#[cfg(all(
-    feature = "browser-config",
-    target_arch = "wasm32",
-    target_os = "unknown"
-))]
-mod browser;
 mod dhcp;
 pub mod dns;
 mod encryption;
@@ -55,7 +49,7 @@ use std::{
 
 use anyhow::Context as _;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use easytier_proto::{CollectionExt, common as common_pb, core_config as pb};
+use talen_proto::{CollectionExt, common as common_pb, core_config as pb};
 use optionize::Optionizable;
 use serde::{Deserialize, Serialize};
 use url::Url;

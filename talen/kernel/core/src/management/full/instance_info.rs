@@ -1,4 +1,4 @@
-use easytier_proto::api::{
+use talen_proto::api::{
     instance::{PeerInfo, list_peer_route_pair},
     manage::{MyNodeInfo, NetworkInstanceRunningInfo},
 };

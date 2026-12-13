@@ -12,7 +12,7 @@ use crate::igd_next::{
     search_gateway,
 };
 use anyhow::{Context, anyhow, bail};
-use easytier_core::{
+use talen_core::{
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     process_runtime::CoreProcessRuntime,
 };
@@ -229,7 +229,7 @@ impl StunSocketMapper<crate::socket::udp::RuntimeUdpSocket> for GatewayBackedStu
         &self,
         udp: Arc<crate::socket::udp::RuntimeUdpSocket>,
     ) -> anyhow::Result<SocketAddr> {
-        use easytier_core::socket::udp::VirtualUdpSocket as _;
+        use talen_core::socket::udp::VirtualUdpSocket as _;
         Ok(query_udp_mapping(
             self.netns,
             self.external_ip,

@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
-use easytier_core::connectivity::hole_punch::port_mapping::{
+use talen_core::connectivity::hole_punch::port_mapping::{
     ActiveUdpPortMapping as CoreActiveUdpPortMapping, UdpPortMappingAttemptError,
     UdpPortMappingBackend, UdpPortMappingLifecycle,
 };
@@ -76,7 +76,7 @@ async fn new_protected_natpmp(
     let gateway = gateway.map(Ok).unwrap_or_else(default_gateway)?;
     let gateway_addr = SocketAddr::V4(SocketAddrV4::new(gateway, natpmp::NATPMP_PORT));
     let socket = crate::socket::udp::create_udp_socket(
-        &easytier_core::socket::udp::UdpBindOptions::direct_connect()
+        &talen_core::socket::udp::UdpBindOptions::direct_connect()
             .with_local_addr(Some("0.0.0.0:0".parse().unwrap())),
     )
     .await
@@ -575,7 +575,7 @@ async fn resolve_internal_addr(
         listener_ipv4_host(local_listener).ok_or_else(|| anyhow!("listener must be ipv4"))?;
 
     let ip = if host.is_unspecified() {
-        let options = easytier_core::socket::udp::UdpBindOptions::default()
+        let options = talen_core::socket::udp::UdpBindOptions::default()
             .with_local_addr(Some("0.0.0.0:0".parse().unwrap()));
         let udp = crate::socket::udp::create_udp_socket(&options)
             .await

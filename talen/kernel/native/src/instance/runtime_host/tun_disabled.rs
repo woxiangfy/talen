@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use easytier_core::{
+use talen_core::{
     gateway::dhcp::{DhcpAddresses, DhcpHost},
     host::packet::HostPacketReceiver,
     instance::CorePacketPlane,

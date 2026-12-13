@@ -13,8 +13,8 @@ use crate::{
 pub enum CoreEvent {
     PeerAdded(PeerId),
     PeerRemoved(PeerId),
-    PeerConnAdded(easytier_proto::core_peer::peer::PeerConnInfo),
-    PeerConnRemoved(easytier_proto::core_peer::peer::PeerConnInfo),
+    PeerConnAdded(talen_proto::core_peer::peer::PeerConnInfo),
+    PeerConnRemoved(talen_proto::core_peer::peer::PeerConnInfo),
     CredentialChanged,
 
     ManualConnecting {

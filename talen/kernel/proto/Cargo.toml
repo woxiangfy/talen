@@ -11,7 +11,7 @@ license-file = "../LICENSE"
 build = "build/main.rs"
 
 [lib]
-name = "easytier_proto"
+name = "talen_proto"
 
 [dependencies]
 optionize = { workspace = true, optional = true }

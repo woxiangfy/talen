@@ -19,8 +19,8 @@ use base64::prelude::BASE64_STANDARD;
 use cidr::Ipv4Inet;
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, builder::BoolishValueParser};
 use dashmap::DashMap;
-use easytier::ShellType;
-use easytier_core::connectivity::stun::StunInfoProvider as _;
+use talen_native::ShellType;
+use talen_core::connectivity::stun::StunInfoProvider as _;
 use humansize::format_size;
 use rust_i18n::t;
 use service_manager::*;
@@ -29,10 +29,10 @@ use tabled::settings::{Modify, Remove, Style, Width, location::ByColumnName, obj
 use terminal_size::{Width as TerminalWidth, terminal_size};
 use unicode_width::UnicodeWidthStr;
 
-use easytier::service_manager::{Service, ServiceInstallOptions};
+use talen_native::service_manager::{Service, ServiceInstallOptions};
 use tokio::time::timeout;
 
-use easytier::{
+use talen_native::{
     common::{constants::EASYTIER_VERSION, stun::runtime_stun_info_collector},
     proto::{
         acl::{Acl, AclStats},
@@ -336,10 +336,10 @@ enum DnsSubCommand {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DnsFile {
-    dns: easytier_proto::core_config::DnsConfigRaw,
+    dns: talen_proto::core_config::DnsConfigRaw,
 }
 
-fn parse_dns_file(contents: &str) -> Result<easytier_proto::core_config::DnsConfigRaw, Error> {
+fn parse_dns_file(contents: &str) -> Result<talen_proto::core_config::DnsConfigRaw, Error> {
     let file: DnsFile = toml::from_str(contents)
         .context("expected a DNS-only TOML file containing [dns] and/or [[dns.zone]]")?;
     Ok(file.dns)
@@ -817,7 +817,7 @@ fn format_credential_peers(data: &CredentialPeersData) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use easytier::proto::api::instance::PeerConnInfo;
+    use talen_native::proto::api::instance::PeerConnInfo;
 
     #[cfg(feature = "websocket")]
     #[test]
@@ -902,11 +902,11 @@ records = [
 "#,
         )
         .unwrap();
-        easytier_core::config::dns::compile_dns(&patch).unwrap();
+        talen_core::config::dns::compile_dns(&patch).unwrap();
         let records = patch.zone.unwrap().items.remove(0).records.unwrap().items;
         assert_eq!(
             records[0].r#type,
-            easytier_proto::core_config::DnsRecordType::A as i32
+            talen_proto::core_config::DnsRecordType::A as i32
         );
         assert_eq!(
             records[1].value.as_deref(),
@@ -2065,7 +2065,7 @@ impl<'a> CommandHandler<'a> {
                     cidr: route.ipv4_addr.map(|ip| ip.to_string()).unwrap_or_default(),
                     ipv4: route
                         .ipv4_addr
-                        .map(|ip: easytier::proto::common::Ipv4Inet| ip.address.unwrap_or_default())
+                        .map(|ip: talen_native::proto::common::Ipv4Inet| ip.address.unwrap_or_default())
                         .map(|ip| ip.to_string())
                         .unwrap_or_default(),
                     hostname: route.hostname.clone(),
@@ -2129,10 +2129,10 @@ impl<'a> CommandHandler<'a> {
                 }
 
                 let a_is_public = a.hostname.starts_with(
-                    easytier_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX,
+                    talen_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX,
                 );
                 let b_is_public = b.hostname.starts_with(
-                    easytier_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX,
+                    talen_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX,
                 );
                 if a_is_public != b_is_public {
                     return if a_is_public {
@@ -2217,7 +2217,7 @@ impl<'a> CommandHandler<'a> {
             local_provider: Option<ProviderLeaseSection>,
         }
 
-        fn fmt_ipv6_inet(value: Option<easytier::proto::common::Ipv6Inet>) -> String {
+        fn fmt_ipv6_inet(value: Option<talen_native::proto::common::Ipv6Inet>) -> String {
             value
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".to_string())
@@ -2788,7 +2788,7 @@ impl<'a> CommandHandler<'a> {
 
     fn mapped_listener_validate_url(url: &str) -> Result<url::Url, Error> {
         let url = url::Url::parse(url)?;
-        easytier::common::config::mapped_listener_policy().validate(&url)?;
+        talen_native::common::config::mapped_listener_policy().validate(&url)?;
         Ok(url)
     }
 
@@ -3414,7 +3414,7 @@ impl<'a> CommandHandler<'a> {
                 println!("listener: {listener}");
             }
             for client in &resp.clients {
-                let state = easytier_proto::api::instance::VpnPortalClientState::try_from(
+                let state = talen_proto::api::instance::VpnPortalClientState::try_from(
                     client.state,
                 )
                 .map_or("UNKNOWN", |state| state.as_str_name());
@@ -3474,7 +3474,7 @@ impl<'a> CommandHandler<'a> {
 
     async fn apply_dns_patch(
         &self,
-        dns: easytier_proto::core_config::DnsConfigRaw,
+        dns: talen_proto::core_config::DnsConfigRaw,
     ) -> Result<(), Error> {
         let client = self.get_config_client().await?;
         client
@@ -3510,7 +3510,7 @@ impl<'a> CommandHandler<'a> {
 
     async fn handle_dns_patch(
         &self,
-        dns: easytier_proto::core_config::DnsConfigRaw,
+        dns: talen_proto::core_config::DnsConfigRaw,
     ) -> Result<(), Error> {
         // DNS writes require one instance to avoid a partially successful fanout.
         if let Some(targets) = self.fanout_targets().await? {
@@ -4066,7 +4066,7 @@ async fn main() -> Result<(), Error> {
             }
             DnsSubCommand::Clear => {
                 handler
-                    .handle_dns_patch(easytier_proto::core_config::DnsConfigRaw {
+                    .handle_dns_patch(talen_proto::core_config::DnsConfigRaw {
                         zone: Some(Default::default()),
                         domain: None,
                     })
@@ -4308,10 +4308,10 @@ async fn main() -> Result<(), Error> {
         SubCommand::GenAutocomplete { shell } => {
             let mut cmd = Cli::command();
             if let Some(shell) = shell.to_shell() {
-                easytier::print_completions(shell, &mut cmd, "easytier-cli");
+                talen_native::print_completions(shell, &mut cmd, "easytier-cli");
             } else {
                 // Handle Nushell
-                easytier::print_nushell_completions(&mut cmd, "easytier-cli");
+                talen_native::print_nushell_completions(&mut cmd, "easytier-cli");
             }
         }
     }

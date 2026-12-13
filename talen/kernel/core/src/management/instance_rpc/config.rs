@@ -1,4 +1,4 @@
-use easytier_proto::{
+use talen_proto::{
     api::config::{
         ConfigRpc, GetConfigRequest, GetConfigResponse, PatchConfigRequest, PatchConfigResponse,
     },

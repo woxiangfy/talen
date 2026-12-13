@@ -498,11 +498,11 @@ mod tests {
 
     #[test]
     fn rust_log_supports_global_and_target_levels() {
-        let filter = TargetFilter::parse("warn,easytier_core=debug,hyper=off")
+        let filter = TargetFilter::parse("warn,talen_core=debug,hyper=off")
             .unwrap()
             .unwrap();
 
-        assert!(filter.enabled("easytier_core::peers", Level::Debug));
+        assert!(filter.enabled("talen_core::peers", Level::Debug));
         assert!(!filter.enabled("hyper::client", Level::Error));
         assert!(!filter.enabled("other", Level::Info));
         assert!(filter.enabled("other", Level::Warn));
@@ -510,9 +510,9 @@ mod tests {
 
     #[test]
     fn rust_log_target_without_level_enables_trace() {
-        let filter = TargetFilter::parse("easytier_core").unwrap().unwrap();
+        let filter = TargetFilter::parse("talen_core").unwrap().unwrap();
 
-        assert!(filter.enabled("easytier_core::peer", Level::Trace));
+        assert!(filter.enabled("talen_core::peer", Level::Trace));
         assert!(!filter.enabled("other", Level::Error));
     }
 

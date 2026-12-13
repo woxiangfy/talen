@@ -1,11 +1,11 @@
 use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Context as _;
-use easytier_proto::api::config::{
+use talen_proto::api::config::{
     self, AclPatch, ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, Patchable,
     PortForwardPatch, ProxyNetworkPatch, RoutePatch, UrlPatch, VpnPortalClientPatch,
 };
-use easytier_proto::common::FlagsPatch;
+use talen_proto::common::FlagsPatch;
 use optionize::Optionized as _;
 
 use crate::{
@@ -260,7 +260,7 @@ where
 
 fn patch_dns(
     candidate: &TomlConfig,
-    patch: &easytier_proto::core_config::DnsConfigRaw,
+    patch: &talen_proto::core_config::DnsConfigRaw,
 ) -> anyhow::Result<()> {
     if patch.zone.is_none() && patch.domain.is_none() {
         return Ok(());
@@ -389,7 +389,7 @@ fn trace_patchables<T: Debug>(patches: &[Patchable<T>]) {
 
 #[cfg(test)]
 mod managed_credential_tests {
-    use easytier_proto::api::manage::ManagedCredentialSet;
+    use talen_proto::api::manage::ManagedCredentialSet;
 
     use super::*;
 
@@ -648,7 +648,7 @@ where
 mod tests {
     use super::*;
     use crate::config::toml::{VpnPortalClientConfig, VpnPortalConfig};
-    use easytier_proto::api::manage::VpnPortalClientConfig as ClientPb;
+    use talen_proto::api::manage::VpnPortalClientConfig as ClientPb;
 
     fn portal_config() -> TomlConfig {
         let config = TomlConfig::default();
@@ -756,7 +756,7 @@ mod dns_tests {
 
     #[test]
     fn dns_patch_preserves_omissions_and_replaces_complete_zone_list() {
-        use easytier_proto::core_config::DnsConfigRaw;
+        use talen_proto::core_config::DnsConfigRaw;
 
         let absent = TomlConfig::default();
         patch_dns(&absent, &DnsConfigRaw::default()).unwrap();
@@ -778,7 +778,7 @@ mod dns_tests {
         )
         .unwrap();
         assert_eq!(config.get_dns().unwrap().zone, original.zone);
-        let replacement = easytier_proto::core_config::DnsZoneConfigRaw {
+        let replacement = talen_proto::core_config::DnsZoneConfigRaw {
             origin: "new-origin.test".to_owned(),
             ..Default::default()
         };
@@ -821,12 +821,12 @@ mod dns_tests {
                 &DnsConfigRaw {
                     domain: None,
                     zone: Some(
-                        vec![easytier_proto::core_config::DnsZoneConfigRaw {
+                        vec![talen_proto::core_config::DnsZoneConfigRaw {
                             origin: "bad.test".to_owned(),
                             records: Some(
-                                vec![easytier_proto::core_config::DnsRecordRaw {
+                                vec![talen_proto::core_config::DnsRecordRaw {
                                     name: "host".to_owned(),
-                                    r#type: easytier_proto::core_config::DnsRecordType::A as i32,
+                                    r#type: talen_proto::core_config::DnsRecordType::A as i32,
                                     value: Some("not-an-ip".to_owned()),
                                     ..Default::default()
                                 }]
