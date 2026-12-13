@@ -1,0 +1,170 @@
+name: gate
+
+# The single definition of "green". `ci.yml` runs this on every push and pull
+# request; `release.yml` runs it again on a tag, before anything is built for
+# distribution. Two hand-maintained copies of these steps would drift, and the
+# failure mode of drift is "we published a tag that never passed the gate".
+#
+# Two platforms, deliberately:
+#   * linux   — the cheap, fast platform: fmt, lints, both feature profiles, and
+#               the unit tests that do not need root, a real interface, or a
+#               second machine.
+#   * windows — the product's primary deployment target (`docs/windows-deployment.md`)
+#               and the only place `cfg(windows)` code is even compiled: service
+#               control, named pipes, DACL handling, wintun wiring. A Linux-only
+#               gate calls that code green without ever reading it. Costs ~2x
+#               runner minutes; worth it for a Windows-first product.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: >
+          Commit to check. Empty means "whatever triggered this run", so ci.yml
+          passes nothing. release.yml passes the tag's commit, because a tag can
+          point at something other than the branch head and the gate must judge
+          what is actually going to ship.
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Throwaway runners: incremental state is dead weight between jobs, and
+  # line-tables-only debuginfo keeps test binaries small without hiding panic
+  # locations. Cargo's libgit2 transport is slower and flakier than the git CLI.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+
+      # .cargo/config.toml forces -fuse-ld=mold on the linux-gnu targets, so a
+      # runner without mold dies at the FIRST link with
+      # "collect2: fatal error: cannot find 'ld'" — before a single test runs.
+      # mold is an environment requirement of this repo, not an optional speed
+      # knob. build-essential also guarantees a real `ld` exists underneath it.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qqy build-essential pkg-config mold
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: "35.1"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Print the toolchain loudly: a lint that exists on one rustc and not the
+      # other reads as "CI is flaky" when it is really "the runner and the dev
+      # box drifted". Then probe the exact assumption the cargo config makes —
+      # gcc driving mold, with no rustc in the loop — so a broken linker
+      # environment fails here in one second instead of at the 40th link.
+      - name: Toolchain and linker
+        run: |
+          rustc --version && cargo --version && cargo clippy --version
+          gcc --version | head -1
+          mold --version
+          echo 'int main(void){return 0;}' | gcc -x c -fuse-ld=mold -o /tmp/mold-smoke -
+          /tmp/mold-smoke
+
+      # Owned product crate only: vendored upstream sources under
+      # talen/kernel keep their original formatting, and reformatting them
+      # would turn every upstream sync into a conflict.
+      - name: Format
+        run: cargo fmt -p talen -- --check
+
+      # Graded lints, not `-D warnings`. talen-native carries vendored upstream
+      # code whose style/perf lints are intentionally not policed here (~70
+      # needless-borrow hits); escalating those would either fail forever or
+      # mean patching upstream sources. correctness and suspicious are the
+      # groups that mean "this is a bug", so those are hard failures — on both
+      # platforms, because a cfg(windows) branch is invisible to a Linux lint.
+      - name: Clippy
+        run: |
+          cargo clippy -p talen --all-targets --features ui --locked -- -D clippy::correctness -D clippy::suspicious
+
+      # `ui` is a DEFAULT feature, so a bare `cargo check -p talen` is
+      # byte-for-byte the "full" step below and the mini variant is never
+      # gated. `--no-default-features` is the whole point of this step.
+      - name: Check mini
+        run: cargo check -p talen --no-default-features --all-targets --locked
+
+      - name: Check full
+        run: cargo check -p talen --all-targets --features ui --locked
+
+      # Kernel CLI path (management + cli) must keep compiling: optional deps
+      # and feature gates drift silently otherwise.
+      - name: Check kernel cli
+        run: cargo check -p talen-native --features cli --locked
+
+      # Product tests never reach kernel logic; kernel lib tests run here.
+      # Cases that need root, a real TUN, or a second machine stay manual.
+      - name: Test kernel
+        run: cargo test -p talen-core --lib --locked
+
+      # Compile-only. The ignored cases (Administrator + wintun.dll, netns, raw
+      # sockets) still have to COMPILE; a test module broken by a refactor is
+      # otherwise invisible until someone runs it on the test machine months
+      # later.
+      - name: Compile native tests
+        run: cargo test -p talen-native --features cli --no-run --locked
+
+      - name: Test product
+        run: cargo test -p talen --features ui --locked
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: "35.1"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Scope: only what Linux cannot check. Format and the Linux-only feature
+      # profiles are already covered above; repeating them here would double
+      # the job for no information.
+      - name: Clippy
+        run: cargo clippy -p talen --all-targets --features ui --locked -- -D clippy::correctness -D clippy::suspicious
+
+      - name: Check product
+        run: cargo check -p talen --all-targets --features ui --locked
+
+      - name: Check kernel cli
+        run: cargo check -p talen-native --features cli --locked
+
+      # Windows is the primary target: the product tests, the DACL/token code
+      # and the service wiring only ever execute here.
+      - name: Test product
+        run: cargo test -p talen --features ui --locked
+
+      # Compile-only for the same reason as on Linux: `#[ignore]`d cases that
+      # need Administrator and wintun.dll must at least still build.
+      - name: Compile native tests
+        run: cargo test -p talen-native --features cli --no-run --locked

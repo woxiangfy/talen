@@ -698,14 +698,39 @@ WASI ABI or Adapter changes require a `wasm32-wasip1` build and target-side
 tests. These compiler-resolved profiles are the authority for feature and
 target boundaries.
 
-CI has two active workflows: `talen.yml` builds the two product binaries, and
-`core.yml` runs formatting, compilation, and unit tests for the owned Rust
-crates, including `cargo test -p talen-core --lib`. `core.yml` deliberately
-does not run `talen-native` tests: multi-node, namespace, TUN, and raw-socket
-cases need root, real network access, or a container runtime, so they stay
-manual on the test machine. Both workflows install `protoc` because
-`talen-proto` generates its types in a build script. Formatting is scoped to
-`talen`; vendored upstream sources keep their original formatting.
+CI has three workflows, and only one of them defines what "green" means:
+
+- `_gate.yml` (reusable, `workflow_call`) holds every check: formatting,
+  graded lints, both feature profiles, kernel CLI compilation, kernel lib tests,
+  product tests, and compile-only native tests. It runs on two platforms
+  because the product ships on Windows and `cfg(windows)` code — service
+  control, named pipes, DACLs, wintun wiring — is never even compiled on Linux.
+- `ci.yml` runs that gate on pushes to `main` and on pull requests. It contains
+  no checks of its own, so the definition cannot drift between "CI" and
+  "release".
+- `release.yml` builds and publishes: `preflight` (version/tag agreement,
+  licence material, no compiler invoked), then the same `_gate.yml` on the tag's
+  commit, then a two-platform build whose artefacts are smoke-tested by running
+  the shipped binaries, then checksums and a GitHub Release. See
+  [release.md](release.md) for the tag and artefact rules.
+
+The gate deliberately does not run `talen-native` tests: multi-node, namespace,
+TUN, and raw-socket cases need root, real network access, or a container
+runtime, so they stay manual on the test machine — but they must still
+*compile*, which `--no-run` enforces. Every job installs `protoc` because
+`talen-proto` generates its types in a build script, and every Linux job installs
+`mold`: `.cargo/config.toml` pins `-fuse-ld=mold` for the linux-gnu targets, so a
+Linux host without mold fails every link with `collect2: fatal error: cannot find
+'ld'` — the bundled-lld `-B` search path masks the real cause. The gate asserts
+that pair with a one-line `gcc -fuse-ld=mold` probe before building, and its mini
+gate runs with `--no-default-features` because `ui` is a default feature; a bare
+`cargo check -p talen` would only repeat the full gate.
+
+Lints are graded rather than `-D warnings`: `talen-native` carries vendored
+upstream code whose style/perf lints (~70 needless-borrow hits) are not policed
+here, while `clippy::correctness` and `clippy::suspicious` — the groups that mean
+"this is a bug" — fail on both platforms. Formatting is scoped to `talen`;
+vendored upstream sources keep their original formatting.
 
 ## Known limitations and debt
 

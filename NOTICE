@@ -1,0 +1,42 @@
+talen
+=====
+
+Copyright (C) 2026 the talen authors.
+
+This product is a modified derivative of EasyTier 2.7.1
+(https://github.com/EasyTier/EasyTier), Copyright (C) kkrainbow and the
+EasyTier contributors, distributed under the GNU Lesser General Public
+License version 3. The upstream copyright notices and licence texts are
+retained in the corresponding source directories:
+
+  talen/kernel/LICENSE                     LGPL-3.0 (kernel crates)
+  talen/kernel/native/LICENSE              LGPL-3.0 (native runtime)
+  talen/kernel/native/README.md            provenance statement
+
+Modifications relative to upstream are described in docs/upstream-residue.md.
+The full LGPL-3.0 text governing this distribution is in LICENSE, next to
+this file.
+
+Bundled third-party binaries
+----------------------------
+
+Windows packages ship prebuilt binaries that keep their own licences; they
+are redistributed unmodified:
+
+  wintun.dll   WireGuard LLC, wintun prebuilt-binaries licence
+               (https://www.wintun.net/)
+  Packet.dll   Npcap / WinPcap lineage packet driver library
+
+The licence texts for these two binaries are not yet bundled with the
+release artefacts. This is a known open item on the release path, tracked
+in docs/release.md section 5; it is not covered by the LGPL-3.0 text in
+LICENSE.
+
+LGPL-3.0 note
+-------------
+
+The Linux package is a statically linked single binary. Recipients who need
+to relink it against a modified version of the covered sources can rebuild
+from the corresponding source tree at the tag named in BUILD-INFO.txt; the
+build inputs (toolchain, cargo features, target triple) are recorded in
+docs/release.md.

@@ -1,0 +1,105 @@
+# 发版
+
+面向维护者的发版规程。实现只有三个文件：
+`_gate.yml`（门禁）、`ci.yml`（门禁的调用方）、`release.yml`（构建与发布）。
+
+## 1. 版本与 tag
+
+- **产品版本只有一个来源**：`talen/Cargo.toml` 的 `[package] version`
+  （`tl --version` / `tlm --version` 直接打印它）。
+- **tag 形式**：`v<major>.<minor>.<patch>`，与产品版本逐字一致，例如
+  `version = "0.1.0"` 对应 tag `v0.1.0`。预发布用 `v0.1.0-rc.1` 形式，会被
+  发布为 GitHub 的 pre-release，不会显示为 latest。
+- **内核版本独立**：`talen-native` / `talen-core` / `talen-proto` 跟随上游语义
+  走 2.7.x，不参与 tag 校验。发版只认产品版本。
+- 版本不一致由 `preflight` 拦下，构建不会开始：
+  `tag v0.2.0 指向 0.2.0，但 talen/Cargo.toml 是 0.1.0`。
+
+## 2. 发一次版
+
+```bash
+# 1) 改版本号（唯一需要人工改的地方）
+#    talen/Cargo.toml -> [package] version
+# 2) 提交后打 tag 并推送
+git commit -am "release: 0.1.0"
+git tag v0.1.0
+git push origin main --tags
+```
+
+`release.yml` 在 tag 推送后按顺序执行：
+
+| 阶段 | 做什么 | 失败意味着 |
+| --- | --- | --- |
+| `preflight` | 解析版本、校验 tag 与 manifest 一致、校验许可材料、检出 tag 指向的提交 | 版本/合规问题，不需要等构建 |
+| `gate` | 在**该 tag 的提交**上跑完整门禁（`_gate.yml`，双平台） | 这个提交本来就不过门禁 |
+| `build` | Windows 与 Linux 两平台 release 构建 + 冒烟 + 打包 | 构建、链接或运行时问题 |
+| `publish` | 合并校验和、`sha256sum -c` 复核、创建 GitHub Release | 上传或权限问题 |
+
+门禁与构建分开的意义：Release 只可能指向跑过完整门禁的提交，而不是"刚好被
+打了 tag"的提交。
+
+## 3. 产物
+
+| 平台 | 文件 | 内容 |
+| --- | --- | --- |
+| Windows x86_64 | `talen-<version>-windows-x86_64.zip` | `tl.exe`（full）、`tlm.exe`（mini）、`wintun.dll`、`BUILD-INFO.txt`、`LICENSE` |
+| Linux x86_64 | `talen-<version>-linux-x86_64-musl.tar.gz` | `tl`（full）、`tlm`（mini）、`BUILD-INFO.txt`、`LICENSE` |
+
+- Windows 是 MSVC + 静态 CRT（`.cargo/config.toml` 的 `crt-static`），目标机
+  不需要 VC 运行库；`wintun.dll` 必须与 exe 同目录才能启用真实网卡模式。
+- Linux 是 musl 静态链接，不依赖发行版 glibc 版本。
+- `Packet.dll` 虽与 `wintun.dll` 一起存放在上游 `third_party`，但没有任何代码
+  路径引用它，**不随包发布**。
+- 两个平台各产出一份 `.sha256`，`publish` 合并为 `SHA256SUMS.txt` 并逐个复核
+  后再上传，所以 Release 里的校验和是下载回来验过的。
+- 每个包在打包**之前**会执行 `tl --version` 与 `tlm --version`，断言输出等于
+  tag 版本：版本串与 tag 不一致时，校验和与发布说明都发现不了。
+
+## 4. 干跑（不发布）
+
+`Actions → release → Run workflow`：
+
+| 输入 | 行为 |
+| --- | --- |
+| `tag` 填 `v0.1.0`，`dry_run` 勾选 | 检出该 tag 的提交，走完整门禁与两平台构建，产物留在本次 run 的 artifacts，**不创建 Release** |
+| `tag` 留空，`dry_run` 勾选 | 用当前分支 HEAD 构建快照，标签取 manifest 版本（`v0.1.0`）仅供参考，不发布 |
+| `tag` 填 `v0.1.0`，`dry_run` 取消 | 等同于 tag 推送：会创建 Release |
+
+不填 tag 时**强制**不发布：Release 必须对应一个真实存在的 tag，不会指向未打
+tag 的代码。
+
+## 5. 发布前置：许可材料
+
+对外分发要满足 LGPL-3.0 与随包二进制的许可义务（见
+[talen-design.md](talen-design.md) §12），因此 `preflight` 检查仓库根的
+`LICENSE`：
+
+- 该文件缺失时，**正式发布会被拒绝**（`::error`，构建不开始），因为
+  `talen/Cargo.toml` 已经声明 `license-file = "../LICENSE"` —— 缺文件意味着即将
+  发布的包不合规。
+- 快照/干跑只报警告并继续，产物不含许可文本。
+
+仓库根的 `LICENSE` 与 `NOTICE` 已在仓库中存在，两者都会被打进两个平台的产物：
+
+- `LICENSE` 是 LGPL-3.0 全文，与 `talen/kernel/LICENSE` **逐字节相同**
+  （`cmp` 校验），不另写一份变体。
+- `NOTICE` 记录上游出处（派生自 EasyTier 2.7.1，保留原作者与上游版权声明）、
+  随包二进制清单，以及 LGPL-3.0 对静态链接单文件的可重链接说明。
+
+仍未闭环的一项：`wintun.dll` 与 `Packet.dll` 的**独立许可文本**尚未随包提供，
+`NOTICE` 里已如实列为已知缺口。这一步需要在 `third_party/` 下确定许可文本的
+落位方式后再纳入门禁，现阶段不影响构建，但**对外正式分发前应补齐**。
+
+## 6. 失败排查
+
+- `collect2: fatal error: cannot find 'ld'`：Linux 缺 `mold`。`.cargo/config.toml`
+  对 gnu 目标强制 `-fuse-ld=mold`，缺了以后报错指向 `ld` 而非 `mold`。门禁的
+  `Toolchain and linker` 步骤会用一行 `gcc -fuse-ld=mold` 冒烟链接提前暴露。
+- `tag ... 与 talen/Cargo.toml 不一致`：先改 manifest 版本再打 tag，不要重打
+  已发布的 tag。
+- `tl --version 输出 '...'，期望 'tl 0.1.0'`：构建产物与 tag 版本不符，通常是有
+  未提交的版本改动或缓存污染；release 构建用 `--locked`，依赖解析不会漂移。
+- `tl 不是静态链接`：musl 目标配置被覆盖，检查 `.cargo/config.toml` 的
+  `x86_64-unknown-linux-musl` 段。
+- `release already exists`：不会出现 —— 同 tag 重跑会走 `gh release upload
+  --clobber` 覆盖资产；但如果只是想修一个包，优先用干跑验证后再推送 tag。

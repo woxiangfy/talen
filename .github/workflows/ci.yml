@@ -1,0 +1,23 @@
+name: ci
+
+# Continuous gate. All the actual checks live in `_gate.yml` so that the same
+# definition also runs before a release; this file only decides when to run it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A superseded PR run is wasted runner time, so cancel it. A push to main is
+# NOT cancelled: when CI goes red we want the run that broke it to finish and
+# say so, instead of being replaced by the next commit's run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    uses: ./.github/workflows/_gate.yml

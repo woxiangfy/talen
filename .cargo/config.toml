@@ -1,5 +1,13 @@
 # Supported build targets only: Windows MSVC and Linux gnu/musl.
 
+# Linux gnu links through mold. This is a HARD environment requirement, not an
+# optional speed knob: without `mold` on PATH every link dies with
+# "collect2: fatal error: cannot find 'ld'" (the bundled-lld -B search path
+# masks the real cause). CI installs mold explicitly in both workflows; a local
+# Linux box needs `apt-get install mold` too. Removing these blocks is fine but
+# must be done for the whole matrix at once, otherwise CI and local builds
+# silently link with different linkers.
+
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 

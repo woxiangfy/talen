@@ -1,0 +1,374 @@
+name: release
+
+# Distribution. One tag, one artefact set, one GitHub Release.
+#
+# Pipeline shape, and why:
+#   preflight — cheap (no compiler): resolve the version, prove the tag agrees
+#               with Cargo.toml, prove the licence material exists. Anything
+#               wrong here costs a minute instead of a half-hour build.
+#   gate      — the SAME reusable gate as ci.yml. A release must be a commit
+#               that passed the full check, not a commit that happened to be
+#               tagged. Reusing the definition is what keeps that true.
+#   build     — the two platforms we actually support (docs/talen-design.md
+#               §1.4: Windows x86_64 and Linux x86_64; macOS and mobile are
+#               explicitly out of scope). Each artefact is smoke-tested by
+#               running the shipped binary before it is packed.
+#   publish   — checksums, then a GitHub Release with generated notes.
+#
+# Manual runs: `workflow_dispatch` with a tag builds that tag and publishes it,
+# or with dry_run leaves the artefacts on the run for inspection. With no tag
+# it builds a snapshot of the default branch and NEVER publishes — publishing
+# always requires a real tag, so a Release can never point at untagged code.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布/构建的 tag（形如 v0.1.0）。留空 = 只构建当前分支快照，不发布。"
+        required: false
+        type: string
+      dry_run:
+        description: "只构建并保留产物，不创建 GitHub Release"
+        required: false
+        type: boolean
+        default: true
+
+# Never cancel a release halfway: a half-uploaded Release is worse than a slow
+# one. A new tag gets its own group.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history + tags: talen-native's build script shells out to `git
+          # log` for the commit date, and resolving a tag needs the tag ref.
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve version
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          # github.ref_type is 'tag' only for a tag push; this keeps the two
+          # entry points from being confused with each other.
+          REF_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+
+          raw="${INPUT_TAG:-${REF_TAG:-}}"
+          publish=false
+          tag=""
+
+          if [ -n "$raw" ]; then
+            if ! printf '%s' "$raw" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "::error::tag '$raw' 不是 v<major>.<minor>.<patch> 形式"
+              exit 1
+            fi
+            tag="$raw"
+            # Build exactly what the tag points at, never the branch head. This
+            # runs BEFORE the manifest is read below: comparing a tag against
+            # the wrong Cargo.toml would pass or fail for the wrong reason.
+            git fetch --tags --force origin >/dev/null
+            if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "::error::tag $tag 在仓库中不存在"
+              exit 1
+            fi
+            git checkout --detach "refs/tags/$tag"
+          fi
+
+          # Single source of truth for the product version: talen's manifest, as
+          # it exists in the commit that is actually going to be built. The
+          # kernel crates version independently (2.7.x, following upstream), so
+          # they are deliberately not part of this comparison.
+          cargo_version="$(
+            cargo metadata --no-deps --format-version 1 \
+              | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["version"] for p in m["packages"] if p["name"]=="talen"))'
+          )"
+
+          if [ -z "$raw" ]; then
+            # Snapshot mode: label by the manifest version, publish nothing.
+            version="$cargo_version"
+            tag="v$version"
+            echo "::notice::未指定 tag —— 只构建快照，产物仅留在本次 run（标签 $tag 仅供参考）"
+          else
+            version="${raw#v}"
+            if [ "$version" != "$cargo_version" ]; then
+              echo "::error::tag $tag 指向 $version，但 talen/Cargo.toml 是 $cargo_version —— 先改版本号再打 tag"
+              exit 1
+            fi
+            if [ "$EVENT" = "push" ] || [ "$DRY_RUN" = "false" ]; then
+              publish=true
+            fi
+          fi
+
+          # Licensing gate. Public distribution carries obligations that a
+          # private build does not (docs/talen-design.md §12: LGPL-3.0 plus the
+          # notice for the bundled wintun binary). talen/Cargo.toml already
+          # declares `license-file = "../LICENSE"`, so a missing file means the
+          # package we are about to publish is non-compliant. Refuse to publish;
+          # a dry run may continue so the build itself can still be inspected.
+          if [ ! -f LICENSE ]; then
+            msg="仓库根缺少 LICENSE（talen/Cargo.toml 声明 license-file = \"../LICENSE\"）。对外分发必须随附许可文本，补上后再发布。"
+            if [ "$publish" = "true" ]; then
+              echo "::error::$msg"
+              exit 1
+            fi
+            echo "::warning::$msg（快照模式继续，产物不含许可证文本）"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "resolved: tag=$tag version=$version publish=$publish sha=$(git rev-parse HEAD)"
+
+  # Same definition as ci.yml. Deliberately runs on the tag's commit, not the
+  # default branch head.
+  gate:
+    needs: preflight
+    uses: ./.github/workflows/_gate.yml
+    with:
+      ref: ${{ needs.preflight.outputs.sha }}
+
+  build:
+    needs: [preflight, gate]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: ubuntu-24.04
+            platform: linux-x86_64-musl
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          # mold: .cargo/config.toml forces -fuse-ld=mold for the host (gnu)
+          # targets, and build scripts always link for the host even when the
+          # final target is musl. musl-tools: provides musl-gcc for the target.
+          sudo apt-get install -qqy build-essential pkg-config mold musl-tools
+
+      # Split rather than passing an empty `targets:` string: an empty value is
+      # not a documented "no targets" spelling, and a silent default is exactly
+      # the kind of thing that produces a subtly wrong artefact.
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'Linux'
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: "35.1"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cargo build --release --locked -p talen --target x86_64-unknown-linux-musl
+          else
+            cargo build --release --locked -p talen
+          fi
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          # The commit that was actually built: on a dispatch run GITHUB_SHA is
+          # the branch head, which is not necessarily the tag we are building.
+          COMMIT: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          stage="talen-$VERSION-$PLATFORM"
+          out="target/x86_64-unknown-linux-musl/release"
+          mkdir -p "$stage"
+          install -m 0755 "$out/tl"  "$stage/tl"
+          install -m 0755 "$out/tlm" "$stage/tlm"
+
+          # Run the binary that will actually be shipped: a wrong version string
+          # means the tag and the binary disagree, and neither the checksum nor
+          # the release notes would have caught it.
+          got="$("$stage/tl" --version)"
+          [ "$got" = "tl $VERSION" ] || { echo "::error::tl --version 输出 '$got'，期望 'tl $VERSION'"; exit 1; }
+          got="$("$stage/tlm" --version)"
+          [ "$got" = "tlm $VERSION" ] || { echo "::error::tlm --version 输出 '$got'，期望 'tlm $VERSION'"; exit 1; }
+
+          # Statically linked is the entire reason for the musl target: a glibc
+          # dependency would make this tarball fail on any older distribution.
+          if ! file "$stage/tl" | grep -q 'statically linked'; then
+            file "$stage/tl"
+            echo "::error::tl 不是静态链接，musl 目标配置可能被覆盖"
+            exit 1
+          fi
+
+          # Present on a real release (preflight guarantees it); absent on a
+          # snapshot taken before the file exists. NOTICE carries the upstream
+          # attribution LGPL-3.0 requires and the list of bundled binaries.
+          if [ -f LICENSE ]; then cp LICENSE "$stage/"; fi
+          if [ -f NOTICE ]; then cp NOTICE "$stage/"; fi
+
+          {
+            printf 'talen %s\n' "$VERSION"
+            printf 'platform: %s (musl, statically linked, LTO, stripped)\n' "$PLATFORM"
+            printf 'commit: %s\n' "$COMMIT"
+            printf 'built: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf 'contents: tl (full, embedded management page), tlm (mini, headless)\n'
+            printf 'run: ./tl --help   # full 需要 root 或 CAP_NET_ADMIN\n'
+          } > "$stage/BUILD-INFO.txt"
+
+          tar -czf "talen-$VERSION-$PLATFORM.tar.gz" "$stage"
+          sha256sum "talen-$VERSION-$PLATFORM.tar.gz" > "talen-$VERSION-$PLATFORM.tar.gz.sha256"
+          ls -l "$stage" talen-*.tar.gz*
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          COMMIT: ${{ needs.preflight.outputs.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "talen-$env:VERSION-$env:PLATFORM"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item 'target/release/tl.exe'  "$stage/tl.exe"
+          Copy-Item 'target/release/tlm.exe' "$stage/tlm.exe"
+          # wintun.dll is a runtime requirement sitting next to the exe for real
+          # TUN mode (docs/windows-deployment.md §2); the build does not embed
+          # it (docs/talen-design.md §7.1). Packet.dll kept beside it upstream is
+          # residue no code path loads, so it is deliberately not shipped.
+          Copy-Item 'talen/kernel/native/third_party/x86_64/wintun.dll' "$stage/wintun.dll"
+
+          # Run the shipped binaries, from the staged directory, through the
+          # same path a user would.
+          foreach ($bin in @('tl', 'tlm')) {
+            $exe = (Resolve-Path "$stage/$bin.exe").Path
+            $got = & $exe --version
+            if ($LASTEXITCODE -ne 0) { throw "$bin.exe --version 退出码 $LASTEXITCODE" }
+            $got = ($got -join '').Trim()
+            if ($got -ne "$bin $env:VERSION") {
+              throw "$bin.exe --version 输出 '$got'，期望 '$bin $env:VERSION'"
+            }
+          }
+
+          if (Test-Path 'LICENSE') { Copy-Item 'LICENSE' "$stage/" }
+          if (Test-Path 'NOTICE') { Copy-Item 'NOTICE' "$stage/" }
+          @(
+            "talen $env:VERSION",
+            "platform: $env:PLATFORM (MSVC, static CRT, LTO, stripped)",
+            "commit: $env:COMMIT",
+            "built: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
+            "contents: tl.exe (full, embedded management page), tlm.exe (mini, headless), wintun.dll (real TUN adapter; must stay next to the exe)"
+          ) -join "`n" | Set-Content -Encoding utf8 "$stage/BUILD-INFO.txt"
+
+          Compress-Archive -Path $stage -DestinationPath "talen-$env:VERSION-$env:PLATFORM.zip"
+
+          # Checksum file in `sha256sum` format with LF endings: publish/ merges
+          # these on Linux and re-verifies them with `sha256sum -c`, which treats
+          # a CRLF line as a malformed entry.
+          $zip = "talen-$env:VERSION-$env:PLATFORM.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip`n" | Set-Content -NoNewline -Encoding utf8 "$zip.sha256"
+          Get-Content "$zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            talen-*.zip
+            talen-*.tar.gz
+            talen-*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [preflight, build]
+    if: needs.preflight.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify artefacts
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ls -l
+          # One combined manifest for the Release, and a proof that every
+          # artefact survived the round trip through storage intact. CRLF is
+          # stripped first: the Windows job writes its checksum file on Windows,
+          # and `sha256sum -c` rejects a CRLF line as malformed.
+          cat ./*.sha256 | tr -d '\r' > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          assets=(dist/*.zip dist/*.tar.gz dist/SHA256SUMS.txt)
+
+          # A pre-release suffix (v0.1.0-rc.1) must not become "latest".
+          flags=(--title "talen $TAG" --generate-notes --repo "$GITHUB_REPOSITORY")
+          case "$TAG" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+
+          # Re-running a release for the same tag must fix it, not fail on
+          # "release already exists" — a broken upload is exactly when you
+          # re-run.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "${assets[@]}" "${flags[@]}"
+          fi
+
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets \
+            --jq '{url: .url, assets: [.assets[].name]}'

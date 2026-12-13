@@ -56,3 +56,14 @@ go.sum
 
 # tool output
 .screenshots/
+
+# release staging and artefacts (produced by .github/workflows/release.yml,
+# see docs/release.md); never commit these
+talen-[0-9]*/
+talen-*.zip
+talen-*.tar.gz
+talen-*.sha256
+SHA256SUMS.txt
+
+# local agent workspace (session memory, scratch); not project content
+.workbuddy/

@@ -30,7 +30,11 @@
 4. **时间**：保持系统时间同步；节点发现与证书校验对时间偏差敏感。
 5. **目录**：建议独立目录，例如 `C:\talen\`，配置、日志、token 文件都放这里。
 
-> 当前构建**没有内置 `wintun.dll`**。真实网卡模式尚未在本构建实测；如果暂时只验证组网控制面，请使用 `no_tun = true`（见第 4 节），不需要驱动。
+> `wintun.dll` **不内嵌在 exe 里**，但发布包
+> （`talen-<version>-windows-x86_64.zip`）已经随附，解压后与 `tl.exe` / `tlm.exe`
+> 同目录即可。自行编译的构建需要从 `talen/kernel/native/third_party/x86_64/` 取一份
+> 放过去。真实网卡模式尚未在本构建实测；如果暂时只验证组网控制面，请使用
+> `no_tun = true`（见第 4 节），不需要驱动。
 
 > 状态查询走本机命名管道（`\\.\pipe\talen-<名称>`），**不监听任何端口、不需要放行防火墙**，也只有本机进程能连。
 
@@ -315,7 +319,8 @@ tcp_stun_servers = ["stun-tcp.example.com:3478"]   # 可选，TCP 打洞用
 
 ## 7. 真实网卡模式（wintun）
 
-1. 把对应架构的 `wintun.dll` 放到 exe 同目录（当前构建不内置）。
+1. 确认 `wintun.dll` 与 exe 同目录：发布包已随附；自行编译时从
+   `talen/kernel/native/third_party/x86_64/` 取。
 2. 配置改为：
 
 ```toml
