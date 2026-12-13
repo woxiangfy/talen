@@ -1,0 +1,68 @@
+[package]
+name = "talen"
+description = "Talen: single-file VPN node; full embeds a loopback management page, mini emits read-only status."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../LICENSE"
+
+[lib]
+name = "talen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tl"
+path = "src/bin/full.rs"
+required-features = ["ui"]
+
+[[bin]]
+name = "tlm"
+path = "src/bin/mini.rs"
+
+[features]
+default = ["ui"]
+# Presentation layer (embedded static page + loopback HTTP) for the full variant.
+ui = ["dep:rand", "dep:toml", "dep:windows"]
+
+[dependencies]
+anyhow.workspace = true
+easytier = { workspace = true, features = [
+    "aes-gcm",
+    "dhcp-ipv4",
+    "icmp-proxy",
+    "logging",
+    "proxy-cidr-monitor",
+    "smoltcp",
+    "tun",
+    "management-rpc",
+    "endpoint-discovery",
+] }
+tokio = { workspace = true, features = [
+    "macros",
+    "rt",
+    "signal",
+    "time",
+    "net",
+    "io-util",
+] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+toml = { workspace = true, optional = true }
+log.workspace = true
+rand = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# Owner-only DACL on the UI token file; only compiled for the `ui` feature.
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+# Service Control Manager registration and the service dispatcher runtime.
+windows-service = "0.8.1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Services",
+] }

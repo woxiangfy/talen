@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="270" viewBox="0 0 760 200" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+  <rect x="20" y="20" width="160" height="160" rx="36" fill="#0F766E"/>
+  <g transform="translate(20 20) scale(1.25)"><polygon points="64.00,22.00 100.37,43.00 100.37,85.00 64.00,106.00 27.63,85.00 27.63,43.00" fill="none" stroke="#FFFFFF" stroke-width="9" stroke-linejoin="round"/><circle cx="64.00" cy="22.00" r="8" fill="#FFFFFF"/><circle cx="100.37" cy="43.00" r="8" fill="#FDE68A"/><circle cx="100.37" cy="85.00" r="8" fill="#FFFFFF"/><circle cx="64.00" cy="106.00" r="8" fill="#FFFFFF"/><circle cx="27.63" cy="85.00" r="8" fill="#FFFFFF"/><circle cx="27.63" cy="43.00" r="8" fill="#FFFFFF"/></g>
+  <text x="212" y="102" font-size="66" font-weight="700" letter-spacing="-1" fill="#0E1526">Talen</text>
+  <text x="214" y="146" font-size="19" letter-spacing="5" fill="#5B6472">SINGLE-FILE MESH NODE</text>
+</svg>

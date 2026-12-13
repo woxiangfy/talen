@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Talen</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20128%20128'%3E%3Crect%20width='128'%20height='128'%20rx='28'%20fill='%230F766E'/%3E%3Cpolygon%20points='64,22%20100.4,43%20100.4,85%2064,106%2027.6,85%2027.6,43'%20fill='none'%20stroke='%23fff'%20stroke-width='9'%20stroke-linejoin='round'/%3E%3Ccircle%20cx='64'%20cy='22'%20r='8'%20fill='%23fff'/%3E%3Ccircle%20cx='100.4'%20cy='43'%20r='8'%20fill='%23FDE68A'/%3E%3Ccircle%20cx='100.4'%20cy='85'%20r='8'%20fill='%23fff'/%3E%3Ccircle%20cx='64'%20cy='106'%20r='8'%20fill='%23fff'/%3E%3Ccircle%20cx='27.6'%20cy='85'%20r='8'%20fill='%23fff'/%3E%3Ccircle%20cx='27.6'%20cy='43'%20r='8'%20fill='%23fff'/%3E%3C/svg%3E" />
+  <style>
+    :root { color-scheme: dark; }
+    body { font-family: system-ui, "Segoe UI", sans-serif; margin: 2rem; background: #0f1115; color: #e6e6e6; }
+    h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+    h2 { font-size: 1rem; margin: 2rem 0 .5rem; color: #cbd3e1; }
+    .muted { color: #8a93a6; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { padding: .5rem .6rem; border-bottom: 1px solid #2a2f3a; text-align: left; vertical-align: top; font-size: .9rem; }
+    th { color: #aab3c5; font-weight: 600; }
+    .ok { color: #4ade80; }
+    .idle { color: #f59e0b; }
+    code { color: #9ecbff; }
+    input { background: #161a22; color: #e6e6e6; border: 1px solid #2a2f3a; border-radius: 6px; padding: .4rem .5rem; width: 100%; box-sizing: border-box; }
+    button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: .5rem .9rem; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: default; }
+  </style>
+</head>
+<body>
+  <h1>Talen</h1>
+  <p class="muted" id="meta">加载中…</p>
+  <p class="muted">网络内核：talen</p>
+
+  <h2>实例</h2>
+  <table>
+    <thead><tr><th>实例</th><th>状态</th><th>本机地址</th><th>在线节点</th><th>监听</th></tr></thead>
+    <tbody id="instances"></tbody>
+  </table>
+
+  <h2>节点</h2>
+  <table>
+    <thead><tr><th>实例</th><th>节点</th><th>直连</th><th>连接</th><th>延迟</th><th>丢包</th><th>接收/发送</th></tr></thead>
+    <tbody id="peers"></tbody>
+  </table>
+
+  <h2>路由</h2>
+  <table>
+    <thead><tr><th>实例</th><th>节点</th><th>主机名</th><th>地址</th><th>开销</th><th>路径延迟</th><th>代理网段</th></tr></thead>
+    <tbody id="routes"></tbody>
+  </table>
+
+  <h2>配置</h2>
+  <form id="configForm" autocomplete="off">
+    <table>
+      <tbody>
+        <tr><th style="width:180px">网络名称</th><td><input id="cfgNetworkName" required /></td></tr>
+        <tr><th>网络密钥</th><td><input id="cfgNetworkSecret" type="password" placeholder="留空表示不修改" /></td></tr>
+        <tr><th>本机地址</th><td><input id="cfgIpv4" placeholder="10.144.144.1/24" /></td></tr>
+        <tr><th>监听</th><td><input id="cfgListeners" placeholder="tcp://0.0.0.0:11010, udp://0.0.0.0:11010" /></td></tr>
+        <tr><th>主机名</th><td><input id="cfgHostname" /></td></tr>
+        <tr><th>MTU</th><td><input id="cfgMtu" type="number" min="576" max="65535" placeholder="1380" /></td></tr>
+      </tbody>
+    </table>
+    <p><button type="submit">保存并重启实例</button> <span class="muted" id="cfgStatus"></span></p>
+  </form>
+
+  <script>
+    const token = new URLSearchParams(location.search).get('token') || '';
+    const query = '?token=' + encodeURIComponent(token);
+
+    const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'
+    }[c]));
+
+    const bytes = (n) => {
+      if (!n) return '0 B';
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let i = 0, v = n;
+      while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+      return v.toFixed(v >= 10 || i === 0 ? 0 : 1) + ' ' + units[i];
+    };
+
+    const getJSON = async (path) => {
+      const resp = await fetch(path + query, { cache: 'no-store', credentials: 'same-origin' });
+      if (!resp.ok) throw new Error(path + ' -> HTTP ' + resp.status);
+      return resp.json();
+    };
+
+    function renderInstances(snap) {
+      const time = new Date(snap.updated_unix * 1000).toLocaleTimeString();
+      document.getElementById('meta').textContent = `pid ${snap.pid} · 更新 ${time} · 实例 ${snap.instances.length}`;
+      document.getElementById('instances').innerHTML = snap.instances.map((i) => `
+        <tr>
+          <td>${esc(i.instance_name)}<br><span class="muted">${esc(i.instance_id)}</span></td>
+          <td class="${i.running ? 'ok' : 'idle'}">${i.running ? '运行中' : '未就绪'}</td>
+          <td>${esc(i.ipv4 || '-')}</td>
+          <td>${i.peer_count}</td>
+          <td>${(i.listeners && i.listeners.length) ? i.listeners.map(esc).join('<br>') : '-'}</td>
+        </tr>`).join('') || '<tr><td colspan="5" class="muted">无实例</td></tr>';
+    }
+
+    function renderPeers(peers) {
+      const rows = [];
+      for (const p of peers) {
+        if (!p.conns.length) {
+          rows.push(`<tr><td>${esc(p.instance)}</td><td>${p.peer_id}</td><td>${p.directly_connected ? '是' : '否'}</td><td colspan="4" class="muted">无连接</td></tr>`);
+        }
+        for (const c of p.conns) {
+          rows.push(`
+            <tr>
+              <td>${esc(p.instance)}</td>
+              <td>${p.peer_id}<br><span class="muted">${esc(c.conn_id)}</span></td>
+              <td>${p.directly_connected ? '是' : '否'}</td>
+              <td>${esc(c.network_name || '-')}${c.is_closed ? ' <span class="idle">已关闭</span>' : ''}</td>
+              <td>${c.latency_ms ? c.latency_ms.toFixed(1) + ' ms' : '-'}</td>
+              <td>${(c.loss_rate * 100).toFixed(2)}%</td>
+              <td>${bytes(c.rx_bytes)} / ${bytes(c.tx_bytes)}</td>
+            </tr>`);
+        }
+      }
+      document.getElementById('peers').innerHTML = rows.join('') || '<tr><td colspan="7" class="muted">无节点</td></tr>';
+    }
+
+    function renderRoutes(routes) {
+      document.getElementById('routes').innerHTML = routes.map((r) => `
+        <tr>
+          <td>${esc(r.instance)}</td>
+          <td>${r.peer_id}<br><span class="muted">下一跳 ${r.next_hop_peer_id}</span></td>
+          <td>${esc(r.hostname || '-')}</td>
+          <td>${esc(r.ipv4 || '-')}</td>
+          <td>${r.cost}</td>
+          <td>${r.path_latency_ms ? r.path_latency_ms.toFixed(1) + ' ms' : '-'}</td>
+          <td>${(r.proxy_cidrs && r.proxy_cidrs.length) ? r.proxy_cidrs.map(esc).join('<br>') : '-'}</td>
+        </tr>`).join('') || '<tr><td colspan="7" class="muted">无路由</td></tr>';
+    }
+
+    async function refresh() {
+      try {
+        const [status, peers, routes] = await Promise.all([
+          getJSON('/api/status'),
+          getJSON('/api/peers'),
+          getJSON('/api/routes'),
+        ]);
+        renderInstances(status);
+        renderPeers(peers);
+        renderRoutes(routes);
+      } catch (error) {
+        document.getElementById('meta').textContent = '读取失败：' + error.message;
+      }
+    }
+
+    async function loadConfig() {
+      try {
+        const cfg = await getJSON('/api/config');
+        document.getElementById('cfgNetworkName').value = cfg.network_name || '';
+        document.getElementById('cfgIpv4').value = cfg.ipv4 || '';
+        document.getElementById('cfgListeners').value = (cfg.listeners || []).join(', ');
+        document.getElementById('cfgHostname').value = cfg.hostname || '';
+        document.getElementById('cfgMtu').value = cfg.mtu ?? '';
+        document.getElementById('cfgNetworkSecret').placeholder = cfg.has_secret ? '已设置，留空表示不修改' : '未设置';
+      } catch (error) {
+        document.getElementById('cfgStatus').textContent = '读取配置失败：' + error.message;
+      }
+    }
+
+    document.getElementById('configForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const status = document.getElementById('cfgStatus');
+      const button = event.target.querySelector('button');
+      const patch = {
+        network_name: document.getElementById('cfgNetworkName').value.trim(),
+        ipv4: document.getElementById('cfgIpv4').value.trim(),
+        listeners: document.getElementById('cfgListeners').value.split(',').map((s) => s.trim()).filter(Boolean),
+        hostname: document.getElementById('cfgHostname').value.trim(),
+      };
+      const secret = document.getElementById('cfgNetworkSecret').value;
+      if (secret) patch.network_secret = secret;
+      const mtu = document.getElementById('cfgMtu').value;
+      if (mtu) patch.mtu = Number(mtu);
+
+      button.disabled = true;
+      status.textContent = '保存并重启中…';
+      try {
+        const resp = await fetch('/api/config' + query, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify(patch),
+        });
+        const result = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(result.error || ('HTTP ' + resp.status));
+        status.textContent = '已保存并重启';
+        document.getElementById('cfgNetworkSecret').value = '';
+        await loadConfig();
+        await refresh();
+      } catch (error) {
+        status.textContent = '失败：' + error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    refresh();
+    setInterval(refresh, 2000);
+    loadConfig();
+  </script>
+</body>
+</html>

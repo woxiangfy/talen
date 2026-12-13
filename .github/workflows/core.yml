@@ -1,0 +1,55 @@
+name: core
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "talen/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/workflows/core.yml"
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: "35.1"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Owned crates only: vendored upstream sources are kept as-is and are not
+      # reformatted. Warnings are reported but do not fail the build.
+      - name: Format
+        run: cargo fmt -p talen -- --check
+
+      - name: Check mini
+        run: cargo check -p talen --all-targets
+
+      - name: Check full
+        run: cargo check -p talen --all-targets --features ui
+
+      # 校验内核 CLI 路径（management + cli）仍能编译，防止 optional 依赖
+      # 与 feature 门控漂移。
+      - name: Check kernel cli
+        run: cargo check -p talen-native --features cli
+
+      # 产品层测试不覆盖内核逻辑，内核 lib 单元测试在此单独执行。
+      # 需要 root、真实网络或 TUN 的集成/组网测试仍留在测试机手工执行。
+      - name: Test kernel
+        run: cargo test -p talen-core --lib
+
+      - name: Test product
+        run: cargo test -p talen --features ui
