@@ -46,7 +46,7 @@ hyper = { workspace = true, features = ["client", "http1"], optional = true }
 hyper-util = { workspace = true, features = ["tokio"], optional = true }
 idna = "1.1"
 atomic-shim.workspace = true
-ordered_hash_map = "0.6.1"
+indexmap = "2"
 parking_lot.workspace = true
 reed-solomon-erasure = "6.0"
 percent-encoding.workspace = true
@@ -184,7 +184,7 @@ lzo = ["dep:lzokay-native"]
 [dev-dependencies]
 futures = { workspace = true, features = ["executor"] }
 # Tests read the (easytier.flag) annotations off the schema itself.
-prost-reflect = "0.16.4"
+prost-reflect.workspace = true
 
 [target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

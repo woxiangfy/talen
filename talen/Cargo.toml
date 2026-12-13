@@ -7,7 +7,6 @@ rust-version.workspace = true
 license-file = "../LICENSE"
 
 [lib]
-name = "talen"
 path = "src/lib.rs"
 
 [[bin]]
@@ -61,8 +60,8 @@ windows = { workspace = true, optional = true, features = [
     "Win32_System_Threading",
 ] }
 # Service Control Manager registration and the service dispatcher runtime.
-windows-service = "0.8.1"
-windows-sys = { version = "0.61", features = [
+windows-service.workspace = true
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Services",
 ] }

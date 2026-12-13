@@ -14,7 +14,7 @@ use atomic_shim::AtomicU64;
 use cidr::{IpCidr, Ipv4Cidr, Ipv6Cidr, Ipv6Inet};
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::DashMap;
-use ordered_hash_map::OrderedHashMap;
+use indexmap::IndexMap;
 use parking_lot::{RwLock, lock_api::RwLockUpgradableReadGuard};
 use petgraph::{
     Directed,
@@ -892,10 +892,10 @@ struct InterfacePeerSnapshot {
 // constructed with all infos synced from all peers.
 struct SyncedRouteInfo {
     default_easytier_version: String,
-    peer_infos: RwLock<OrderedHashMap<PeerId, RoutePeerInfo>>,
+    peer_infos: RwLock<IndexMap<PeerId, RoutePeerInfo>>,
     // Keep the original protobuf bytes so unknown fields survive multi-hop propagation.
     raw_peer_infos: DashMap<PeerId, RawRoutePeerInfo>,
-    conn_map: RwLock<OrderedHashMap<PeerId, RouteConnInfo>>,
+    conn_map: RwLock<IndexMap<PeerId, RouteConnInfo>>,
     foreign_network: DashMap<ForeignNetworkRouteInfoKey, ForeignNetworkRouteInfoEntry>,
     group_trust_map: DashMap<PeerId, HashMap<String, Vec<u8>>>,
     group_trust_map_cache: DashMap<PeerId, Arc<Vec<String>>>, // cache for group trust map, should sync with group_trust_map
@@ -1000,7 +1000,7 @@ impl SyncedRouteInfo {
 
     fn collect_trusted_credentials(
         &self,
-        peer_infos: &OrderedHashMap<PeerId, RoutePeerInfo>,
+        peer_infos: &IndexMap<PeerId, RoutePeerInfo>,
         network_secret: Option<&str>,
         now: i64,
     ) -> (
@@ -1070,7 +1070,7 @@ impl SyncedRouteInfo {
 
     fn collect_non_reusable_credential_owners<F>(
         &self,
-        peer_infos: &OrderedHashMap<PeerId, RoutePeerInfo>,
+        peer_infos: &IndexMap<PeerId, RoutePeerInfo>,
         all_trusted: &HashMap<Vec<u8>, TrustedCredentialPubkey>,
         mut is_peer_active: F,
     ) -> (HashMap<Vec<u8>, PeerId>, BTreeSet<PeerId>)
@@ -1155,7 +1155,7 @@ impl SyncedRouteInfo {
 
     fn update_credential_groups(
         &self,
-        peer_infos: &OrderedHashMap<PeerId, RoutePeerInfo>,
+        peer_infos: &IndexMap<PeerId, RoutePeerInfo>,
         all_trusted: &HashMap<Vec<u8>, TrustedCredentialPubkey>,
     ) {
         let _group_trust_lock = self.group_trust_update_lock.lock();
@@ -1176,7 +1176,7 @@ impl SyncedRouteInfo {
     }
 
     fn collect_revoked_credential_peers(
-        peer_infos: &OrderedHashMap<PeerId, RoutePeerInfo>,
+        peer_infos: &IndexMap<PeerId, RoutePeerInfo>,
         prev_trusted: &HashSet<Vec<u8>>,
         all_trusted: &HashMap<Vec<u8>, TrustedCredentialPubkey>,
     ) -> BTreeSet<PeerId> {
@@ -1255,8 +1255,8 @@ impl SyncedRouteInfo {
             let mut peer_infos = self.peer_infos.write();
             let mut conn_map = self.conn_map.write();
             for peer_id in &peer_ids {
-                peer_infos.remove(peer_id);
-                conn_map.remove(peer_id);
+                peer_infos.shift_remove(peer_id);
+                conn_map.shift_remove(peer_id);
             }
         }
 
@@ -1536,6 +1536,8 @@ impl SyncedRouteInfo {
             guard.with_upgraded(|peer_infos| {
                 new.last_update = Some(Timestamp::now());
                 new.version = new_version;
+                // 与原有序哈希表一致：更新已有条目时移到表尾。
+                peer_infos.shift_remove(&my_peer_id);
                 peer_infos.insert(my_peer_id, new)
             });
             drop(guard);
@@ -2427,9 +2429,9 @@ impl PeerRouteServiceImpl {
 
             synced_route_info: SyncedRouteInfo {
                 default_easytier_version: context.easytier_version(),
-                peer_infos: RwLock::new(OrderedHashMap::new()),
+                peer_infos: RwLock::new(IndexMap::new()),
                 raw_peer_infos: DashMap::with_shard_amount(small_map_shard_amount()),
-                conn_map: RwLock::new(OrderedHashMap::new()),
+                conn_map: RwLock::new(IndexMap::new()),
                 foreign_network: DashMap::with_shard_amount(small_map_shard_amount()),
                 group_trust_map: DashMap::with_shard_amount(small_map_shard_amount()),
                 group_trust_map_cache: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -5321,10 +5323,18 @@ mod tests {
             Some(BTreeSet::from([2, 3]))
         );
 
-        service_impl.synced_route_info.conn_map.write().remove(&2);
+        service_impl
+            .synced_route_info
+            .conn_map
+            .write()
+            .shift_remove(&2);
         assert!(!service_impl.reconcile_my_conn_info(&snapshot, false));
 
-        service_impl.synced_route_info.conn_map.write().remove(&3);
+        service_impl
+            .synced_route_info
+            .conn_map
+            .write()
+            .shift_remove(&3);
         assert!(service_impl.reconcile_my_conn_info(&snapshot, false));
         let self_row = service_impl.synced_route_info.conn_map.read();
         let self_row = self_row.get(&1).unwrap();
@@ -6377,7 +6387,7 @@ mod tests {
     #[test]
     fn credential_group_refresh_does_not_restore_removed_proof_group() {
         let service_impl = Arc::new(test_service_impl(1));
-        let mut peer_infos = OrderedHashMap::new();
+        let mut peer_infos = IndexMap::new();
         peer_infos.insert(
             3,
             RoutePeerInfo {

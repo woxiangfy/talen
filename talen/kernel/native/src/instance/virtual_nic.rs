@@ -25,7 +25,6 @@ use easytier_core::{
     },
 };
 
-use byteorder::WriteBytesExt as _;
 use bytes::{Buf, BufMut, BytesMut};
 use cidr::{Ipv4Inet, Ipv6Inet};
 use futures::{SinkExt, Stream, StreamExt, lock::BiLock, ready};
@@ -39,7 +38,6 @@ use tokio_util::bytes::Bytes;
 #[cfg(target_os = "windows")]
 use tokio_util::task::AbortOnDropHandle;
 use tun::{AbstractDevice, AsyncDevice, Configuration, Layer};
-use zerocopy::{NativeEndian, NetworkEndian};
 
 #[cfg(target_os = "windows")]
 use crate::common::ifcfg::RegistryManager;
@@ -162,15 +160,11 @@ impl TunZCPacketToBytes {
         Self { has_packet_info }
     }
 
-    pub fn fill_packet_info(
-        &self,
-        mut buf: &mut [u8],
-        proto: PacketProtocol,
-    ) -> Result<(), io::Error> {
+    pub fn fill_packet_info(&self, buf: &mut [u8], proto: PacketProtocol) -> Result<(), io::Error> {
         // flags is always 0
-        buf.write_u16::<NativeEndian>(0)?;
+        buf[..2].copy_from_slice(&0u16.to_ne_bytes());
         // write the protocol as network byte order
-        buf.write_u16::<NetworkEndian>(proto.into_pi_field()?)?;
+        buf[2..4].copy_from_slice(&proto.into_pi_field()?.to_be_bytes());
         Ok(())
     }
 }
@@ -1761,7 +1755,22 @@ impl NicCtx {
 mod tests {
     use crate::common::{error::Error, global_ctx::tests::get_mock_global_ctx};
 
-    use super::{NicCtx, VirtualNic};
+    use super::{NicCtx, PacketProtocol, TunZCPacketToBytes, VirtualNic};
+
+    // Windows 的 `into_pi_field` 本就没有实现（该路径只在 unix 类平台用到）。
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn packet_info_header_is_flags_then_network_order_protocol() {
+        let mut buf = [0xFF; 4];
+        TunZCPacketToBytes::new(true)
+            .fill_packet_info(&mut buf, PacketProtocol::IPv4)
+            .unwrap();
+        assert_eq!(u16::from_ne_bytes([buf[0], buf[1]]), 0);
+        assert_eq!(
+            u16::from_be_bytes([buf[2], buf[3]]),
+            PacketProtocol::IPv4.into_pi_field().unwrap()
+        );
+    }
 
     #[test]
     fn udp_fec_mtu_reserves_overhead_once() {

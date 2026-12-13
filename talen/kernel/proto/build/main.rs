@@ -60,18 +60,30 @@ fn get_cargo_target_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(target_dir.to_path_buf())
 }
 
+/// Single source of truth for the bundled protoc; keep it equal to the CI
+/// `arduino/setup-protoc` version in `_gate.yml` and `release.yml`.
+#[cfg(target_os = "windows")]
+const PROTOC_VERSION: &str = "35.1";
+
 #[cfg(target_os = "windows")]
 fn download_protoc() -> PathBuf {
-    let out_dir = get_cargo_target_dir().unwrap().join("protobuf");
+    // Version-scoped cache directory: bumping the constant unpacks a fresh
+    // protoc instead of silently reusing the previously downloaded one.
+    let out_dir = get_cargo_target_dir()
+        .unwrap()
+        .join("protobuf")
+        .join(PROTOC_VERSION);
     let fname = out_dir.join("bin/protoc.exe");
     if fname.exists() {
-        println!("cargo:info=use existing protoc: {:?}", fname);
+        println!("cargo:info=use existing protoc {PROTOC_VERSION}: {fname:?}");
         return fname;
     }
 
-    println!("cargo:info=need download protoc, please wait...");
+    println!("cargo:info=need download protoc {PROTOC_VERSION}, please wait...");
 
-    let url = "https://github.com/protocolbuffers/protobuf/releases/download/v26.0-rc1/protoc-26.0-rc-1-win64.zip";
+    let url = format!(
+        "https://github.com/protocolbuffers/protobuf/releases/download/v{PROTOC_VERSION}/protoc-{PROTOC_VERSION}-win64.zip"
+    );
     let response = reqwest::blocking::get(url).unwrap();
     println!("{:?}", response);
     let mut content = response

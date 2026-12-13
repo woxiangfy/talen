@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "talen",
     "talen/kernel/native",
@@ -40,6 +40,10 @@ easytier-proto = { package = "talen-proto", version = "2.7.1", path = "talen/ker
 futures = { version = "0.3", default-features = false }
 gethostname = "1.1"
 guarden = "0.3"
+hickory-client = "0.25.2"
+hickory-proto = "0.25.2"
+hickory-resolver = "0.25.2"
+hickory-server = "0.25.2"
 # Keep HMAC/SHA2 on digest 0.10, shared by stun_codec 0.4 and snow 0.10.
 # Upgrade this crypto family together when those upstream constraints move.
 hmac = "0.12.1"
@@ -49,13 +53,22 @@ hyper-util = { version = "0.1", default-features = false }
 indoc = "2.0.7"
 log = "0.4"
 mimalloc = "0.1.52"
+# Unix-only (netns/ifaddrs/mknod); native declares it under cfg(unix).
+nix = "0.31.3"
 once_cell = "1.21"
 parking_lot = "0.12.5"
+pbjson = "0.9.0"
+pbjson-build = "0.9.0"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.17"
 prost = "0.14.4"
+prost-build = "0.14.4"
+prost-reflect = "0.16.4"
 prost-types = "0.14.4"
+prost-wkt-types = "0.7.2"
 quanta = "0.12"
+quinn = "0.11.12"
+quinn-proto = "0.11.18"
 # rand 0.10 / x25519-dalek 3 require a coordinated RNG trait migration.
 rand = "0.8.8"
 reqwest = { version = "0.13.5", default-features = false }
@@ -71,7 +84,6 @@ stun_codec = "0.4.0"
 sys-locale = "0.3"
 tempfile = "3.27.0"
 thiserror = "2.0"
-thunk-rs = { git = "https://github.com/EasyTier/thunk.git", rev = "cbbeec75a66b7b3cf0824ae890d9d06bcfb9d1f3", default-features = false }
 tokio = { version = "1.53", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false }
 tokio-util = "0.7.19"
@@ -82,13 +94,19 @@ url = "2.5"
 uuid = "1.26.1"
 winapi = "0.3.9"
 windows = "0.62"
+windows-service = "0.8.1"
+windows-sys = "0.61"
 x25519-dalek = "2.0.1"
 # zerocopy 0.8 requires migrating the packet layout and casting APIs.
 zerocopy = "0.7.35"
+# Build-time only: proto's Windows build script unpacks the protoc archive, so
+# only the deflate decoder is needed (members pick their own back end).
+zip = { version = "8.6.0", default-features = false }
 
-[profile.dev]
-panic = "unwind"
-debug = 2
+[profile.bench]
+# Benchmarks only compare relative numbers, so skip the release-grade codegen.
+lto = false
+codegen-units = 16
 
 [profile.release]
 panic = "abort"

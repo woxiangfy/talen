@@ -125,17 +125,18 @@ UA 改动**不涉及握手内容**，对端不会因此不认——真正会互�
 
 判断：**A 是正确解**。它属独立一轮的机械重构，本轮不做，登记在此。
 
-### 3.1 五个 git 依赖指向上游 org
+### 3.1 四个 git 依赖指向上游 org
 
 | 依赖 | 位置 |
 |---|---|
-| `thunk-rs`（`github.com/EasyTier/thunk`） | 根 `Cargo.toml:74` |
 | `tokio-websockets`（`EasyTier/tokio-websockets`） | `native/Cargo.toml:99` |
 | `tun-easytier`（`EasyTier/rust-tun`） | `native/Cargo.toml:114` |
-| `service-manager`（`EasyTier/service-manager-rs`） | `native/Cargo.toml:210` |
-| `kcp-sys`（`EasyTier/kcp-sys`） | `native/Cargo.toml:212` |
+| `service-manager`（`EasyTier/service-manager-rs`） | `native/Cargo.toml:202` |
+| `kcp-sys`（`EasyTier/kcp-sys`） | `native/Cargo.toml:204` |
 
-卡点：这五个都 pin 了具体 `rev`，**能编译不代表上游不会删库/改 rev**。彻底解绑需自己 fork 或用 crates.io 版本，涉及构建可复现性，不是字符串替换。
+原第 5 个 `thunk-rs` 已删除（仅服务 Win7 兼容与 VC-LTL 体积优化），登记见 `docs/cargo-dependency-plan.md` P2-12。
+
+卡点：这四个都 pin 了具体 `rev`，**能编译不代表上游不会删库/改 rev**。彻底解绑需自己 fork 或用 crates.io 版本，涉及构建可复现性，不是字符串替换。
 
 ### 3.2 遗留二进制
 

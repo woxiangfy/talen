@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use ordered_hash_map::OrderedHashMap;
+use indexmap::IndexMap;
 use smoltcp::wire::{Ipv4Packet, UDP_HEADER_LEN, UdpPacket};
 use tokio::{sync::mpsc, time::Instant};
 
@@ -51,7 +51,7 @@ impl UdpFragment {
 #[derive(Default)]
 pub(super) struct UdpFragments {
     local_ip: Option<Ipv4Addr>,
-    packets: OrderedHashMap<UdpFragmentKey, UdpFragment>,
+    packets: IndexMap<UdpFragmentKey, UdpFragment>,
     bytes: usize,
 }
 
@@ -77,7 +77,7 @@ impl UdpFragments {
     }
 
     fn evict_oldest(&mut self) {
-        if let Some(packet) = self.packets.pop_front() {
+        if let Some((_, packet)) = self.packets.shift_remove_index(0) {
             self.bytes -= packet.bytes;
         }
     }
@@ -86,8 +86,8 @@ impl UdpFragments {
         let now = Instant::now();
         while self
             .packets
-            .front()
-            .is_some_and(|packet| now.duration_since(packet.last_seen) >= Self::TIMEOUT)
+            .first()
+            .is_some_and(|(_, packet)| now.duration_since(packet.last_seen) >= Self::TIMEOUT)
         {
             self.evict_oldest();
         }
@@ -184,6 +184,7 @@ impl UdpFragments {
         };
         self.bytes += context.bytes;
         // Replacing an entry moves it to the back, keeping expiry and LRU order.
+        self.packets.shift_remove(&key);
         self.packets.insert(key, context);
         while self.packets.len() > Self::CAPACITY || self.bytes > Self::MAX_BYTES {
             self.evict_oldest();

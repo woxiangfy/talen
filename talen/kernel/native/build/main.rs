@@ -1,5 +1,4 @@
 use cfg_aliases::cfg_aliases;
-use std::env;
 
 #[cfg(target_os = "windows")]
 struct WindowsBuild {}
@@ -112,13 +111,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 target_env = "ohos"
             )
         }
-    }
-
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    // enable thunk-rs when target os is windows and arch is x86_64 or i686
-    if target_os == "windows" && (target_arch == "x86" || target_arch == "x86_64") {
-        thunk::thunk();
     }
 
     #[cfg(target_os = "windows")]

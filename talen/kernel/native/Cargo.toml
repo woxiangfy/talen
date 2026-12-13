@@ -42,7 +42,7 @@ log = { workspace = true, features = ["std"] }
 tracing-subscriber = { workspace = true, features = [
     "registry",
 ], optional = true }
-derive_more = { version = "2.1.1", features = ["full"] }
+derive_more.workspace = true
 console-subscriber = { version = "0.5.0", optional = true }
 indoc.workspace = true
 paste = "1.0"
@@ -87,8 +87,8 @@ pin-project-lite.workspace = true
 atomic_refcell = "0.1.14"
 atomic-write-file = { version = "0.3.1", optional = true }
 
-quinn = { version = "0.11.12", optional = true, features = ["ring"] }
-quinn-proto = { version = "0.11.18", optional = true }
+quinn = { workspace = true, optional = true, features = ["ring"] }
+quinn-proto = { workspace = true, optional = true }
 seahash = { version = "4.1.0", optional = true }
 
 rustls = { workspace = true, features = [
@@ -114,14 +114,6 @@ tokio-rustls = { workspace = true, optional = true }
 tun = { package = "tun-easytier", git = "https://github.com/EasyTier/rust-tun", rev = "43621f70b02c47086b40d34fdde997719668a6c0", features = [
     "async",
 ], optional = true }
-# for net ns
-nix = { version = "0.31.3", features = [
-    "sched",
-    "socket",
-    "ioctl",
-    "net",
-    "fs",
-] }
 
 uuid = { workspace = true, features = [
     "v4",
@@ -141,9 +133,6 @@ anyhow.workspace = true
 
 url = { workspace = true, features = ["serde"] }
 percent-encoding.workspace = true
-
-# for tun packet
-byteorder = "1.5.0"
 
 # for proxy
 cidr = { workspace = true, features = ["serde"] }
@@ -212,12 +201,12 @@ service-manager = { git = "https://github.com/EasyTier/service-manager-rs.git", 
 kcp-sys = { git = "https://github.com/EasyTier/kcp-sys", rev = "268533568d734ae89dc89603078da3ca522effe1", optional = true }
 
 # for dns connector
-hickory-resolver = { version = "0.25.2", optional = true }
-hickory-proto = { version = "0.25.2", optional = true }
+hickory-resolver = { workspace = true, optional = true }
+hickory-proto = { workspace = true, optional = true }
 
 # for magic dns
-hickory-client = { version = "0.25.2", optional = true }
-hickory-server = { version = "0.25.2", features = [
+hickory-client = { workspace = true, optional = true }
+hickory-server = { workspace = true, features = [
     "resolver",
 ], optional = true }
 
@@ -235,6 +224,16 @@ hyper = { workspace = true, features = ["client", "http1"], optional = true }
 hyper-util = { workspace = true, features = ["tokio"], optional = true }
 natpmp = { version = "0.5.0", optional = true }
 xmltree = { version = "0.12", optional = true }
+
+# net ns / ifaddrs / mknod 只在 Unix 目标上使用，Windows 构建不再解析该 crate。
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = [
+    "sched",
+    "socket",
+    "ioctl",
+    "net",
+    "fs",
+] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))'.dependencies]
 machine-uid = "0.6.0"
@@ -261,9 +260,9 @@ windows = { workspace = true, features = [
     "Win32_Security_Authorization",
     "Win32_Devices_DeviceAndDriverInstallation",
 ] }
-encoding = "0.2"
+encoding_rs = "0.8"
 winreg = "0.56"
-windows-service = "0.8.1"
+windows-service.workspace = true
 winapi = { workspace = true, features = ["impl-default"] }
 
 [target.'cfg(not(windows))'.dependencies]
@@ -288,9 +287,6 @@ jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1", features = [
 cfg_aliases = "0.2.2"
 globwalk = "0.9.1"
 regex = "1"
-thunk-rs = { workspace = true, features = [
-    "win7",
-] }
 
 
 [dev-dependencies]
@@ -516,11 +512,10 @@ bin-dir = "{ name }-freebsd-13.2-x86_64/{ bin }{ binary-ext }"
 
 [package.metadata.cargo-machete]
 ignored = [
-    # Used by build/main.rs, including the Windows-only thunk setup.
+    # Used by build/main.rs.
     "cfg_aliases",
     "globwalk",
     "regex",
-    "thunk-rs",
     # Referenced by serde attributes or enabled for allocator feature unification.
     "humantime-serde",
     "jemalloc-sys",
