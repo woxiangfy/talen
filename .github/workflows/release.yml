@@ -235,11 +235,17 @@ jobs:
 
           # Statically linked is the entire reason for the musl target: a glibc
           # dependency would make this tarball fail on any older distribution.
-          if ! file "$stage/tl" | grep -q 'statically linked'; then
-            file "$stage/tl"
-            echo "::error::tl 不是静态链接，musl 目标配置可能被覆盖"
-            exit 1
-          fi
+          # `file` reports a musl PIE build as "static-pie linked", not
+          # "statically linked", so its wording is not the assertion -- the
+          # absence of a dynamic loader (PT_INTERP) is. Checking the segment
+          # table also covers `tlm`, which the old wording-based check skipped.
+          for bin in tl tlm; do
+            file "$stage/$bin"
+            if readelf -l "$stage/$bin" | grep -q INTERP; then
+              echo "::error::$bin 依赖动态链接器（存在 PT_INTERP），musl 目标配置可能被覆盖"
+              exit 1
+            fi
+          done
 
           # Present on a real release (preflight guarantees it); absent on a
           # snapshot taken before the file exists. NOTICE carries the upstream
