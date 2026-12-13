@@ -3,9 +3,10 @@ name: release
 # Distribution. One tag, one artefact set, one GitHub Release.
 #
 # Pipeline shape, and why:
-#   preflight — cheap (no compiler): resolve the version, prove the tag agrees
-#               with Cargo.toml, prove the licence material exists. Anything
-#               wrong here costs a minute instead of a half-hour build.
+#   preflight — cheap (no compiler): derive the tag from talen/Cargo.toml,
+#               prove the commit being shipped actually carries that version,
+#               prove the licence material exists. Anything wrong here costs a
+#               minute instead of a half-hour build.
 #   gate      — the SAME reusable gate as ci.yml. A release must be a commit
 #               that passed the full check, not a commit that happened to be
 #               tagged. Reusing the definition is what keeps that true.
@@ -15,21 +16,20 @@ name: release
 #               running the shipped binary before it is packed.
 #   publish   — checksums, then a GitHub Release with generated notes.
 #
-# Manual runs: `workflow_dispatch` with a tag builds that tag and publishes it,
-# or with dry_run leaves the artefacts on the run for inspection. With no tag
-# it builds a snapshot of the default branch and NEVER publishes — publishing
-# always requires a real tag, so a Release can never point at untagged code.
+# Manual runs: `workflow_dispatch` releases the version declared in
+# talen/Cargo.toml. There is deliberately no tag input — the manifest already
+# names the version, and a hand-typed tag is exactly how a tag ends up naming a
+# version the binary does not report. The tag is cut at the dispatched commit
+# when it does not exist yet (and only when actually publishing), so a release
+# never needs an out-of-band `git tag && git push`. `dry_run` builds and leaves
+# the artefacts on the run: no tag, no GitHub Release.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      tag:
-        description: "要发布/构建的 tag（形如 v0.1.0）。留空 = 只构建当前分支快照，不发布。"
-        required: false
-        type: string
       dry_run:
-        description: "只构建并保留产物，不创建 GitHub Release"
+        description: "只构建并保留产物，不创建 tag、不创建 GitHub Release"
         required: false
         type: boolean
         default: true
@@ -52,13 +52,17 @@ jobs:
   preflight:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # Tag creation is the only write this job needs: the tag is derived from the
+    # manifest and cut here when it does not exist yet.
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
       publish: ${{ steps.resolve.outputs.publish }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           # Full history + tags: talen-native's build script shells out to `git
           # log` for the commit date, and resolving a tag needs the tag ref.
@@ -71,58 +75,80 @@ jobs:
         id: resolve
         env:
           EVENT: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          # github.ref_type is 'tag' only for a tag push; this keeps the two
-          # entry points from being confused with each other.
+          # github.ref_type is 'tag' only for a tag push. A manual run supplies
+          # no tag at all: the manifest decides, and the tag is derived from it.
           REF_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
           set -euo pipefail
 
-          raw="${INPUT_TAG:-${REF_TAG:-}}"
-          publish=false
-          tag=""
-
-          if [ -n "$raw" ]; then
-            if ! printf '%s' "$raw" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-              echo "::error::tag '$raw' 不是 v<major>.<minor>.<patch> 形式"
-              exit 1
-            fi
-            tag="$raw"
-            # Build exactly what the tag points at, never the branch head. This
-            # runs BEFORE the manifest is read below: comparing a tag against
-            # the wrong Cargo.toml would pass or fail for the wrong reason.
-            git fetch --tags --force origin >/dev/null
-            if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-              echo "::error::tag $tag 在仓库中不存在"
-              exit 1
-            fi
-            git checkout --detach "refs/tags/$tag"
-          fi
-
           # Single source of truth for the product version: talen's manifest, as
           # it exists in the commit that is actually going to be built. The
           # kernel crates version independently (2.7.x, following upstream), so
           # they are deliberately not part of this comparison.
-          cargo_version="$(
+          manifest_version() {
             cargo metadata --no-deps --format-version 1 \
               | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["version"] for p in m["packages"] if p["name"]=="talen"))'
-          )"
+          }
 
-          if [ -z "$raw" ]; then
-            # Snapshot mode: label by the manifest version, publish nothing.
-            version="$cargo_version"
-            tag="v$version"
-            echo "::notice::未指定 tag —— 只构建快照，产物仅留在本次 run（标签 $tag 仅供参考）"
-          else
-            version="${raw#v}"
-            if [ "$version" != "$cargo_version" ]; then
-              echo "::error::tag $tag 指向 $version，但 talen/Cargo.toml 是 $cargo_version —— 先改版本号再打 tag"
+          raw="${REF_TAG:-}"
+          version=""
+          tag=""
+          publish=false
+          create=false
+
+          # Tags cut since this clone would otherwise be invisible, and the
+          # "already exists" branch below would re-cut a tag that is right there
+          # on the remote.
+          git fetch --tags --force origin >/dev/null
+
+          if [ -n "$raw" ]; then
+            # Tag push: build exactly what the tag points at, never the branch
+            # head. A pushed tag always exists, so this cannot be "missing" --
+            # failing loudly beats silently building something else.
+            if ! git rev-parse -q --verify "refs/tags/$raw" >/dev/null; then
+              echo "::error::tag $raw 在仓库中不存在"
               exit 1
             fi
-            if [ "$EVENT" = "push" ] || [ "$DRY_RUN" = "false" ]; then
-              publish=true
+            git checkout --detach "refs/tags/$raw"
+            tag="$raw"
+            version="${raw#v}"
+          else
+            # Manual run: read the version, derive the tag from it. No tag input,
+            # because a hand-typed tag is exactly how a tag ends up naming a
+            # version the binary does not report.
+            version="$(manifest_version)"
+            tag="v$version"
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              head="$(git rev-parse HEAD)"
+              pointed="$(git rev-parse "refs/tags/$tag^{commit}")"
+              # Same version, tag already cut: this is a re-run of a release, so
+              # build the tagged commit again. Say so, because the dispatched
+              # commit may be ahead of it (someone forgot to bump the version).
+              if [ "$pointed" != "$head" ]; then
+                echo "::notice::tag $tag 已存在，指向 ${pointed:0:12}（本次提交 ${head:0:12}）—— 按该 tag 构建并重发产物；发新版本请先改 talen/Cargo.toml"
+              fi
+              git checkout --detach "refs/tags/$tag"
+            else
+              create=true
             fi
+          fi
+
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::由版本号 $version 得到的 tag '$tag' 不是 v<major>.<minor>.<patch> 形式"
+            exit 1
+          fi
+
+          # The invariant, checked on whatever commit is now checked out: the tag
+          # must name the version the binary in that commit will report.
+          cargo_version="$(manifest_version)"
+          if [ "$version" != "$cargo_version" ]; then
+            echo "::error::tag $tag 指向 $version，但该提交里 talen/Cargo.toml 是 $cargo_version"
+            exit 1
+          fi
+
+          if [ "$EVENT" = "push" ] || [ "$DRY_RUN" = "false" ]; then
+            publish=true
           fi
 
           # Licensing gate. Public distribution carries obligations that a
@@ -137,7 +163,25 @@ jobs:
               echo "::error::$msg"
               exit 1
             fi
-            echo "::warning::$msg（快照模式继续，产物不含许可证文本）"
+            echo "::warning::$msg（dry run 继续，产物不含许可证文本）"
+          fi
+
+          # Side effect last: everything above is a check, and a run that failed
+          # one of them must not leave a tag behind. Cutting the tag is part of
+          # publishing, not of building, so a dry run never leaves one. Annotated
+          # to match the existing `talen v0.1.0` shape, and pushed with
+          # GITHUB_TOKEN, so it does not re-trigger the tag-push run -- this run
+          # stays the one that builds and publishes it.
+          if [ "$create" = "true" ]; then
+            if [ "$publish" = "true" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -a "$tag" -m "talen $tag"
+              git push origin "refs/tags/$tag"
+              echo "::notice::tag $tag 不存在，已在 $(git rev-parse HEAD) 创建并推送"
+            else
+              echo "::notice::tag $tag 尚不存在 —— dry run 不创建，正式发布时才创建"
+            fi
           fi
 
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -167,7 +211,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.preflight.outputs.sha }}
           fetch-depth: 0
@@ -247,9 +291,10 @@ jobs:
             fi
           done
 
-          # Present on a real release (preflight guarantees it); absent on a
-          # snapshot taken before the file exists. NOTICE carries the upstream
-          # attribution LGPL-3.0 requires and the list of bundled binaries.
+          # Present on a real release (preflight refuses to publish without it);
+          # absent only on a dry run of a commit that predates the file. NOTICE
+          # carries the upstream attribution LGPL-3.0 requires and the list of
+          # bundled binaries.
           if [ -f LICENSE ]; then cp LICENSE "$stage/"; fi
           if [ -f NOTICE ]; then cp NOTICE "$stage/"; fi
 
@@ -318,7 +363,7 @@ jobs:
           "$hash  $zip`n" | Set-Content -NoNewline -Encoding utf8 "$zip.sha256"
           Get-Content "$zip.sha256"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: ${{ matrix.platform }}
           path: |
@@ -336,7 +381,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
