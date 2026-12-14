@@ -493,8 +493,10 @@ easytier-windows-x86_64/
 | `tl.exe` | 12.9 MB（13,535,232 B） |
 
 > 上表是 2026-12-13 那次**单次 `cargo build --release -p talen`** 的结果：两变体共享
-> `ui`，所以大小相同。此后发版改为两次构建（mini 走 `--no-default-features`），
-> `tlm.exe` 会比 `tl.exe` 小，但**单独构建后的体积尚未复测**，故不填具体数字。
+> `ui`，所以大小相同。此后发版改为两次构建（mini 走 `--no-default-features`）。
+> 2026-12-14 v0.1.4 的 CI 构建给出首个分开构建的实测（Linux musl，`strip`）：
+> `tl` 13,378,448 B（12.8 MB）、`tlm` 13,153,168 B（12.5 MB）——**mini 只比 full 小
+> 约 0.2 MB**，说明 `ui` 特性不是体积主因，达标要靠裁依赖而不是切变体。
 
 说明：
 
