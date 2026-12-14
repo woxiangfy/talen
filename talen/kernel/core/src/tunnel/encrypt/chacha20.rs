@@ -1,6 +1,6 @@
 use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, Key, KeyInit};
-use rand::{RngCore, rngs::OsRng};
-use zerocopy::{AsBytes, FromBytes};
+use rand::Rng;
+use zerocopy::{FromBytes, IntoBytes};
 
 use crate::packet::{StandardAeadTail, ZCPacket};
 
@@ -36,6 +36,7 @@ impl Encryptor for ChaCha20Cipher {
 
         let tail = StandardAeadTail::ref_from_suffix(zc_packet.payload())
             .unwrap()
+            .1
             .clone();
 
         let nonce = tail.nonce.into();
@@ -78,7 +79,7 @@ impl Encryptor for ChaCha20Cipher {
             .transpose()?
             .unwrap_or_else(|| {
                 let mut nonce = [0u8; StandardAeadTail::NONCE_SIZE];
-                OsRng.fill_bytes(&mut nonce);
+                rand::rng().fill_bytes(&mut nonce);
                 nonce.into()
             });
 
@@ -145,7 +146,7 @@ mod tests {
 
         assert_eq!(packet1.payload(), packet2.payload());
 
-        let tail = StandardAeadTail::ref_from_suffix(packet1.payload()).unwrap();
+        let tail = StandardAeadTail::ref_from_suffix(packet1.payload()).unwrap().1;
         assert_eq!(tail.nonce, nonce);
 
         cipher.decrypt(&mut packet1).unwrap();

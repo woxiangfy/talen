@@ -4,7 +4,7 @@
 //! restricted token file; the first successful token request also issues a
 //! session cookie so later polls do not repeat the token in the URL.
 
-use rand::RngCore as _;
+use rand::Rng as _;
 
 pub(crate) const SESSION_COOKIE: &str = "talen_session";
 
@@ -45,7 +45,7 @@ impl Auth {
 
 fn random_token() -> String {
     let mut bytes = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

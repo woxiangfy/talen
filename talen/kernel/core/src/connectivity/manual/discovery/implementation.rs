@@ -5,7 +5,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Empty};
 use hyper::{Request, header};
 use hyper_util::rt::TokioIo;
-use rand::{Rng as _, seq::SliceRandom};
+use rand::{RngExt as _, seq::{IndexedRandom, SliceRandom}};
 use rustls::pki_types::ServerName;
 #[cfg(feature = "system-certificates")]
 use rustls_platform_verifier::BuilderVerifierExt as _;
@@ -330,7 +330,7 @@ fn resolve_http_redirect(location: &str, base: &Url) -> anyhow::Result<ResolvedH
         .query_pairs()
         .filter_map(|(_, value)| Url::parse(&value).ok())
         .collect::<Vec<_>>();
-    if let Some(url) = candidates.choose(&mut rand::thread_rng()).cloned() {
+    if let Some(url) = candidates.choose(&mut rand::rng()).cloned() {
         return Ok(ResolvedHttpEndpoint {
             url,
             source: HttpEndpointSource::RedirectQuery,
@@ -370,7 +370,7 @@ fn resolve_http_body(body: &str) -> anyhow::Result<ResolvedHttpEndpoint> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
-    candidates.shuffle(&mut rand::thread_rng());
+    candidates.shuffle(&mut rand::rng());
     for candidate in candidates {
         if let Ok(url) = Url::parse(candidate) {
             return Ok(ResolvedHttpEndpoint {
@@ -404,8 +404,8 @@ pub(crate) fn resolve_http_endpoint(
 
 fn choose_weighted<T>(options: &[(T, u64)]) -> Option<&T> {
     let total_weight = options.iter().map(|(_, weight)| *weight).sum();
-    let mut rng = rand::thread_rng();
-    let selected = rng.gen_range(0..total_weight);
+    let mut rng = rand::rng();
+    let selected = rng.random_range(0..total_weight);
     let mut accumulated = 0;
 
     for (item, weight) in options {
@@ -431,7 +431,7 @@ pub(crate) async fn resolve_txt_endpoint(
         .filter_map(|candidate| Url::parse(candidate).ok())
         .collect::<Vec<_>>();
     candidates
-        .choose(&mut rand::thread_rng())
+        .choose(&mut rand::rng())
         .cloned()
         .ok_or_else(|| {
             anyhow::anyhow!(

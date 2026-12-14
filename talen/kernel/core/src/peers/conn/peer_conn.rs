@@ -22,7 +22,6 @@ use prost::Message;
 use tokio::{sync::broadcast, task::JoinSet};
 
 use tracing::Instrument;
-use zerocopy::AsBytes;
 
 use snow::{HandshakeState, params::NoiseParams};
 
@@ -590,7 +589,7 @@ impl PeerConn {
         }
 
         let hs_req = req.encode_to_vec();
-        let mut zc_packet = ZCPacket::new_with_payload(hs_req.as_bytes());
+        let mut zc_packet = ZCPacket::new_with_payload(hs_req.as_slice());
         zc_packet.fill_peer_manager_hdr(
             self.my_peer_id,
             PeerId::default(),

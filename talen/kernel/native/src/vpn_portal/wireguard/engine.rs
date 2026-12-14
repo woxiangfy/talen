@@ -19,7 +19,6 @@ use boringtun::{
     x25519::{PublicKey, StaticSecret},
 };
 use talen_core::gateway::vpn_portal::{PortalClientConfig, PortalSession};
-use rand::rngs::OsRng;
 use tokio::{
     sync::{Mutex, mpsc, watch},
     task::JoinSet,
@@ -529,7 +528,10 @@ impl PortalEngine {
 }
 
 fn new_attached_identity_private_key() -> [u8; 32] {
-    StaticSecret::random_from_rng(OsRng).to_bytes()
+    use rand::Rng as _;
+    let mut key = [0u8; 32];
+    rand::rng().fill_bytes(&mut key);
+    StaticSecret::from(key).to_bytes()
 }
 
 fn is_handshake_initiation(packet: &[u8]) -> bool {

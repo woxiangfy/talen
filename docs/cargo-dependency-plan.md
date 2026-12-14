@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | 只保留未完成项：P2 待决策 4 项、P3 工程化 4 项。已完成项（P0-1、P1-1~P1-9、P2-1/2/3/5/8/9/10/12）只作结论登记，不再跟踪 |
-| 最近更新 | 2026-12-13（归档 P2-9、P2-10，待办前移） |
+| 文档状态 | 只保留未完成项：P2 待决策 2 项、P3 工程化 4 项。已完成项（P0-1、P1-1~P1-9、P2-1/2/3/5/6/7/8/9/10/12）只作结论登记，不再跟踪 |
+| 最近更新 | 2026-12-14（归档 P2-6、P2-7） |
 | 分析对象 | 根 `Cargo.toml`、`talen/Cargo.toml`、`talen/kernel/{proto,core,native}/Cargo.toml`、`Cargo.lock`、`.cargo/config.toml`、`.github/workflows/*` |
 | 判据 | 是否**阻断发布/门禁**、是否**减少实际编译量**、是否**降低版本漂移与构建环境风险**；不按「版本号不好看」排序 |
 | 工具现状 | 本机无 `cargo-outdated` / `cargo-machete` / `cargo-udeps` / `cargo-deny`；版本判断只基于仓库内真实依赖树 |
@@ -15,26 +15,28 @@
 
 已完成（归档，不再展开）：发布阻断（根 `LICENSE`）已闭环；构建期瘦身（proto 构建闭包 296 → 243、`Cargo.lock` 691 → 665）；Windows 无用依赖收敛（`nix` 进 `cfg(unix)`、`winapi` 退出自有代码、`thunk-rs` 删除）；版本治理收口（15 个家族进 `[workspace.dependencies]`、`resolver = "3"`、protoc 单一版本 35.1）；低风险替换（删 `byteorder`、`encoding` → `encoding_rs`、`ordered_hash_map` → `indexmap`）；wasm 段落清理；`full` 不再启用 `openssl-crypto`（vendored OpenSSL 退出常规构建，Windows full 闭包 628 → 621，AEAD 回落到已在树中的 ring 后端）；`easytier*` 依赖键与 lib 名改为 `talen-*`（133 个 `.rs` 文件的 crate 路径同步，`Cargo.lock` 无变化）。
 
+RNG 与布局面协同升级（P2-6 + P2-7，2026-12-14）：`rand` 0.8.8 → 0.10.2（自有代码统一到 `rand::rng()`/`RngExt`/`random_range`，密文 nonce 仍走 CSPRNG），`x25519-dalek` 2.0.1 → 3.0.0（`StaticSecret::random_from_rng` 改取 `&mut rand::rng()`；`boringtun` 自带的 x25519 2 用 32 字节随机填充后 `StaticSecret::from` 构造，行为等价），`zerocopy` 0.7.35 → 0.8.57（`AsBytes` → `IntoBytes`、`FromZeroes` 并入 `FromBytes`、`ref_from_*` 返回 `Result` 且补齐 `KnownLayout`/`Immutable` 派生）。产品闭包 436 → 430，Linux musl 413 → 404，proto 构建闭包 243 → 242，同名多版本族 29 → 28。
+
 待办结构：
 
-1. **P2 依赖治理 4 项**分三层推进——先「协同升级 RNG 与布局」（P2-6 + P2-7 合批），再「协议面」（P2-4），P2-11 只做定期对齐、不主动替换。
+1. **P2 依赖治理 2 项**：只剩「协议面」（P2-4）；P2-11 只做定期对齐、不主动替换。
 2. **P3 工程化 4 项**：MSRV job → `[workspace.lints]` → 依赖健康工具 → 更新自动化。
-3. 剩余 29 组同名多版本依赖中，P2-6/P2-7/P2-4 直接收敛 8 组以上，其余由平台绑定与构建期工具链带来，不单独处理。
+3. 剩余 28 组同名多版本依赖中，P2-4 直接收敛 2 组（`parking_lot`/`parking_lot_core`）并连带 2 组，其余由平台绑定与构建期工具链带来，不单独处理。
 
 ---
 
-## 2. 事实基线（2026-12-13 复核）
+## 2. 事实基线（2026-12-14 复核）
 
 | 指标 | 当前值 | 采集方式 |
 |---|---|---|
 | toolchain | cargo / rustc 1.98.1 | `cargo --version` |
 | edition / MSRV / resolver | 2024 / 1.95 / **3** | 根 `Cargo.toml` |
-| `Cargo.lock` 包数 | **665** | `Select-String '^name = ' Cargo.lock` |
-| 产品闭包（Windows x86_64） | **436** | `cargo tree -p talen --target x86_64-pc-windows-msvc -e normal --prefix none` |
-| 产品闭包（Linux musl） | 413 | 同上，target 换 `x86_64-unknown-linux-musl`（`nix` 在 musl 仍需要） |
-| proto 构建闭包（Windows） | **243** | `cargo tree -p talen-proto --target x86_64-pc-windows-msvc -e normal,build --prefix none` |
-| full 特性闭包（Windows） | **621** | `cargo tree -p talen-native --features full --target x86_64-pc-windows-msvc -e normal,build --prefix none`（去重计数；移除 `openssl-crypto` 前为 628） |
-| 同名多版本依赖族 | **29** | `cargo tree -d --target all`（明细见附录 A；不要用 `Cargo.lock` 的 name 计数，会把未被任何 feature 激活的可选项也算进去） |
+| `Cargo.lock` 包数 | **665** | `Select-String '^name = ' Cargo.lock`；其中 `rand 0.8.8`/`zerocopy 0.7.35` 只剩 `kcp-sys`（git fork）声明，未开 `kcp` 特性时不进图 |
+| 产品闭包（Windows x86_64） | **430** | `cargo tree -p talen --target x86_64-pc-windows-msvc -e normal --prefix none` |
+| 产品闭包（Linux musl） | **404** | 同上，target 换 `x86_64-unknown-linux-musl`（`nix` 在 musl 仍需要） |
+| proto 构建闭包（Windows） | **242** | `cargo tree -p talen-proto --target x86_64-pc-windows-msvc -e normal,build --prefix none` |
+| full 特性闭包（Windows） | **624** | `cargo tree -p talen-native --features full --target x86_64-pc-windows-msvc -e normal,build --prefix none`（去重计数；含 `kcp-sys` 的 rand 0.8/zerocopy 0.7 与 x25519-dalek 3 带来的 curve25519-dalek 5/fiat-crypto 0.3） |
+| 同名多版本依赖族 | **28** | `cargo tree -d --target all`（明细见附录 A；不要用 `Cargo.lock` 的 name 计数，会把未被任何 feature 激活的可选项也算进去） |
 | `winapi` 反向依赖 | 3 条：`network-interface`、`quanta`、`parking_lot_core 0.8`（经 `reed-solomon-erasure`） | `cargo tree -i winapi` |
 | 根 `LICENSE` | 存在（LGPL-3.0，与 `talen/kernel/LICENSE` 逐字节一致）+ `NOTICE` | `cmp`；`release.yml` preflight 通过 |
 | CI 门禁 | `_gate.yml`（linux+windows），`ci.yml`/`release.yml` 复用，均带 `--locked` | `.github/workflows/` |
@@ -48,12 +50,10 @@
 
 | 序号 | ID | 层 | 位置 | 现象 | 动作 | 门槛 / 验证 |
 |---|---|---|---|---|---|---|
-| 1 | P2-6 | B 协同升级 | 根 `Cargo.toml:73`、`core/Cargo.toml:55` | `rand 0.8.8` 与树内 `rand 0.9.5`/`0.10.2` 并存（`uuid 1.26` 已用 0.10）；`rand_core`/`rand_chacha`/`getrandom` 三类多版本都由此线带来 | 与 `x25519-dalek 3` 迁移一起排期，升到 0.10 代 | `test -p talen-core --lib`；密钥生成与打洞路径回归；附录 A 中 `rand*`/`rand_chacha`/`getrandom` 收敛到单代 |
-| 2 | P2-7 | B 协同升级 | 根 `Cargo.toml:99-100` | `zerocopy 0.7.35` 与树内 0.8 并存 | 0.8 改了 `AsBytes`/`FromBytes`/cast 相关 API，需逐处改 packet 布局代码；与 P2-6 同批做 | `check`/`test` 全量；packet-info 头与 FEC 分片布局单测；人工核对字节布局未变 |
-| 3 | P2-4 | C 协议面 | `core/Cargo.toml:48` | `reed-solomon-erasure 6.0` 拖入 `parking_lot 0.11`→`lru 0.7`→`hashbrown 0.12`→`ahash 0.7`→`getrandom 0.2` | 换 `reed-solomon-simd` 或自维护 | **必须互通验证**：编码产物与旧实现逐字节对比，再在测试机做双端互通；保留旧实现一个版本作回滚开关 |
+| 1 | P2-4 | C 协议面 | `core/Cargo.toml:48` | `reed-solomon-erasure 6.0` 拖入 `parking_lot 0.11`→`lru 0.7`→`hashbrown 0.12`→`ahash 0.7`→`getrandom 0.2` | 换 `reed-solomon-simd` 或自维护 | **必须互通验证**：编码产物与旧实现逐字节对比，再在测试机做双端互通；保留旧实现一个版本作回滚开关 |
 | — | P2-11 | D 不主动动 | `native/Cargo.toml:99,114,199,201` | 4 个**功能** git 依赖：`tokio-websockets` fork、`tun-easytier`、`service-manager`、`kcp-sys`，rev 固定 | 不替换；只做定期上游对齐检查（看能否切回 crates.io 发版） | 上游有 tag 时再评估，改动走独立提交 |
 
-顺序理由：B 层两项互相牵连（同为 RNG/布局面），必须合批；C 层是唯一碰线上协议的项，排最后并单独在测试机验证。
+顺序理由：C 层是唯一碰线上协议的项，需单独在测试机验证；P2-11 只做对齐检查，不排期。
 
 ---
 
@@ -90,9 +90,9 @@
 
 ## 7. 风险与注意事项
 
-1. 任何特性收敛（P2-6/P2-7 会动 feature 声明）都会改变**特性统一结果**，表现为「某 crate 缺 feature」的编译错误——按报错逐个显式打开，不要退回 `[patch]`。
+1. 任何特性收敛都会改变**特性统一结果**，表现为「某 crate 缺 feature」的编译错误——按报错逐个显式打开，不要退回 `[patch]`。P2-6/P2-7 即按此处理（`zerocopy` 补 `KnownLayout`/`Immutable`、`from_toml` 等调用点补 `Rng`/`RngExt` 双导入）。
 2. P2-4（FEC 替换）是唯一碰线上协议的项，必须双端互通验证，并保留旧实现一个版本作为回滚开关。
-3. P2-7 改的是网络数据结构所在的 crate：必须逐处确认字节布局未变（packet-info 4 字节头、FEC 分片、`into_pi_field` 路径），不能只看编译通过。
+3. P2-7 已完成：升级只改派生与 API 形态（`IntoBytes`/`KnownLayout`/`Immutable`），packet 结构体字段、`#[repr]` 与 `ref_from_prefix`/`ref_from_suffix` 的切片语义均未变，字节布局不变；`packet`/FEC 相关单测与 `talen-core` 1009 个 lib 用例全部通过。
 4. protoc 的真实下载分支未在本机端到端验证（GitHub release 资产连通性不稳）；CI 的 protoc 由 `setup-protoc` 提供，不走下载。升级 protoc 时需检查生成物 `git diff` 是否只有版本注释变化。
 5. CI 的 windows job 覆盖 `cfg(windows)` 编译；本机只跑 Linux 门禁等于没验证。
 6. 本机跑 `talen-native` lib 测试有两个前提：`PATH` 需含 `talen/kernel/native/third_party/x86_64`（否则加载不到 `Packet.dll`，报 `STATUS_DLL_NOT_FOUND`），并用 `-j 2` 防 OOM。另有 5 个环境性失败（DNS 端口 10048 占用、加地址 5010 已存在、RPC bind 10049、faketcp 找不到 `Loopback Pseudo-Interface 1`、UDP v6 打洞超时），与依赖改动无关，不要当成回归。
@@ -100,17 +100,19 @@
 
 ---
 
-## 附录 A：同名多版本依赖族（29 组，`cargo tree -d --target all`）
+## 附录 A：同名多版本依赖族（28 组，`cargo tree -d --target all`）
 
 按来源分组，格式为 `依赖 并存版本`：
 
-- 密码学/随机（8）：`chacha20 0.9/0.10`、`cpufeatures 0.2/0.3`、`getrandom 0.2/0.3/0.4`、`rand 0.8/0.9/0.10`、`rand_chacha 0.3/0.9`、`rand_core 0.6/0.9/0.10`、`zerocopy 0.7/0.8`、`zerocopy-derive 0.7/0.8`
+- 密码学/随机（7）：`chacha20 0.9/0.10`、`cpufeatures 0.2/0.3`、`curve25519-dalek 4/5`、`fiat-crypto 0.2/0.3`、`getrandom 0.2/0.3/0.4`、`rand 0.9/0.10`、`rand_core 0.6/0.9/0.10`
 - 构建期（4）：`globwalk 0.8/0.9`、`itertools 0.11/0.14`、`prettyplease 0.2/0.3`、`syn 1.0/2.0/3.0`
 - 平台绑定（4）：`core-foundation 0.9/0.10`（macOS）、`r-efi 5.3/6.0`（UEFI）、`redox_syscall 0.2/0.5`（Redox）、`windows-sys 0.52/0.59/0.61`
 - 容器/同步（3）：`hashbrown 0.12/0.14/0.15/0.17`、`parking_lot 0.11/0.12`、`parking_lot_core 0.8/0.9`
 - 配置/序列化/其它（10）：`base64 0.22/0.23`、`bitflags 1.3/2.13`、`nix 0.29/0.31`（仅 unix）、`serde_spanned 0.6/1.1`、`thiserror 1.0/2.0`、`thiserror-impl 1.0/2.0`、`toml 0.8/1.1`、`toml_datetime 0.6/1.1`、`toml_edit 0.22/0.25`、`winnow 0.7/1.0`
 
-收敛预期：P2-6 消掉 `rand`/`rand_core`/`rand_chacha`/`getrandom` 的多代；P2-7 消掉 `zerocopy`/`zerocopy-derive`；P2-4 消掉 `parking_lot 0.11`、`parking_lot_core 0.8`，并连带 `hashbrown 0.12`、`ahash 0.7`（同时清掉 `winapi` 的第三条反向依赖）。其余（平台绑定、构建期工具链、两代 `toml`）暂不处理。
+P2-6/P2-7 已收敛：`zerocopy 0.7/0.8`、`zerocopy-derive 0.7/0.8`、`rand_chacha 0.3/0.9` 三组消失；`rand 0.8` 退出默认图（仅 `kcp-sys` 声明保留在 lock 中）。新增代价是 `curve25519-dalek 4/5`、`fiat-crypto 0.2/0.3`：`x25519-dalek 3` 用 curve25519 5，而 `snow 0.10` 仍钉 curve25519 4。
+
+收敛预期：P2-4 消掉 `parking_lot 0.11`、`parking_lot_core 0.8`，并连带 `hashbrown 0.12`、`ahash 0.7`（同时清掉 `winapi` 的第三条反向依赖，`getrandom 0.2` 只剩 `rand_core 0.6`/`crypto-common` 一条）。`rand_core 0.6` 由 `boringtun` 的 `x25519-dalek 2` 与 `crypto-common` 持有，无法在不动 `boringtun` 的前提下消除。其余（平台绑定、构建期工具链、两代 `toml`）暂不处理。
 
 ## 附录 B：工具缺口
 
