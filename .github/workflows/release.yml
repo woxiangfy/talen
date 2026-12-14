@@ -173,6 +173,18 @@ jobs:
             echo "::warning::$msg（dry run 继续，产物不含许可证文本）"
           fi
 
+          # The Windows archives ship wintun.dll, whose prebuilt-binaries licence
+          # (WireGuard LLC) is not LGPL-3.0 and must travel with the binary.
+          # Same rule as LICENSE: a real publish refuses, a dry run warns.
+          if [ ! -f talen/kernel/native/third_party/WINTUN-LICENSE.txt ]; then
+            msg="缺少 talen/kernel/native/third_party/WINTUN-LICENSE.txt（Windows 包随发 wintun.dll，其许可文本必须随包提供）。"
+            if [ "$publish" = "true" ]; then
+              echo "::error::$msg"
+              exit 1
+            fi
+            echo "::warning::$msg（dry run 继续，产物不含该许可文本）"
+          fi
+
           # Side effect last: everything above is a check, and a run that failed
           # one of them must not leave a tag behind. Cutting the tag is part of
           # publishing, not of building, so a dry run never leaves one. Annotated
@@ -365,8 +377,14 @@ jobs:
           # it (docs/talen-design.md §7.1). Both variants can enable TUN, so
           # both archives carry it. Packet.dll kept beside it upstream is
           # residue no code path loads, so it is deliberately not shipped.
+          #
+          # WINTUN-LICENSE.txt is the driver's own licence (WireGuard LLC
+          # prebuilt-binaries licence, not LGPL-3.0): it is a condition of
+          # redistributing the signed dll, so it ships next to it, not only in
+          # the source tree.
           foreach ($stage in @($full, $mini)) {
             Copy-Item 'talen/kernel/native/third_party/x86_64/wintun.dll' "$stage/wintun.dll"
+            Copy-Item 'talen/kernel/native/third_party/WINTUN-LICENSE.txt' "$stage/wintun-LICENSE.txt"
             if (Test-Path 'LICENSE') { Copy-Item 'LICENSE' "$stage/" }
             if (Test-Path 'NOTICE') { Copy-Item 'NOTICE' "$stage/" }
           }
@@ -389,7 +407,7 @@ jobs:
             "platform: $env:PLATFORM (MSVC, static CRT, LTO, stripped)",
             "commit: $env:COMMIT",
             "built: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
-            "contents: tl.exe, wintun.dll (real TUN adapter; must stay next to the exe)"
+            "contents: tl.exe, wintun.dll (real TUN adapter; must stay next to the exe), wintun-LICENSE.txt"
           ) -join "`n" | Set-Content -Encoding utf8 "$full/BUILD-INFO.txt"
 
           @(
@@ -398,7 +416,7 @@ jobs:
             "platform: $env:PLATFORM (MSVC, static CRT, LTO, stripped)",
             "commit: $env:COMMIT",
             "built: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
-            "contents: tlm.exe, wintun.dll (real TUN adapter; must stay next to the exe)"
+            "contents: tlm.exe, wintun.dll (real TUN adapter; must stay next to the exe), wintun-LICENSE.txt"
           ) -join "`n" | Set-Content -Encoding utf8 "$mini/BUILD-INFO.txt"
 
           foreach ($stage in @($full, $mini)) {

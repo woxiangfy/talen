@@ -1,0 +1,29 @@
+# Patch-level dependency updates only.
+#
+# This repo is a pinned fork: kernel crates follow upstream semantics and four
+# git dependencies are fixed to specific revisions, so nothing here is chasing
+# the newest version. The one thing that is worth automating is the security
+# channel: a patch release of a direct dependency is the only kind of update
+# that can be taken without a review of upstream behaviour.
+#
+# Major/minor bumps stay manual (docs/cargo-dependency-plan.md §5: no version
+# chasing without a tool run backing the decision). Git-sourced dependencies
+# cannot be updated by Dependabot at all, so the four pinned forks are ignored
+# implicitly.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps"
+    ignore:
+      # Keep it to patch releases: anything else changes behaviour and needs
+      # the gate plus a human read, which is exactly what a bot PR skips.
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"

@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 范围 | 根 `Cargo.toml`、`talen/Cargo.toml`、`talen/kernel/{proto,core,native}/Cargo.toml`、`Cargo.lock`、`.cargo/config.toml`、`.github/workflows/*` |
-| 状态 | 只列未完成项：P3 3 项；P2-11 仅定期对齐、不排期。已完成项不再登记 |
+| 状态 | 只列未完成项：P3 2 项；P2-11 仅定期对齐、不排期。已完成项不再登记 |
 | 判据 | 是否阻断发布/门禁、是否减少实际编译量、是否降低版本漂移风险；不按「版本号不好看」排序 |
 | 工具 | 仍无 `cargo-outdated`/`cargo-machete`/`cargo-udeps`/`cargo-deny`；判断只基于仓库内真实依赖树 |
 
@@ -13,7 +13,12 @@
 |---|---|---|---|---|---|---|
 | 1 | P3-2 | `[workspace.lints]` | 根 `Cargo.toml` | lints 只写在 `_gate.yml` 的 clippy 步骤，且仅 `-p talen` + `correctness`/`suspicious` 两组；`talen-native`/`talen-core` 无配置继承 | 收敛到 workspace，对 vendored kernel 单独放宽（理由保留在 `_gate.yml` 的 clippy 注释） | `clippy -p talen --all-targets` 与 kernel 检查均通过 |
 | 2 | P3-3 | 依赖健康工具 | 开发环境 | 四个工具都未安装 | `cargo-deny`（先 `bans.multiple-versions = "warn"` 跑一轮，把第 3 节 26 组登记基线再收紧）、`cargo-udeps`（nightly）、`cargo-outdated` | 能产出基线报告 |
-| 3 | P3-4 | 更新自动化 | `.github/dependabot.yml`（不存在） | 无自动升级通道 | 只开 `cargo`、只开 patch 级、只针对 workspace 直接依赖，排除 vendored 目录涉及的包 | PR 只动 patch 版本 |
+
+P3-4（已完成）：`.github/dependabot.yml` 已落地，只开 `cargo`、只开 patch 级
+（`ignore` 拦掉 semver-major / semver-minor），周频、单次最多 5 个 PR。四个 git
+依赖 Dependabot 本身不处理，故未单列 ignore。首轮 PR 到达后需确认它是否也会
+对 kernel 成员 manifest 提 patch PR——若噪声过大，再按包名逐个 ignore，而不是
+关掉整条通道。
 
 P2-11（不排期）：`native/Cargo.toml` 的 4 个功能 fork——`tokio-websockets`、`tun-easytier`、`service-manager`、`kcp-sys`，rev 固定。不替换，只做定期上游对齐检查（看能否切回 crates.io 发版），有 tag 时再评估，改动走独立提交。
 

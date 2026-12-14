@@ -26,6 +26,10 @@ git tag v0.1.0
 git push origin main --tags
 ```
 
+也可以不打 tag：在 `Actions → release → Run workflow` 里取消 `dry_run`，由
+manifest 版本推导出 tag，不存在时由 `preflight` 自动创建并推送后再构建发布
+（见第 4 节）。两条路的产物与校验完全一致，区别只是 tag 由谁打。
+
 `release.yml` 在 tag 推送后按顺序执行：
 
 | 阶段 | 做什么 | 失败意味着 |
@@ -46,8 +50,8 @@ git push origin main --tags
 
 | 平台 | 文件 | 内容 |
 | --- | --- | --- |
-| Windows x86_64 | `talen-<version>-windows-x86_64.zip` | `tl.exe`（full）、`wintun.dll`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
-| Windows x86_64 | `talen-mini-<version>-windows-x86_64.zip` | `tlm.exe`（mini，无 `ui` 特性）、`wintun.dll`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Windows x86_64 | `talen-<version>-windows-x86_64.zip` | `tl.exe`（full）、`wintun.dll`、`wintun-LICENSE.txt`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Windows x86_64 | `talen-mini-<version>-windows-x86_64.zip` | `tlm.exe`（mini，无 `ui` 特性）、`wintun.dll`、`wintun-LICENSE.txt`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
 | Linux x86_64 | `talen-<version>-linux-x86_64-musl.tar.gz` | `tl`（full）、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
 | Linux x86_64 | `talen-mini-<version>-linux-x86_64-musl.tar.gz` | `tlm`（mini，无 `ui` 特性）、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
 
@@ -56,7 +60,8 @@ git push origin main --tags
   `target/`，依赖只编译一次。
 - Windows 是 MSVC + 静态 CRT（`.cargo/config.toml` 的 `crt-static`），目标机
   不需要 VC 运行库；`wintun.dll` 必须与 exe 同目录才能启用真实网卡模式，两个
-  变体都启用它，所以两个包都携带。
+  变体都启用它，所以两个包都携带，并把 `wintun-LICENSE.txt` 一起打进 stage
+  （驱动适用 WireGuard LLC 的 prebuilt-binaries licence，见第 5 节）。
 - Linux 是 musl 静态链接，不依赖发行版 glibc 版本。
 - `Packet.dll` 虽与 `wintun.dll` 一起存放在上游 `third_party`，但产品路径
   （`-p talen`）不引用它，**不随包发布**。
@@ -66,40 +71,46 @@ git push origin main --tags
   `tlm --version`）并断言输出等于 tag 版本：版本串与 tag 不一致时，校验和与
   发布说明都发现不了。
 
-## 4. 干跑（不发布）
+## 4. 手动触发（干跑 / 直接发布）
 
-`Actions → release → Run workflow`：
+`Actions → release → Run workflow` 只有一个输入 `dry_run`，**没有 `tag` 输入**：
+tag 一律由 `talen/Cargo.toml` 的版本推导，手工填 tag 正是「tag 名与二进制自称的
+版本不一致」的来源。
 
 | 输入 | 行为 |
 | --- | --- |
-| `tag` 填 `v0.1.0`，`dry_run` 勾选 | 检出该 tag 的提交，走完整门禁与两平台构建，产物留在本次 run 的 artifacts，**不创建 Release** |
-| `tag` 留空，`dry_run` 勾选 | 用当前分支 HEAD 构建快照，标签取 manifest 版本（`v0.1.0`）仅供参考，不发布 |
-| `tag` 填 `v0.1.0`，`dry_run` 取消 | 等同于 tag 推送：会创建 Release |
+| `dry_run` 勾选（默认） | 构建当前分支 HEAD，tag 取 manifest 版本（`v0.1.3`）仅供参考，产物留在本次 run 的 artifacts，**不创建 tag、不创建 Release** |
+| `dry_run` 取消 | 构建当前提交；若该版本对应的 tag 还不存在，`preflight` 当场创建并推送（注解 tag），随后照常发布 |
+| 推送一个 `v*` tag | 检出 tag 指向的提交构建发布；tag 不存在不可能发生（推送即存在），不匹配则直接报错 |
 
-不填 tag 时**强制**不发布：Release 必须对应一个真实存在的 tag，不会指向未打
-tag 的代码。
+干跑只构建不发布，但**不检查「这个提交有没有过门禁」以外的任何捷径**：门禁与
+构建都是同一套 workflow，所以干跑通过基本等于发布能过。
 
 ## 5. 发布前置：许可材料
 
 对外分发要满足 LGPL-3.0 与随包二进制的许可义务（见
-[talen-design.md](talen-design.md) §12），因此 `preflight` 检查仓库根的
-`LICENSE`：
+[talen-design.md](talen-design.md) §12），因此 `preflight` 检查两份许可材料，
+缺任一份时**正式发布会被拒绝**（构建不开始），干跑只报警告并继续。
 
-- 该文件缺失时，**正式发布会被拒绝**（`::error`，构建不开始），因为
-  `talen/Cargo.toml` 已经声明 `license-file = "../LICENSE"` —— 缺文件意味着即将
-  发布的包不合规。
-- 快照/干跑只报警告并继续，产物不含许可文本。
+1. 仓库根的 `LICENSE` —— `talen/Cargo.toml` 声明 `license-file = "../LICENSE"`，
+   缺文件意味着即将发布的包不合规。
+2. `talen/kernel/native/third_party/WINTUN-LICENSE.txt` —— Windows 两个包都随发
+   `wintun.dll`，而该驱动适用 WireGuard LLC 的 prebuilt-binaries licence（不是
+   LGPL-3.0），许可文本必须随二进制一起分发。
 
-仓库根的 `LICENSE` 与 `NOTICE` 已在仓库中存在，两者都会被打进两个平台的产物：
+仓库根另有 `NOTICE`，它被打进全部四个产物，记录上游出处（派生自 EasyTier 2.7.1，
+保留原作者与上游版权声明）、随包二进制清单，以及 LGPL-3.0 对静态链接单文件的可
+重链接说明。
 
 - `LICENSE` 是 LGPL-3.0 全文，与 `talen/kernel/LICENSE` **逐字节相同**
   （`cmp` 校验），不另写一份变体。
-- `NOTICE` 记录上游出处（派生自 EasyTier 2.7.1，保留原作者与上游版权声明）、
-  随包二进制清单，以及 LGPL-3.0 对静态链接单文件的可重链接说明。
+- `WINTUN-LICENSE.txt` 取自 `wintun-0.14.1.zip`（wintun.net 公布的 SHA-256 已
+  核对），与 DLL 逐字节未改；`third_party` 下三个架构的 `wintun.dll` 均与该官方
+  包里同名文件哈希一致（amd64 `E5DA8447…0DAFCE`）。
 
-仍未闭环的一项：`wintun.dll`（随发布包分发）与 `Packet.dll`（仅保留在源码树 `third_party/`，不进发布包）的**独立许可文本**尚未随包提供，
-`NOTICE` 里已如实列为已知缺口。这一步需要在 `third_party/` 下确定许可文本的
-落位方式后再纳入门禁，现阶段不影响构建，但**对外正式分发前应补齐**。
+仍未闭环的一项：`Packet.dll`（仅保留在源码树 `third_party/`，**不进发布包**）的
+独立许可文本尚未随包提供，`NOTICE` 里已如实列为已知缺口。它只影响源码树的完整性，
+不影响对外产物；补齐需先确认其来源与分发条件。
 
 ## 6. 失败排查
 
@@ -112,5 +123,8 @@ tag 的代码。
   未提交的版本改动或缓存污染；release 构建用 `--locked`，依赖解析不会漂移。
 - `tl 依赖动态链接器（存在 PT_INTERP）`：musl 目标配置被覆盖，检查
   `.cargo/config.toml` 的 `x86_64-unknown-linux-musl` 段。
+- `缺少 talen/kernel/native/third_party/WINTUN-LICENSE.txt`：Windows 两个包都随发
+  `wintun.dll`，许可文本缺失即不合规，`preflight` 拒绝发布。补文件，不要靠从包里
+  去掉 DLL 绕过——真实网卡模式需要它。
 - `release already exists`：不会出现 —— 同 tag 重跑会走 `gh release upload
   --clobber` 覆盖资产；但如果只是想修一个包，优先用干跑验证后再推送 tag。

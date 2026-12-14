@@ -22,16 +22,20 @@ Bundled third-party binaries
 
 Release packages ship `wintun.dll`; the source tree additionally keeps
 `Packet.dll` under `talen/kernel/native/third_party/` for `talen-native`
-builds. Both keep their own licences and are redistributed unmodified:
+builds. Both are redistributed unmodified:
 
-  wintun.dll   WireGuard LLC, wintun prebuilt-binaries licence
-               (https://www.wintun.net/)
+  wintun.dll   WireGuard LLC, prebuilt-binaries licence
+               (https://www.wintun.net/builds/wintun-0.14.1.zip, amd64 image,
+               SHA-256 E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE)
   Packet.dll   Npcap / WinPcap lineage packet driver library
 
-The licence texts for these two binaries are not yet bundled with the
-source tree or the release artefacts. This is a known open item on the
-release path, tracked in docs/release.md section 5; it is not covered by
-the LGPL-3.0 text in LICENSE.
+The wintun licence text is bundled as `wintun-LICENSE.txt` next to the dll in
+each Windows archive, and as `talen/kernel/native/third_party/WINTUN-LICENSE.txt`
+in the source tree. It is not covered by the LGPL-3.0 text in LICENSE.
+
+Still open before wider distribution: `Packet.dll` has no bundled licence text.
+It is not part of the release archives (no product code path loads it), so this
+gap affects only the source tree; it is tracked in docs/release.md section 5.
 
 LGPL-3.0 note
 -------------

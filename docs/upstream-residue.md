@@ -57,7 +57,7 @@ UA 改动**不涉及握手内容**，对端不会因此不认——真正会互�
 | `.github/SECURITY.md`、`SECURITY.zh-CN.md` | 删除 | 安全报告渠道指向上游私密报告表单，留着会误导 |
 | `docs/legacy/easytier-web-managed-config-sync-plan.md` | 重命名为 `web-managed-config-sync-plan.md` | 唯一文件名带品牌的存档 |
 
-`third_party` 体积：仍为 1.8 MB（`Packet.dll`/`.lib` 因下述约束未能移除，详见 §3.5）。
+`third_party` 体积：1.8 MB，另加 2026-12-14 补入的 `WINTUN-LICENSE.txt`（5,431 B，wintun 驱动的许可文本，见 `docs/release.md` §5）；`Packet.dll`/`.lib` 因下述约束未能移除，详见 §3.5。
 
 ### 1.5 测试修复（2026-12-12，第二轮）
 
@@ -168,7 +168,7 @@ UA 改动**不涉及握手内容**，对端不会因此不认——真正会互�
 
 对 talen 产物没有影响：`-p talen` 走的是产品层的 feature 集，不含 `faketcp`，产物无此导入表（冒烟已验证：`tlm.exe` 在无 `packet.dll` 的环境下正常启动）。
 
-**本轮结论**：`third_party` 保持原样（6 个文件），删除动作已回滚，字节级核对一致。另：跑 `cargo test -p talen-native` 需把 `third_party/x86_64/Packet.dll` 拷到 `target/debug/`（导入表搜索的是 exe 同目录，不搜 `third_party`），否则测试二进制 `exit=127`。
+**本轮结论**：`third_party` 下的 `Packet.dll` / `Packet.lib`（6 个）保持原样，删除动作已回滚，字节级核对一致；目录中另有三个架构的 `wintun.dll` 与 2026-12-14 补入的 `WINTUN-LICENSE.txt`。另：跑 `cargo test -p talen-native` 需把 `third_party/x86_64/Packet.dll` 拷到 `target/debug/`（导入表搜索的是 exe 同目录，不搜 `third_party`），否则测试二进制 `exit=127`。
 
 **若要彻底解绑**需两步：① 从 `default` / `full` 移除 `faketcp`；② 删除 `third_party` 下 `Packet.dll` / `Packet.lib`。代价是 `talen-native` 默认构建不再具备 faketcp 能力（talen 从未使用），并需检查 `cfg(feature = "faketcp")` 下的测试与遗留 bin。这属产品功能集裁剪，需要单独决策。
 

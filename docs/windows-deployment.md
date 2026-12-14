@@ -4,7 +4,7 @@
 |---|---|
 | 适用版本 | Talen 0.1.0（内核 talen-native 2.7.1） |
 | 适用系统 | Windows 10 / 11 x86_64 |
-| 产物 | `tl.exe`（12.9 MB，带内嵌管理页）、`tlm.exe`（12.9 MB，无界面） |
+| 产物 | `tl.exe`（约 12.9 MB，带内嵌管理页）、`tlm.exe`（无界面，不含 `ui` 特性，体积更小） |
 | 文档范围 | 仅 Windows 单机与多机部署；Linux 产物不在本文范围 |
 
 ---
@@ -34,7 +34,9 @@
 
 > `wintun.dll` **不内嵌在 exe 里**，但两个发布包
 > （`talen-<version>-windows-x86_64.zip` 与 `talen-mini-<version>-windows-x86_64.zip`）
-> 都已经随附，解压后与对应 exe 同目录即可。自行编译的构建需要从
+> 都已经随附，解压后与对应 exe 同目录即可。包里的 `wintun-LICENSE.txt` 是该驱动的
+> 许可文本（WireGuard LLC，非 LGPL-3.0），分发时请与 `wintun.dll` 一同保留。
+> 自行编译的构建需要从
 > `talen/kernel/native/third_party/x86_64/` 取一份放过去。真实网卡模式尚未在本构建实测；如果暂时只验证组网控制面，请使用
 > `no_tun = true`（见第 4 节），不需要驱动。
 
