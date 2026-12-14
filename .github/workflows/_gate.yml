@@ -127,6 +127,38 @@ jobs:
       - name: Test product
         run: cargo test -p talen --features ui --locked
 
+  # `rust-version` in the workspace manifest is a promise, and this is the only
+  # job that keeps it true: everything else runs stable, so a dependency that
+  # silently needs a newer compiler would only surface for whoever tries the
+  # declared minimum. Linux-only on purpose — MSRV is a compiler constraint,
+  # not platform code, and the product's `cfg(windows)` paths are covered by
+  # the windows job below.
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qqy build-essential pkg-config mold
+
+      - uses: dtolnay/rust-toolchain@1.95
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: "35.1"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check product on the declared MSRV
+        run: cargo check -p talen --locked
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 40
