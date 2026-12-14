@@ -1,4 +1,4 @@
-use reed_solomon_erasure::galois_8::{div, mul, mul_slice_xor};
+use super::galois::{div, mul, mul_slice_xor};
 
 use crate::{
     foundation::time::{Duration, Instant},

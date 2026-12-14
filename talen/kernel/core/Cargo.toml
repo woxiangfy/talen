@@ -45,7 +45,6 @@ idna = "1.1"
 atomic-shim.workspace = true
 indexmap = "2"
 parking_lot.workspace = true
-reed-solomon-erasure = "6.0"
 percent-encoding.workspace = true
 petgraph = "0.8.3"
 pin-project-lite.workspace = true
@@ -171,6 +170,9 @@ lzo = ["dep:lzokay-native"]
 
 [dev-dependencies]
 futures = { workspace = true, features = ["executor"] }
+# Reference implementation for the GF(2^8) parity tests and the coding-library
+# baseline in the packet benchmark. Never linked into the product.
+reed-solomon-erasure = "6.0"
 # Tests read the (easytier.flag) annotations off the schema itself.
 prost-reflect.workspace = true
 

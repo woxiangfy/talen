@@ -2,6 +2,7 @@
 //! waiting for a coding batch; repair packets cover a bounded sliding window.
 
 mod codec;
+mod galois;
 mod io;
 mod send;
 mod wire;
