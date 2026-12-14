@@ -79,7 +79,7 @@ tag 一律由 `talen/Cargo.toml` 的版本推导，手工填 tag 正是「tag �
 
 | 输入 | 行为 |
 | --- | --- |
-| `dry_run` 勾选（默认） | 构建当前分支 HEAD，tag 取 manifest 版本（`v0.1.3`）仅供参考，产物留在本次 run 的 artifacts，**不创建 tag、不创建 Release** |
+| `dry_run` 勾选（默认） | 构建当前分支 HEAD，tag 取 manifest 版本（当前 `v0.1.4`）仅供参考，产物留在本次 run 的 artifacts，**不创建 tag、不创建 Release** |
 | `dry_run` 取消 | 构建当前提交；若该版本对应的 tag 还不存在，`preflight` 当场创建并推送（注解 tag），随后照常发布 |
 | 推送一个 `v*` tag | 检出 tag 指向的提交构建发布；tag 不存在不可能发生（推送即存在），不匹配则直接报错 |
 

@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 适用版本 | Talen 0.1.0（内核 talen-native 2.7.1） |
+| 适用版本 | Talen 0.1.4（内核 talen-native 2.7.1） |
 | 适用系统 | Windows 10 / 11 x86_64 |
 | 产物 | `tl.exe`（约 12.9 MB，带内嵌管理页）、`tlm.exe`（无界面，不含 `ui` 特性，体积更小） |
 | 文档范围 | 仅 Windows 单机与多机部署；Linux 产物不在本文范围 |
@@ -526,7 +526,7 @@ Get-Content .\talen-node-a.log -Tail 50
 
 ## 13. 验收清单
 
-- [ ] `.\tlm.exe -V` 输出 `tlm 0.1.0`，`.\tl.exe -V` 输出 `tl 0.1.0`
+- [ ] `.\tlm.exe -V` 输出 `tlm 0.1.4`，`.\tl.exe -V` 输出 `tl 0.1.4`
 - [ ] `.\tlm.exe --help` 首行显示 `Talen (mini)`，`.\tl.exe --help` 首行显示 `Talen (full)`
 - [ ] `status --pipe <NAME>` 显示 `running=true`、`ipv4` 正确
 - [ ] `peers --pipe <NAME>` 能列出对端明细（地址、延迟、流量、`direct`）
