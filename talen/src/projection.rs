@@ -35,6 +35,9 @@ pub(crate) fn route_is_direct(route: &Route) -> bool {
 }
 
 /// One peer with every connection it currently holds.
+// `ui`-only: the mini build has no `/api/peers`, and cfg keeps its absence from
+// turning into dead-code noise in that build.
+#[cfg(feature = "ui")]
 #[derive(Serialize)]
 pub(crate) struct PeerEntry {
     instance: String,
@@ -43,6 +46,7 @@ pub(crate) struct PeerEntry {
     conns: Vec<ConnEntry>,
 }
 
+#[cfg(feature = "ui")]
 #[derive(Serialize)]
 struct ConnEntry {
     conn_id: String,
@@ -58,6 +62,7 @@ struct ConnEntry {
     tx_packets: u64,
 }
 
+#[cfg(feature = "ui")]
 pub(crate) async fn collect_peers(manager: &NativeInstanceManager) -> Vec<PeerEntry> {
     let mut out = Vec::new();
     for instance in manager.instances() {

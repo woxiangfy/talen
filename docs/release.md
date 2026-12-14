@@ -40,20 +40,31 @@ git push origin main --tags
 
 ## 3. 产物
 
+每个平台出**两个**压缩包，按变体拆分：不带后缀的是 full（默认下载的那个），
+`talen-mini-*` 是 mini。两个二进制是不同产品（full 内嵌管理页、mini 只做查询），
+放在同一个包里只会逼用户从包里挑对 exe。
+
 | 平台 | 文件 | 内容 |
 | --- | --- | --- |
-| Windows x86_64 | `talen-<version>-windows-x86_64.zip` | `tl.exe`（full）、`tlm.exe`（mini）、`wintun.dll`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
-| Linux x86_64 | `talen-<version>-linux-x86_64-musl.tar.gz` | `tl`（full）、`tlm`（mini）、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Windows x86_64 | `talen-<version>-windows-x86_64.zip` | `tl.exe`（full）、`wintun.dll`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Windows x86_64 | `talen-mini-<version>-windows-x86_64.zip` | `tlm.exe`（mini，无 `ui` 特性）、`wintun.dll`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Linux x86_64 | `talen-<version>-linux-x86_64-musl.tar.gz` | `tl`（full）、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Linux x86_64 | `talen-mini-<version>-linux-x86_64-musl.tar.gz` | `tlm`（mini，无 `ui` 特性）、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
 
+- 两个变体用**两次构建**产出：`tl` 用默认特性（含 `ui`），`tlm` 用
+  `--no-default-features`，否则 mini 包里会带着用不到的管理页代码。构建共用
+  `target/`，依赖只编译一次。
 - Windows 是 MSVC + 静态 CRT（`.cargo/config.toml` 的 `crt-static`），目标机
-  不需要 VC 运行库；`wintun.dll` 必须与 exe 同目录才能启用真实网卡模式。
+  不需要 VC 运行库；`wintun.dll` 必须与 exe 同目录才能启用真实网卡模式，两个
+  变体都启用它，所以两个包都携带。
 - Linux 是 musl 静态链接，不依赖发行版 glibc 版本。
 - `Packet.dll` 虽与 `wintun.dll` 一起存放在上游 `third_party`，但产品路径
   （`-p talen`）不引用它，**不随包发布**。
-- 两个平台各产出一份 `.sha256`，`publish` 合并为 `SHA256SUMS.txt` 并逐个复核
+- 四个包各产出一份 `.sha256`，`publish` 合并为 `SHA256SUMS.txt` 并逐个复核
   后再上传，所以 Release 里的校验和是下载回来验过的。
-- 每个包在打包**之前**会执行 `tl --version` 与 `tlm --version`，断言输出等于
-  tag 版本：版本串与 tag 不一致时，校验和与发布说明都发现不了。
+- 每个包在打包**之前**会执行其中二进制（full 包 `tl --version`、mini 包
+  `tlm --version`）并断言输出等于 tag 版本：版本串与 tag 不一致时，校验和与
+  发布说明都发现不了。
 
 ## 4. 干跑（不发布）
 

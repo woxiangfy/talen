@@ -16,7 +16,9 @@
 | `tlm.exe` | 服务器、无人值守节点、只需要状态输出 | 无监听端口、无管理页；用 `status` / `peers` / `routes` 子命令**按需查询**运行中的节点 |
 | `tl.exe` | 需要页面上看实例、节点、路由、改配置 | 额外起一个**仅回环**的 HTTP 管理页（随机端口 + token） |
 
-两者网络能力完全一致，可以混部互连。
+两者网络能力完全一致，可以混部互连。发版时两个变体**分开发包**：
+`talen-<version>-windows-x86_64.zip` 只含 `tl.exe`（默认下载的全功能版），
+`talen-mini-<version>-windows-x86_64.zip` 只含 `tlm.exe`。
 
 ---
 
@@ -30,10 +32,10 @@
 4. **时间**：保持系统时间同步；节点发现与证书校验对时间偏差敏感。
 5. **目录**：建议独立目录，例如 `C:\talen\`，配置、日志、token 文件都放这里。
 
-> `wintun.dll` **不内嵌在 exe 里**，但发布包
-> （`talen-<version>-windows-x86_64.zip`）已经随附，解压后与 `tl.exe` / `tlm.exe`
-> 同目录即可。自行编译的构建需要从 `talen/kernel/native/third_party/x86_64/` 取一份
-> 放过去。真实网卡模式尚未在本构建实测；如果暂时只验证组网控制面，请使用
+> `wintun.dll` **不内嵌在 exe 里**，但两个发布包
+> （`talen-<version>-windows-x86_64.zip` 与 `talen-mini-<version>-windows-x86_64.zip`）
+> 都已经随附，解压后与对应 exe 同目录即可。自行编译的构建需要从
+> `talen/kernel/native/third_party/x86_64/` 取一份放过去。真实网卡模式尚未在本构建实测；如果暂时只验证组网控制面，请使用
 > `no_tun = true`（见第 4 节），不需要驱动。
 
 > 状态查询走本机命名管道（`\\.\pipe\talen-<名称>`），**不监听任何端口、不需要放行防火墙**，也只有本机进程能连。

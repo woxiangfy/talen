@@ -2,6 +2,13 @@ name: release
 
 # Distribution. One tag, one artefact set, one GitHub Release.
 #
+# The set is split by variant: the unsuffixed `talen-*` package carries the
+# full build (tl), the `talen-mini-*` package carries the headless build (tlm).
+# The two binaries are different products (full embeds a management page, mini
+# only answers queries), so shipping them in one archive forces every user to
+# pick the right exe out of it — and the unsuffixed name has to mean the full
+# one, because that is what people download without reading.
+#
 # Pipeline shape, and why:
 #   preflight — cheap (no compiler): derive the tag from talen/Cargo.toml,
 #               prove the commit being shipped actually carries that version,
@@ -247,11 +254,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Two builds, because the two variants are not the same program: the
+          # full build carries the embedded management page (the default `ui`
+          # feature), mini is built without it so the archive that is meant to
+          # be small actually is. Both use the same target dir, so shared
+          # dependencies are compiled once.
           if [ "${{ runner.os }}" = "Linux" ]; then
-            cargo build --release --locked -p talen --target x86_64-unknown-linux-musl
+            target=(--target x86_64-unknown-linux-musl)
           else
-            cargo build --release --locked -p talen
+            target=()
           fi
+          cargo build --release --locked -p talen --bin tl "${target[@]}"
+          cargo build --release --locked -p talen --bin tlm --no-default-features "${target[@]}"
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
@@ -263,29 +277,32 @@ jobs:
           COMMIT: ${{ needs.preflight.outputs.sha }}
         run: |
           set -euo pipefail
-          stage="talen-$VERSION-$PLATFORM"
+          # One archive per variant. The unsuffixed name is the full build and
+          # must stay that way: it is what gets downloaded by default.
+          full="talen-$VERSION-$PLATFORM"
+          mini="talen-mini-$VERSION-$PLATFORM"
           out="target/x86_64-unknown-linux-musl/release"
-          mkdir -p "$stage"
-          install -m 0755 "$out/tl"  "$stage/tl"
-          install -m 0755 "$out/tlm" "$stage/tlm"
+          mkdir -p "$full" "$mini"
+          install -m 0755 "$out/tl"  "$full/tl"
+          install -m 0755 "$out/tlm" "$mini/tlm"
 
           # Run the binary that will actually be shipped: a wrong version string
           # means the tag and the binary disagree, and neither the checksum nor
           # the release notes would have caught it.
-          got="$("$stage/tl" --version)"
+          got="$("$full/tl" --version)"
           [ "$got" = "tl $VERSION" ] || { echo "::error::tl --version 输出 '$got'，期望 'tl $VERSION'"; exit 1; }
-          got="$("$stage/tlm" --version)"
+          got="$("$mini/tlm" --version)"
           [ "$got" = "tlm $VERSION" ] || { echo "::error::tlm --version 输出 '$got'，期望 'tlm $VERSION'"; exit 1; }
 
           # Statically linked is the entire reason for the musl target: a glibc
           # dependency would make this tarball fail on any older distribution.
           # `file` reports a musl PIE build as "static-pie linked", not
           # "statically linked", so its wording is not the assertion -- the
-          # absence of a dynamic loader (PT_INTERP) is. Checking the segment
-          # table also covers `tlm`, which the old wording-based check skipped.
-          for bin in tl tlm; do
-            file "$stage/$bin"
-            if readelf -l "$stage/$bin" | grep -q INTERP; then
+          # absence of a dynamic loader (PT_INTERP) is. Checked per archive, so
+          # a broken variant cannot hide behind the healthy one.
+          for bin in "$full/tl" "$mini/tlm"; do
+            file "$bin"
+            if readelf -l "$bin" | grep -q INTERP; then
               echo "::error::$bin 依赖动态链接器（存在 PT_INTERP），musl 目标配置可能被覆盖"
               exit 1
             fi
@@ -295,21 +312,36 @@ jobs:
           # absent only on a dry run of a commit that predates the file. NOTICE
           # carries the upstream attribution LGPL-3.0 requires and the list of
           # bundled binaries.
-          if [ -f LICENSE ]; then cp LICENSE "$stage/"; fi
-          if [ -f NOTICE ]; then cp NOTICE "$stage/"; fi
+          for stage in "$full" "$mini"; do
+            if [ -f LICENSE ]; then cp LICENSE "$stage/"; fi
+            if [ -f NOTICE ]; then cp NOTICE "$stage/"; fi
+          done
 
           {
             printf 'talen %s\n' "$VERSION"
+            printf 'variant: full (tl, embedded management page)\n'
             printf 'platform: %s (musl, statically linked, LTO, stripped)\n' "$PLATFORM"
             printf 'commit: %s\n' "$COMMIT"
             printf 'built: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            printf 'contents: tl (full, embedded management page), tlm (mini, headless)\n'
+            printf 'contents: tl\n'
             printf 'run: ./tl --help   # full 需要 root 或 CAP_NET_ADMIN\n'
-          } > "$stage/BUILD-INFO.txt"
+          } > "$full/BUILD-INFO.txt"
 
-          tar -czf "talen-$VERSION-$PLATFORM.tar.gz" "$stage"
-          sha256sum "talen-$VERSION-$PLATFORM.tar.gz" > "talen-$VERSION-$PLATFORM.tar.gz.sha256"
-          ls -l "$stage" talen-*.tar.gz*
+          {
+            printf 'talen-mini %s\n' "$VERSION"
+            printf 'variant: mini (tlm, headless, built without the ui feature)\n'
+            printf 'platform: %s (musl, statically linked, LTO, stripped)\n' "$PLATFORM"
+            printf 'commit: %s\n' "$COMMIT"
+            printf 'built: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf 'contents: tlm\n'
+            printf 'run: ./tlm --help   # mini 需要 root 或 CAP_NET_ADMIN\n'
+          } > "$mini/BUILD-INFO.txt"
+
+          for stage in "$full" "$mini"; do
+            tar -czf "$stage.tar.gz" "$stage"
+            sha256sum "$stage.tar.gz" > "$stage.tar.gz.sha256"
+          done
+          ls -l "$full" "$mini" talen-*.tar.gz*
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -320,48 +352,66 @@ jobs:
           COMMIT: ${{ needs.preflight.outputs.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $stage = "talen-$env:VERSION-$env:PLATFORM"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          # One archive per variant. The unsuffixed name is the full build and
+          # must stay that way: it is what gets downloaded by default.
+          $full = "talen-$env:VERSION-$env:PLATFORM"
+          $mini = "talen-mini-$env:VERSION-$env:PLATFORM"
+          New-Item -ItemType Directory -Force -Path $full, $mini | Out-Null
 
-          Copy-Item 'target/release/tl.exe'  "$stage/tl.exe"
-          Copy-Item 'target/release/tlm.exe' "$stage/tlm.exe"
+          Copy-Item 'target/release/tl.exe'  "$full/tl.exe"
+          Copy-Item 'target/release/tlm.exe' "$mini/tlm.exe"
           # wintun.dll is a runtime requirement sitting next to the exe for real
           # TUN mode (docs/windows-deployment.md §2); the build does not embed
-          # it (docs/talen-design.md §7.1). Packet.dll kept beside it upstream is
+          # it (docs/talen-design.md §7.1). Both variants can enable TUN, so
+          # both archives carry it. Packet.dll kept beside it upstream is
           # residue no code path loads, so it is deliberately not shipped.
-          Copy-Item 'talen/kernel/native/third_party/x86_64/wintun.dll' "$stage/wintun.dll"
+          foreach ($stage in @($full, $mini)) {
+            Copy-Item 'talen/kernel/native/third_party/x86_64/wintun.dll' "$stage/wintun.dll"
+            if (Test-Path 'LICENSE') { Copy-Item 'LICENSE' "$stage/" }
+            if (Test-Path 'NOTICE') { Copy-Item 'NOTICE' "$stage/" }
+          }
 
           # Run the shipped binaries, from the staged directory, through the
           # same path a user would.
-          foreach ($bin in @('tl', 'tlm')) {
-            $exe = (Resolve-Path "$stage/$bin.exe").Path
+          foreach ($pkg in @(@{ stage = $full; bin = 'tl' }, @{ stage = $mini; bin = 'tlm' })) {
+            $exe = (Resolve-Path "$($pkg.stage)/$($pkg.bin).exe").Path
             $got = & $exe --version
-            if ($LASTEXITCODE -ne 0) { throw "$bin.exe --version 退出码 $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { throw "$($pkg.bin).exe --version 退出码 $LASTEXITCODE" }
             $got = ($got -join '').Trim()
-            if ($got -ne "$bin $env:VERSION") {
-              throw "$bin.exe --version 输出 '$got'，期望 '$bin $env:VERSION'"
+            if ($got -ne "$($pkg.bin) $env:VERSION") {
+              throw "$($pkg.bin).exe --version 输出 '$got'，期望 '$($pkg.bin) $env:VERSION'"
             }
           }
 
-          if (Test-Path 'LICENSE') { Copy-Item 'LICENSE' "$stage/" }
-          if (Test-Path 'NOTICE') { Copy-Item 'NOTICE' "$stage/" }
           @(
             "talen $env:VERSION",
+            "variant: full (tl.exe, embedded management page)",
             "platform: $env:PLATFORM (MSVC, static CRT, LTO, stripped)",
             "commit: $env:COMMIT",
             "built: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
-            "contents: tl.exe (full, embedded management page), tlm.exe (mini, headless), wintun.dll (real TUN adapter; must stay next to the exe)"
-          ) -join "`n" | Set-Content -Encoding utf8 "$stage/BUILD-INFO.txt"
+            "contents: tl.exe, wintun.dll (real TUN adapter; must stay next to the exe)"
+          ) -join "`n" | Set-Content -Encoding utf8 "$full/BUILD-INFO.txt"
 
-          Compress-Archive -Path $stage -DestinationPath "talen-$env:VERSION-$env:PLATFORM.zip"
+          @(
+            "talen-mini $env:VERSION",
+            "variant: mini (tlm.exe, headless, built without the ui feature)",
+            "platform: $env:PLATFORM (MSVC, static CRT, LTO, stripped)",
+            "commit: $env:COMMIT",
+            "built: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
+            "contents: tlm.exe, wintun.dll (real TUN adapter; must stay next to the exe)"
+          ) -join "`n" | Set-Content -Encoding utf8 "$mini/BUILD-INFO.txt"
 
-          # Checksum file in `sha256sum` format with LF endings: publish/ merges
-          # these on Linux and re-verifies them with `sha256sum -c`, which treats
-          # a CRLF line as a malformed entry.
-          $zip = "talen-$env:VERSION-$env:PLATFORM.zip"
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  $zip`n" | Set-Content -NoNewline -Encoding utf8 "$zip.sha256"
-          Get-Content "$zip.sha256"
+          foreach ($stage in @($full, $mini)) {
+            Compress-Archive -Path $stage -DestinationPath "$stage.zip"
+
+            # Checksum file in `sha256sum` format with LF endings: publish/
+            # merges these on Linux and re-verifies them with `sha256sum -c`,
+            # which treats a CRLF line as a malformed entry.
+            $zip = "$stage.zip"
+            $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            "$hash  $zip`n" | Set-Content -NoNewline -Encoding utf8 "$zip.sha256"
+            Get-Content "$zip.sha256"
+          }
 
       - uses: actions/upload-artifact@v7
         with:

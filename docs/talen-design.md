@@ -495,7 +495,7 @@ easytier-windows-x86_64/
 说明：
 
 - full 已接入回环 HTTP 只读界面 + 配置写入：随机端口、Host 回环校验；一次性 token 写入权限受限文件（Unix 0600；Windows 仅当前用户与 LocalSystem 的受保护 DACL），首次访问下发会话 Cookie。只读接口含 `/api/status`、`/api/peers`、`/api/routes`；配置接口 `GET /api/config` 回显、`POST /api/config` 修改（产品层校验 → 未变更则跳过 → 原子写回 TOML → 停止旧实例并重启 → 失败回滚旧配置与旧实例）。非法 IPv4 / MTU / 监听会被拒绝且不改动文件。
-- 两个变体共享 `ui` 特性（`default = ["ui"]`），因此产物体积相同；mini 只是不启动管理页、不做回环监听。若需要不含 `ui` 代码的更小 mini，用 `cargo build --release -p talen --bin tlm --no-default-features` 单独构建。
+- `cargo build --release -p talen` 一次产出两个 exe，此时两者共享 `ui` 特性（`default = ["ui"]`）、体积相同；mini 只是不启动管理页、不做回环监听。发版流程改为两次构建：`tl` 用默认特性，`tlm` 用 `--no-default-features`（不含 `ui` 代码，体积更小），并分开发成 `talen-*` 与 `talen-mini-*` 两个压缩包，见 [release.md](release.md) §3。
 - 状态通道改为**按需查询**：节点启动后在本机 IPC 端点（Windows `\\.\pipe\talen-<名称>`，Unix `<tmp>/talen-<名称>.sock`，0600）上提供只读快照，`status` / `peers` / `routes` / `trace` 每执行一次才采集一次，空闲时零磁盘写入。查询有 5 秒超时，节点卡住时报错而不是挂死。`--state-file` 降级为**可选导出**（给外部监控采集），不给就不写；`--no-state-file` 可压过环境变量。启用导出时，文件在**正常退出**（Ctrl-C / 实例停止）时删除，被强杀会残留，此时靠 mtime 陈旧检测兜底（超过 30 秒提示进程可能已退出）。
 - 查询失败的三种结果**互不混淆**：端点无人监听 → `not running`、退出码 0（节点不在不算命令失败）；端点存在但当前账号无权访问 → `access ... was denied`、退出码 1，并提示改用提权终端或启动节点的账号（Windows 上节点以 SYSTEM 运行时普通账号必然撞到这条，实测见部署文档第 9.2 节）；其余错误原样抛出。把权限问题并进「未运行」会让值班的人去找一个其实活着的进程，所以不做这种合并。
 - 对端集合以**路由表**为准，再按 `peer_id` 关联连接计数。只遍历连接表会把经中继到达的对端整行丢掉——实测三节点拓扑（两个叶子都不监听、只出站连中心节点）：旧实现 `peers` 只出 1 行、`status` 也报 `peers=1`，而网络里实际有 2 个对端。现在 `status` 的 `peers=` 与 `peers` 的对端行同源同口径（`peers` / `routes` 的第一行是本机，`cost=0`、`next_hop` 指向自身，与 `easytier-cli` 的 `Local` 行对应，因此不参与 `peers=` 计数），中继对端标 `direct=relay`，下一跳见 `routes` 的 `next_hop` 列（`peer_id` 等于自身即直连），中继行的 `tunnel`/`rx`/`tx` 为空是正常的：流量不落在本机连接上。
