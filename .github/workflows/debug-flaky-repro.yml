@@ -2,9 +2,11 @@ name: debug-flaky-repro
 
 # Temporary evidence-gathering workflow for the flaky
 # secure_attached_peer_inherits_exit_nodes_and_updates test.
-# Round 1 established: passes solo (40x), passes serial (2x), fails inside the
-# concurrent peers:: module (1/10). This round bisects the interfering
-# neighborhood inside peers:: into two halves. Delete once diagnosed.
+# Round 1 facts: passes solo (40x linux, 30x windows), passes serial (2x),
+# fails inside concurrent peers:: suite (~1/10). Round 2a was invalid (the
+# target test only ran in one of the two halves). Round 2b: the target is
+# pinned by exact-name filter in BOTH experiments; the remaining peers::
+# tests are split into two disjoint halves. Delete once diagnosed.
 
 on:
   workflow_dispatch:
@@ -49,47 +51,49 @@ jobs:
       - name: Build test binary once
         run: cargo test -p talen-core --lib --locked --no-run
 
-      # H1: attached + route + conn submodules, concurrent with the target.
-      - name: H1 - attached+route+conn concurrent x6
+      # E1: target + route:: + conn:: (attached's heavy neighbors).
+      - name: E1 - target + route+conn x15
         shell: bash
         run: |
           set -uo pipefail
           ok=0; fail=0
-          for i in $(seq 1 6); do
+          for i in $(seq 1 15); do
             if cargo test -p talen-core --lib --locked -- \
-                peers::attached:: peers::route:: peers::conn:: \
-                >> h1.log 2>&1; then
+                secure_attached_peer_inherits_exit_nodes_and_updates \
+                peers::route:: peers::conn:: \
+                >> e1.log 2>&1; then
               ok=$((ok+1))
             else
               fail=$((fail+1))
-              cp h1.log "h1-fail-$i.log"
-              : > h1.log
+              cp e1.log "e1-fail-$i.log"
+              : > e1.log
             fi
           done
-          echo "H1 SUMMARY: ok=$ok fail=$fail"
+          echo "E1 SUMMARY: ok=$ok fail=$fail"
 
-      # H2: every other peers:: submodule, concurrent with the target.
-      - name: H2 - rest of peers concurrent x6
+      # E2: target + the rest of peers:: (minus attached/route/conn).
+      - name: E2 - target + rest-of-peers x15
         shell: bash
         run: |
           set -uo pipefail
           ok=0; fail=0
-          for i in $(seq 1 6); do
+          for i in $(seq 1 15); do
             if cargo test -p talen-core --lib --locked -- \
+                secure_attached_peer_inherits_exit_nodes_and_updates \
                 peers::acl:: peers::foreign_network:: peers::peer_center:: \
                 peers::public_ipv6:: peers::admission:: peers::context:: \
                 peers::credential_manager:: peers::peer_manager:: \
-                peers::peer_rpc:: peers::relay_peer_map:: \
-                peers::traffic_metrics:: peers::whitelist:: peers::tests:: \
-                >> h2.log 2>&1; then
+                peers::relay_peer_map:: peers::traffic_metrics:: \
+                peers::tests:: \
+                >> e2.log 2>&1; then
               ok=$((ok+1))
             else
               fail=$((fail+1))
-              cp h2.log "h2-fail-$i.log"
-              : > h2.log
+              cp e2.log "e2-fail-$i.log"
+              : > e2.log
             fi
           done
-          echo "H2 SUMMARY: ok=$ok fail=$fail"
+          echo "E2 SUMMARY: ok=$ok fail=$fail"
 
       - name: Upload logs
         if: always()
@@ -97,6 +101,6 @@ jobs:
         with:
           name: repro-logs
           path: |
-            h1*.log
-            h2*.log
+            e1*.log
+            e2*.log
           if-no-files-found: warn
