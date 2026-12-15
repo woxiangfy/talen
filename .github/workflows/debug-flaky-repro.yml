@@ -1,0 +1,81 @@
+name: debug-flaky-repro
+
+# Temporary evidence-gathering workflow for the flaky
+# secure_attached_peer_inherits_exit_nodes_and_updates test. Runs the single
+# test in a loop on Linux with debug tracing until it fails (or the loop
+# budget is exhausted), then uploads the full log for offline analysis.
+# Delete this file once the root cause is identified.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_LOG: debug
+
+jobs:
+  repro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qqy build-essential pkg-config mold
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install protoc
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=35.1
+          asset="protoc-$version-linux-x86_64.zip"
+          curl -fsSLo "$RUNNER_TEMP/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$asset"
+          mkdir -p "$RUNNER_TEMP/protoc"
+          unzip -oq "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
+      - name: Loop the flaky test until it fails
+        shell: bash
+        run: |
+          set -uo pipefail
+          test_name=peers::attached::tests::secure_attached_peer_inherits_exit_nodes_and_updates
+          ok=0
+          fail=0
+          for i in $(seq 1 40); do
+            echo "=== iteration $i (ok=$ok fail=$fail) ==="
+            if cargo test -p talen-core --lib --locked "$test_name" \
+                 -- --nocapture --test-threads=1 \
+                 > repro.log 2>&1; then
+              ok=$((ok+1))
+            else
+              fail=$((fail+1))
+              echo "--- iteration $i FAILED, keeping log slice ---"
+              cat repro.log
+              cp repro.log "repro-fail-$i.log"
+            fi
+            if [ "$fail" -ge 3 ]; then
+              echo "collected $fail failures, stopping early"
+              break
+            fi
+          done
+          echo "SUMMARY: ok=$ok fail=$fail"
+
+      - name: Upload repro logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: repro-logs
+          path: repro*.log
+          if-no-files-found: warn
