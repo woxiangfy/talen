@@ -19,10 +19,9 @@ use crate::{
         context::ArcPeerContext,
         error::Error,
         foreign_network::client::ForeignNetworkClient,
-        route::NextHopPolicy,
+        route::{NextHopPolicy, RoutePeerIdentity},
         util::shrink_dashmap,
     },
-    proto::peer_rpc::RoutePeerInfo,
     proto::peer_rpc::{PeerConnSessionActionPb, RelayNoiseMsg1Pb, RelayNoiseMsg2Pb},
 };
 
@@ -67,7 +66,7 @@ pub struct RelayPeerMap {
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub trait RelayRouteTransport: Send + Sync {
-    async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;
+    async fn get_route_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity>;
 
     async fn send_msg_to_next_hop(
         &self,
@@ -84,8 +83,8 @@ pub struct PeerMapRelayRouteTransport {
 
 #[async_trait::async_trait]
 impl RelayRouteTransport for PeerMapRelayRouteTransport {
-    async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
-        self.peer_map.get_route_peer_info(peer_id).await
+    async fn get_route_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity> {
+        self.peer_map.get_route_peer_identity(peer_id).await
     }
 
     async fn send_msg_to_next_hop(
@@ -176,15 +175,18 @@ impl RelayPeerMap {
     async fn get_remote_static_pubkey(&self, peer_id: PeerId) -> Result<Vec<u8>, Error> {
         let info = self
             .route_transport
-            .get_route_peer_info(peer_id)
+            .get_route_peer_identity(peer_id)
             .await
             .ok_or_else(|| Error::RouteError(Some("route peer info not found".to_string())))?;
-        if info.noise_static_pubkey.is_empty() {
+        if info.peer_id != peer_id {
             return Err(Error::RouteError(Some(
-                "remote static pubkey not found".to_string(),
+                "invalid relay peer or static pubkey".to_string(),
             )));
         }
-        Ok(info.noise_static_pubkey)
+        let pubkey = info.noise_static_pubkey.ok_or_else(|| {
+            Error::RouteError(Some("remote static pubkey not found".to_string()))
+        })?;
+        Ok(pubkey.to_vec())
     }
 
     fn get_handshake_lock(&self, peer_id: PeerId) -> Arc<Mutex<()>> {
@@ -832,11 +834,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl RelayRouteTransport for TestRelayTransport {
-        async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
-            Some(RoutePeerInfo {
+        async fn get_route_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity> {
+            Some(RoutePeerIdentity {
                 peer_id,
-                noise_static_pubkey: self.remote_pubkey.clone(),
-                ..Default::default()
+                noise_static_pubkey: self.remote_pubkey.as_slice().try_into().ok(),
+                is_credential_peer: false,
             })
         }
 
@@ -938,7 +940,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl RelayRouteTransport for ForwardedPacketTransport {
-        async fn get_route_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+        async fn get_route_peer_identity(&self, _peer_id: PeerId) -> Option<RoutePeerIdentity> {
             None
         }
 

@@ -1,0 +1,144 @@
+# 上游 EasyTier 修复跟踪
+
+| 项目 | 内容 |
+|---|---|
+| 文档状态 | 维护中（每次跟踪后更新） |
+| 上游仓库 | https://github.com/EasyTier/EasyTier |
+| 我们的基线 | 上游 main 快照 `d6a1b6d`（2026-12-05）；版本号仍为 2.7.1（派生自 EasyTier 2.7.1 系列，源码包含 v2.7.1 tag 之后到 `d6a1b6d` 的提交） |
+| 上次检查窗口 | 已连续覆盖 `d6a1b6d..f7d6fc8`：12-10～12-12 补查 12 个 + 12-13～12-15 8 个，共 20 个提交 |
+| 检查覆盖到的上游提交 | `f7d6fc8`（2026-12-15，`perf(tunnel): grow framed read buffers on demand (#2990)`） |
+| 上次检查时间 | 2026-12-16 04:41 +08:00（含 12-10～12-12 历史补查） |
+| **下次起点** | **`f7d6fc8..main` 中 2026-12-16 起的新提交**；若上游历史被改写，则按日期重新取 2026-12-13 之后的全部提交并与此表去重 |
+| 实现进度 | 已移植 4 项 + 1 项部分移植（2026-12-16 低风险性能/健壮性批次），均在本地工作区、尚未提交 |
+
+> 本文档只记录「上游改了什么、我们是否能用、用到哪一步」，不替代 `docs/upstream-residue.md`
+> （残留清理清单）和 `docs/secure-mode-migration.md`（安全模式迁移方案）。
+
+---
+
+## 1. 下次怎么接着跟踪
+
+1. 打开 https://github.com/EasyTier/EasyTier/commits/main/ ，取 **`f7d6fc8` 之后**（以及提交日期不早于
+   2026-12-16）的新提交；逐条读 commit diff；必要时读对应 PR 页拿动机、验证说明与混跑注意事项。
+2. 把上游路径映射到本仓，再对照源码判断「是否已有同类实现 / 前置提交是否已在我们基线」：
+
+   | 上游路径 | 本仓路径 |
+   |---|---|
+   | `easytier-core/src/...` | `talen/kernel/core/src/...` |
+   | `easytier/src/...` | `talen/kernel/native/src/...` |
+   | `easytier-proto/proto/...` | `talen/kernel/proto/proto/...` |
+
+3. 每条提交在 §3 表中追加一行并归类（图例见 §3 表头下方）；涉及 proto 的，先核对字段号是否空闲、
+   旧节点是否忽略未知字段；涉及 CLI 的，先确认我们的产品二进制是否真的走该路径。
+4. 更新本文件顶部「检查窗口 / 覆盖到的提交 / 检查时间 / 下次起点」，并在 §5 追加变更记录。
+5. 只分析不移植时，结论仍写「未移植」；移植后把该行状态改为「已移植」，补上本仓提交号与验证结果。
+6. 工作区记忆同步：在 `.workbuddy/memory/YYYY-MM-DD.md` 追加一条本轮检查记录（窗口、结论、是否动代码）。
+
+---
+
+## 2. 当前进度与水位
+
+- 我们的上游源码快照：**`d6a1b6d`**（2026-12-05，`fix(proxy): pass peer packets without a valid TCP header (#2950)`）。
+  上游在 2026-12-06～12-09 没有新提交，所以 12-09 左右克隆/拉取上游得到的就是 `d6a1b6d`；
+  crate 版本号仍写 `2.7.1`（v2.7.1 tag 是 `0d9c52b`，11-15），因此此前说的「2.7.1 基线」实际源码
+  已包含 tag 之后到 `d6a1b6d` 的提交。
+- 已连续覆盖区间：`d6a1b6d..f7d6fc8`，共 **20** 个提交：
+  - 2026-12-10～12-12：12 个（2026-12-16 补查，见 §2.1、§3.1）
+  - 2026-12-13～12-15：8 个（首轮跟踪，见 §3）
+- 上游 head（检查时）：`f7d6fc8`。
+- 下次需重查：任何提交时间晚于 2026-12-16 04:41 +08:00，或位于 `f7d6fc8` 之后的新提交；不要因为
+  「上次只看到 f7d6fc8」而假设上游没有改写历史，按日期再扫一遍列表最稳妥。
+
+### 2.1 历史缺口补查（2026-12-16）
+
+用户记得克隆上游大约在 12-09，核对后与源码快照吻合：首轮只从 12-13 起查，确实漏了 12-10～12-12。
+
+- **快照在 `d6a1b6d` 的证据**：本仓已含 12-05 的 `4efa852`（`noise_secret_digest_from_msg3` 及单测）、
+  `beef3ad`（`send_queue_full` 计数）、`d6a1b6d`（`peer_packet_without_complete_tcp_header_passes_unchanged`
+  单测），以及 12-04 的 `79a23e7`（`boringtun = "0.7.1"`）。
+- **`d6a1b6d..12-09` 无上游提交**（12-06～12-09 列表为空），因此 12-09 克隆不会漏更早的提交；
+  `d6a1b6d` 及以前全部已在基线内，不需补查。
+- **12-10～12-12 的 12 个提交均不在本仓**，逐项核对过：本地没有 `resolv_conf.rs`、没有
+  `gateway/relay.rs`、`PortForwardConfigPb` 无 `comment`、无 `take_environment_update`、无
+  `windivert` 依赖（已主动移除）、`kcp-sys` 仍是旧 rev；处置见 §3.1。
+
+### 当前基线的几个硬事实（判断可移植性时用）
+
+- 本仓内核源码基本是上游 `d6a1b6d` 原样（crate 已改名为 `talen-core` / `talen-native` / `talen-proto`，版本号仍 2.7.1）；
+  产品 `tl` / `tlm` 只构建 `talen` 的两个 bin，产品依赖没有启用 `talen-native` 的 `management`
+  feature，因此内核的 `easytier-core` / `easytier-cli` 路径（`native/src/core.rs`）不随产品发布。
+- 安全模式会话实现仍是 2.7.1 旧 API：`PeerSessionStore::upsert_responder_session` /
+  `apply_initiator_action` 直接写共享表；服务端 Noise XX 在验证 msg3 前就把 `root_key_32` 放入 msg2
+  发出。上游 12-13 起的安全提交针对的正是这套路径。
+- `peer_rpc.proto` 当前空闲字段号（已核对）：`PeerConnNoiseMsg1Pb` 7、`PeerConnNoiseMsg2Pb` 12、
+  `RelayNoiseMsg1Pb` 6、`RelayNoiseMsg2Pb` 11；上游新提交使用这些编号，prost 对未知字段忽略，
+  旧节点互通不受影响。
+- 上游待跟提交都晚于我们的快照 `d6a1b6d`；判断能否直接 cherry-pick 前先确认目标文件上下文
+  是否匹配，不匹配就按设计手工回移。
+
+---
+
+## 3. 已跟踪提交清单
+
+状态图例：**建议移植** = 可独立移植；**需适配** = 有前置或依赖，需拆分/改造；**整包** = 必须与同组
+提交一起移植，不单独 cherry-pick；**仅参考** = 对我们当前产品无直接影响。全部优先级只代表建议，
+实际排期由后续需求决定。
+
+| 日期 | 提交 | 标题（PR） | 状态 | 结论与依据 |
+|---|---|---|---|---|
+| 12-13 | `0cb3971` | fix(core): reject listener shorthand port overflow (#2974) | 已移植（P2，仅内核 CLI） | 与 `native/src/core.rs` 的 `gen_listeners` 同源：端口简写 `port + port_offset` 未做 checked_add；偏移 `tcp/udp=0, wg/ws=1, quic/wss=2, faketcp=3`，65533–65535 会溢出（debug panic / release 回绕）。但只影响内核 CLI 路径，`tl/tlm` 不编译 `core.rs`，发版包也不含内核二进制。<br>**已移植**：`gen_listeners` 改返回 `anyhow::Result<Vec<String>>` 并用 `checked_add + with_context`，三处 `parse_listeners` 调用点补 `?`；新增 `listener_shorthand_rejects_port_offset_overflow`（`#[cfg(feature = "websocket")]`）。验证：`cargo check -p talen-native --tests` 通过；native 测试二进制在本机缺 DLL 无法启动（环境问题），未实跑。 |
+| 12-13 | `f16ab65` | feat(peers): seal XX session roots and commit after admission (#2980) | 整包（P1，安全模式） | 用一次性 Noise N 密封 CREATE/SYNC 的会话 root，候选会话延迟到准入后再提交，并带并发/超时/容量限制与 `encrypted-root-v1` 能力位；新增 Msg1 字段 7 `client_static_pubkey`、Msg2 字段 12 `encrypted_root_key`。我们 2.7.1 存在其修复的根密钥提前下发与共享表预占问题。改动 11 文件 +1849/-392，API 命名与 2.7.1 不同，不能直接 cherry-pick，需手工回移或先对齐上游。附设计文档可一并参考。 |
+| 12-14 | `db03ec3` | feat(peers): guard shared sessions against handshake downgrades (#2982) | 整包（P1，安全模式） | 依赖 `f16ab65`：记录每个 network+peer 的保护状态，升级时轮换 root，拒绝 legacy/迟到响应，并对中继缓存会话复检路由公钥与凭据信任；新增 Relay Msg1 字段 6、Msg2 字段 11 `protected_session`。PR 注明只带 #2980 的节点与已标记 protected 的对端做中继 IK 可能失败，必须与 `f16ab65` 同批。 |
+| 12-14 | `4f73dab` | fix(peers): share datagram counters across relay and direct paths (#2993) | 仅随安全包 | 修复 `f16ab65` 引入的连接级会话（`connection_only`）与中继会话各自持有发送计数器/重放窗口的问题。我们 2.7.1 直连与中继共用同一个 `(network_name, peer_id)` 会话表，没有该分叉；不要单独移植，随安全包一起带。 |
+| 12-14 | `e87a3b6` | perf(packet): carry a compact flow hash with trace correlation (#2991) | 已移植（P2） | `ZCPacket.flow_key: Option<FlowKey>` 改为 8 字节 `FlowHash(NonZeroU64)`，减少每包元数据并增加 `easytier_core::flow` trace；不改线上格式。我们 `packet/flow.rs`、`peer_flow.rs`、`peers/conn/peer.rs` 均处于其父形态，结构对齐；移植时把 trace target 改为 `talen_core::flow`，补测试断言同五元组不同分片标志哈希一致、加解密往返保留哈希。<br>**已移植**：`packet/flow.rs`（`FlowHash`/`parse_flow_hash`/随机 seed）、`packet/mod.rs`、`peers/conn/peer.rs`（含三条 flow trace）、`peer_flow.rs`、`peer_map.rs`、`peer_manager.rs`；trace target 全部为 `talen_core::flow`；测试相应改为 `flow_hash` 并补同五元组不同分片标志相等断言。验证：`cargo test -p talen-core --lib` 1017 passed / 0 failed / 1 ignored（含 flow 相关 12 项）。 |
+| 12-14 | `fd07fe4` | test(dns): wait for the private D-Bus listener before connecting (#2994) | 已移植（P2，仅测试） | 只改 Linux D-Bus 夹具：socket 文件出现在 bind 与 listen 之间，改为实际探测 listener。我们 `native/src/instance/dns_server/system_config/linux/resolved_fixture.rs` 仍是 `while !socket.exists()`。CI 只编译 native 测试（`--no-run`）不运行，故只影响本地 Linux 测试。<br>**已移植**：改为 `while let Err(error) = UnixStream::connect(&socket)` 并在超时断言中带上最后错误；`use std::os::unix::net::UnixStream;`。该文件仅 Linux 平台编译，Windows 本机未编译/未运行，需 Linux CI 或本地复核。 |
+| 12-15 | `01905ce` | perf(peers): avoid cloning route records for relay identity (#2995) | 已部分移植（P2，仅纯查询优化） | 新增 `RoutePeerIdentity` 及 `Route::get_peer_identity`，中继查身份不再克隆整条 `RoutePeerInfo`（含 credential proof）。我们 `relay_peer_map.rs` 仍走 `get_route_peer_info` 返回整条记录，方向可用；但同提交里 `get_remote_static_pubkey` 的 `is_credential_trusted` 与 32 字节强校验来自 `db03ec3`，我们 2.7.1 只有底层 `is_pubkey_trusted_with_source`。可只拆「路由身份不克隆」的纯性能部分，或等安全包落地后整体对齐。影响 2 个真实 `Route` 实现 + 测试 mock，另含 `test-utils` 的 `bound_url` 小改（我们已有该 feature）。<br>**已部分移植**：取纯查询优化部分——`RoutePeerIdentity` + `From<&RoutePeerInfo>`、`Route::get_peer_identity`（`Route` trait / `DisabledRoute` / `PeerRoute` / 两个测试 mock）、`OspfRouteTable::get_peer_identity`、`PeerMap::get_route_peer_identity` 及首条记录优先测试、`RelayRouteTransport::get_route_peer_identity` 及 `PeerMapRelayRouteTransport`/测试 mock 改名、`RelayPeerMap::get_remote_static_pubkey` 改读 identity（校验 `peer_id` 一致与 32 字节公钥存在，保留原 `Vec<u8>` 返回类型，**未**引入 `db03ec3` 的凭据信任检查与 `[u8;32]` 返回类型）。**未取**：上游 `rpc/standalone.rs` 的 `bound_url` 与 `dns_server/server_instance.rs` 测试改绑实际地址——后者依赖 12-11 的 `ResolvConfConfigurator` 测试（我们未跟 `454979c`），故一并跳过。验证：`cargo test -p talen-core --lib` 1017 passed（含 `route_identity_uses_the_first_peer_record_even_if_its_key_is_invalid`、relay 4 项）。 |
+| 12-15 | `f7d6fc8` | perf(tunnel): grow framed read buffers on demand (#2990) | 已移植（P2） | 单文件 `easytier-core/src/tunnel/framed.rs`：初始 512 字节，校验帧长后按需增长，读端 pending 时释放大的空尾缓冲，并保留帧间隙缓冲；测试补分片/超长帧/大包留存。我们 `tunnel/framed.rs` 仍是固定 `max_packet_size` 起始容量 + `poll_read`，上下文一致，耦合最低，可优先纳入。<br>**已移植**：`tunnel/framed.rs` 采用 512 字节起步 + `poll_read_buf` + 按帧长预留 + 小帧耗尽后释放大尾缓冲；补 3 个测试（分片大帧接小帧、大尾缓冲留存到小帧、超长帧在扩容前拒绝）。验证：本模块 5 项测试全过，`talen-core --lib` 全量 1017 passed。 |
+
+### 3.1 历史缺口补查清单（2026-12-10～12-12，12 个）
+
+| 日期 | 提交 | 标题（PR） | 状态 | 结论与依据 |
+|---|---|---|---|---|
+| 12-10 | `0897615` | fix(windows): update WinDivert to release thread events (#2968) | 不适用 | 只改 `easytier/Cargo.toml` 与 `Cargo.lock` 的 `windivert-rust` rev。本仓已主动移除 WinDivert 依赖与 Windows 抓包后端（`docs/talen-design.md` §「不引入 WinDivert」，`fake_tcp/netfilter/mod.rs` 只有 pnet/BPF 分支），无需跟。 |
+| 12-11 | `454979c` | feat(dns): support unmanaged Linux resolv.conf (#2827) | 可选（P2，内核特性） | 13 文件 +1979/-75，新增 `system_config/resolv_conf.rs` 并让 Linux `new_configurator` 在非 systemd-resolved 时回退接管 `/etc/resolv.conf`。本仓 `linux.rs` 仍直接返回 `Unsupported`，无 `resolv_conf.rs`；产品 `tl/tlm` 未启用 `magic-dns` feature，当前不受影响。属功能补齐而非 bugfix，需时只取 core/native 部分（GUI/其他 crate 可丢）。 |
+| 12-12 | `7141ec4` | fix(web): compute the traffic chart rate per connection (#2815) | 不适用 | 只改 `easytier-web` 前端图表，本仓未引入该 crate。 |
+| 12-12 | `0d77b45` | feat(wasi): pull versioned host environment updates + fix payload copy race (#2932) | 可选（P2，需适配） | 改动跨 Rust core WASI ABI、`easytier-go`、`easytier-js` 与 proto（`InstanceConfigPatch.dns = 19`、DNS 记录模型）；含 hostabi payload 竞态修复。我们无 `take_environment_update` / `environment_epoch`，Go/JS 部分不在本仓；仅在未来做 WASI 嵌入/宿主更新时才拆 Rust 部分移植。 |
+| 12-12 | `92523c8` | feat: support comments on port forwarding rules (#2946) | 可选（P2，功能新增） | 端口转发规则加 `comment` 并支持 IPv6 `scope_id`：proto `common.PortForwardConfigPb` 新增 4/5/6、`api_manage.PortForwardConfig` 新增 6、`web.HeartbeatRequest` 新增 14；TOML 用 `#[serde(flatten)]` 兼容旧配置。本仓 `common.proto:273` 只有 1–3、TOML/管理面无 `comment`。纯增量功能，按产品需求排期。 |
+| 12-12 | `176eca1` | build(proto): limit zip 8.6 to deflate on Windows (#2942) | 已满足 | 上游把 proto 构建期 `zip` 改为 `default-features=false, features=["deflate"]`。本仓 `talen/kernel/proto/Cargo.toml:61-63` 已用 workspace `zip = 8.6.0 default-features=false` + `deflate-flate2-zlib-rs`，效果等价/更严，无需移植。 |
+| 12-12 | `e7cc52d` | deps(uptime): upgrade jsonwebtoken to 12 (#2941) | 不适用 | 仅 `easytier-uptime` 依赖升级，本仓未引入该 crate。 |
+| 12-12 | `5c6fc28` | fix(kcp): reset discarded proxy streams (#2913) | 建议跟（P2，内核） | 真实 bugfix：新增 `core/src/gateway/relay.rs` 统一 TCP 双向 relay 策略，KCP 在响应写失败/客户端丢弃响应时仍把请求送完再结束（修复请求截断与 destination FD 滞留），SOCKS5 复用同一实现，并把 `kcp-sys` rev 从 `268533…` 升到 `a83d095…`。本仓无 `gateway/relay.rs`、`socks5/server.rs` 仍是旧 `TransferProgress`、`kcp-sys` 仍是旧 rev。产品 `tl/tlm` 未启用 `socks5`/`kcp`，当前不影响产品；内核默认/full 构建与 CI 的 kernel cli 检查会编译该路径，建议随内核维护排期。 |
+| 12-12 | `5ba82b9` | perf(easytier-go): reuse TCP read buffers for guest copies (#2922) | 不适用 | 仅 `easytier-go`，本仓未引入。 |
+| 12-12 | `0e74d66` | fix(web): migrate OIDC to patched RSA (#2940) | 不适用 | 仅 `easytier-web`，本仓未引入。 |
+| 12-12 | `49342cf` | fix(web): upgrade SQLite and session dependencies (#2939) | 不适用 | 仅 `easytier-web`，本仓未引入。 |
+| 12-12 | `5bcac06` | deps: refresh QUIC, URL, cookie and zstd lock entries (#2944) | 可选（低优先） | 仅 `Cargo.lock` 依赖刷新（如 quinn-proto 0.11.18→0.11.19、url 2.5.8→2.5.9、zstd 0.14.0→0.14.5、cookie）；本仓 lock 仍在旧版本，未跟。由依赖治理单独评估，不随 bug 修复强行升级。 |
+
+---
+
+## 4. 建议的移植顺序（仅建议，尚未执行）
+
+1. **低风险性能/健壮性（2026-12-16 已完成）**：`f7d6fc8` → `e87a3b6` → `01905ce` 纯查询优化部分
+   → `0cb3971` / `fd07fe4`。均已在本地工作区落地并记录验证情况（见 §3 表状态列）。
+2. **安全模式整体回移**（列入安全模式路线图时）：`f16ab65` → `db03ec3` → `4f73dab` 作为一组，
+   含 proto 新可选字段、能力位与测试；落地后再把 `01905ce` 的凭据信任/密钥长度校验对齐。
+   若不准备启用安全模式，这组暂不动，保持「已分析、未移植」。
+3. **12-10～12-12 补查项**：`5c6fc28`（KCP/SOCKS5 修复）按内核 P2 排期；`454979c` / `92523c8` /
+   `0d77b45` 是功能新增、`5bcac06` 是依赖刷新，按需求再排；`0897615` / 其它 web、go 提交不适用，
+   `176eca1` 已满足。
+
+---
+
+## 5. 变更记录
+
+- **2026-12-16**：建立本文档；完成 2026-12-13～2026-12-15 共 8 个提交的只读分析（结论见 §3），
+  未修改任何代码；水位登记为 `f7d6fc8`。
+- **2026-12-16（补查）**：确认本仓上游快照实际为 `d6a1b6d`（2026-12-05，12-06～12-09 上游无提交，
+  与「约 12-09 克隆」的记忆一致），修正顶部基线描述；补查 2026-12-10～12-12 共 12 个缺失提交
+  （§3.1），连续覆盖范围更新为 `d6a1b6d..f7d6fc8` 共 20 个提交；其中 `5c6fc28` 为可跟的内核 bugfix，
+  其余不适用/已满足/可选功能或依赖项。仍未修改任何代码。
+- **2026-12-16（低风险批次移植）**：按 §4 第 1 条执行 `f7d6fc8`（framed 读缓冲按需增长）、
+  `e87a3b6`（8 字节 flow hash + `talen_core::flow` trace）、`01905ce` 纯查询优化部分
+  （`RoutePeerIdentity` / `get_peer_identity` / 中继身份读取不再克隆整条记录，未取凭据信任与
+  `bound_url` 等依赖项）、`0cb3971`（监听简写端口溢出拒绝）、`fd07fe4`（Linux D-Bus 夹具探测
+  listener）。验证：`cargo test -p talen-core --lib` 1017 passed / 0 failed / 1 ignored；
+  `cargo check -p talen-native --tests` 通过；native 测试与 Linux-only 夹具未能在本机实跑，
+  原因见 §3 各行。工作区变更尚未提交。
