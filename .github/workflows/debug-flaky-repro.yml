@@ -2,11 +2,11 @@ name: debug-flaky-repro
 
 # Temporary evidence-gathering workflow for the flaky
 # secure_attached_peer_inherits_exit_nodes_and_updates test.
-# Established so far: solo (--test-threads=1 --nocapture) passes 40/40 linux +
-# 30/30 windows; with ANY reduced neighbor set (route+conn OR rest-of-peers)
-# it fails 15/15 DETERMINISTICALLY; inside the full peers:: suite ~1/10;
-# full-suite serial passes. This round separates the variables: harness
-# capture, libtest thread count, and neighbor-set presence. Delete once done.
+# Established so far: solo passes always (linux+windows, any flags);
+# E1 neighbor set (peers::route:: + peers::conn::) + concurrency fails 30/30
+# DETERMINISTICALLY; the same target inside peers::route:: + peers::conn::
+# serial passes 3/3 (F3). This round splits E1 into halves to identify which
+# module family interferes. Delete once done.
 
 on:
   workflow_dispatch:
@@ -51,28 +51,8 @@ jobs:
       - name: Build test binary once
         run: cargo test -p talen-core --lib --locked --no-run
 
-      # F1: solo, DEFAULT flags (parallel threads + capture). If this fails,
-      # the hang has nothing to do with other tests.
-      - name: F1 - solo default flags x15
-        shell: bash
-        run: |
-          set -uo pipefail
-          ok=0; fail=0
-          for i in $(seq 1 15); do
-            if cargo test -p talen-core --lib --locked -- \
-                secure_attached_peer_inherits_exit_nodes_and_updates \
-                >> f1.log 2>&1; then
-              ok=$((ok+1))
-            else
-              fail=$((fail+1))
-              cp f1.log "f1-fail-$i.log"
-              : > f1.log
-            fi
-          done
-          echo "F1 SUMMARY: ok=$ok fail=$fail"
-
-      # F2: solo, the known-good control (--test-threads=1 --nocapture).
-      - name: F2 - solo t1 nocapture x10
+      # G1: target concurrent with peers::route:: only.
+      - name: G1 - target + route:: concurrent x10
         shell: bash
         run: |
           set -uo pipefail
@@ -80,39 +60,36 @@ jobs:
           for i in $(seq 1 10); do
             if cargo test -p talen-core --lib --locked -- \
                 secure_attached_peer_inherits_exit_nodes_and_updates \
-                --test-threads=1 --nocapture \
-                >> f2.log 2>&1; then
+                peers::route:: \
+                >> g1.log 2>&1; then
               ok=$((ok+1))
             else
               fail=$((fail+1))
-              cp f2.log "f2-fail-$i.log"
-              : > f2.log
+              cp g1.log "g1-fail-$i.log"
+              : > g1.log
             fi
           done
-          echo "F2 SUMMARY: ok=$ok fail=$fail"
+          echo "G1 SUMMARY: ok=$ok fail=$fail"
 
-      # F3: full E1 neighbor set but --test-threads=1 (tests run one at a
-      # time). Distinguishes "neighbor tests corrupt process state" from
-      # "OS-thread concurrency required".
-      - name: F3 - E1 set serial x3
+      # G2: target concurrent with peers::conn:: only.
+      - name: G2 - target + conn:: concurrent x10
         shell: bash
         run: |
           set -uo pipefail
           ok=0; fail=0
-          for i in $(seq 1 3); do
+          for i in $(seq 1 10); do
             if cargo test -p talen-core --lib --locked -- \
                 secure_attached_peer_inherits_exit_nodes_and_updates \
-                peers::route:: peers::conn:: \
-                --test-threads=1 \
-                >> f3.log 2>&1; then
+                peers::conn:: \
+                >> g2.log 2>&1; then
               ok=$((ok+1))
             else
               fail=$((fail+1))
-              cp f3.log "f3-fail-$i.log"
-              : > f3.log
+              cp g2.log "g2-fail-$i.log"
+              : > g2.log
             fi
           done
-          echo "F3 SUMMARY: ok=$ok fail=$fail"
+          echo "G2 SUMMARY: ok=$ok fail=$fail"
 
       - name: Upload logs
         if: always()
@@ -120,7 +97,6 @@ jobs:
         with:
           name: repro-logs
           path: |
-            f1*.log
-            f2*.log
-            f3*.log
+            g1*.log
+            g2*.log
           if-no-files-found: warn
