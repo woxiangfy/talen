@@ -473,7 +473,10 @@ mod tests {
             }
             panic!("queued Ping was not delivered");
         });
-        let PingResponse::Pong(rtt) = timeout(Duration::from_secs(1), probe)
+        // 5s, not 1s: under loaded CI runners the queued Ping can sit behind a
+    // congested send queue for longer than 1s even though the mechanism under
+    // test (queue wait included in RTT) works fine.
+    let PingResponse::Pong(rtt) = timeout(Duration::from_secs(5), probe)
             .await
             .unwrap()
             .unwrap()

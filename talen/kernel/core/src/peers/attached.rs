@@ -799,7 +799,10 @@ mod tests {
         address: Ipv4Addr,
         present: bool,
     ) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        // 30s, not 10s: on shared CI runners 1013 lib tests run concurrently and
+        // this 10s window was observed to expire on slow machines even though
+        // convergence itself was healthy.
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let found = peer.list_route_snapshots().await.iter().any(|route| {
                     route.peer_id == attached_peer_id
@@ -824,7 +827,7 @@ mod tests {
             .iter()
             .map(|group| (*group).to_owned())
             .collect::<BTreeSet<_>>();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let advertised = network_peer_manager
                     .get_route()
@@ -843,7 +846,7 @@ mod tests {
     }
 
     async fn wait_for_acl_rules(attached: &AttachedPeerRuntime) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if !attached
                     .peer_manager
@@ -854,7 +857,9 @@ mod tests {
                 {
                     return;
                 }
-                tokio::task::yield_now().await;
+                // Sleep instead of yield_now: a busy-yield loop starves sibling
+                // tests on loaded runners while polling nothing but a flag.
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
