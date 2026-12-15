@@ -263,14 +263,20 @@ jobs:
           set -euo pipefail
           version=35.1
           case "$RUNNER_OS" in
-            Linux)   asset="protoc-$version-linux-x86_64.zip"; python=python3 ;;
-            Windows) asset="protoc-$version-win64.zip";        python=python ;;
+            Linux)   asset="protoc-$version-linux-x86_64.zip" ;;
+            Windows) asset="protoc-$version-win64.zip" ;;
             *) echo "::error::unsupported runner OS: $RUNNER_OS"; exit 1 ;;
           esac
           curl -fsSLo "$RUNNER_TEMP/protoc.zip" \
             "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$asset"
           mkdir -p "$RUNNER_TEMP/protoc"
-          "$python" -m zipfile -e "$RUNNER_TEMP/protoc.zip" "$RUNNER_TEMP/protoc"
+          # unzip preserves the executable bit; python's zipfile does not,
+          # which left protoc unrunnable (exit 126) on Linux runners.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python -m zipfile -e "$RUNNER_TEMP/protoc.zip" "$RUNNER_TEMP/protoc"
+          else
+            unzip -oq "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          fi
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/protoc/bin/protoc" --version
 
