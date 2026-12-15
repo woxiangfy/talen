@@ -62,10 +62,31 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: "35.1"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # protoc, pinned to the same version the Windows build script
+      # self-downloads (talen/kernel/proto/build/main.rs PROTOC_VERSION).
+      # arduino/setup-protoc@v3 used to install it, but that action still
+      # ships a Node 20 runtime (last release 2024-01), so GitHub force-runs
+      # it on Node 24 and every job logs a deprecation annotation. The zip
+      # comes straight from the official protobuf release: same URL, version
+      # and trust model as the build script's own Windows fallback. No
+      # checksum asset exists upstream, so integrity rests on TLS plus the
+      # pinned URL.
+      - name: Install protoc
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=35.1
+          case "$RUNNER_OS" in
+            Linux)   asset="protoc-$version-linux-x86_64.zip"; python=python3 ;;
+            Windows) asset="protoc-$version-win64.zip";        python=python ;;
+            *) echo "::error::unsupported runner OS: $RUNNER_OS"; exit 1 ;;
+          esac
+          curl -fsSLo "$RUNNER_TEMP/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$asset"
+          mkdir -p "$RUNNER_TEMP/protoc"
+          "$python" -m zipfile -e "$RUNNER_TEMP/protoc.zip" "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
 
       - uses: Swatinem/rust-cache@v2
 
@@ -149,10 +170,31 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.95
 
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: "35.1"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # protoc, pinned to the same version the Windows build script
+      # self-downloads (talen/kernel/proto/build/main.rs PROTOC_VERSION).
+      # arduino/setup-protoc@v3 used to install it, but that action still
+      # ships a Node 20 runtime (last release 2024-01), so GitHub force-runs
+      # it on Node 24 and every job logs a deprecation annotation. The zip
+      # comes straight from the official protobuf release: same URL, version
+      # and trust model as the build script's own Windows fallback. No
+      # checksum asset exists upstream, so integrity rests on TLS plus the
+      # pinned URL.
+      - name: Install protoc
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=35.1
+          case "$RUNNER_OS" in
+            Linux)   asset="protoc-$version-linux-x86_64.zip"; python=python3 ;;
+            Windows) asset="protoc-$version-win64.zip";        python=python ;;
+            *) echo "::error::unsupported runner OS: $RUNNER_OS"; exit 1 ;;
+          esac
+          curl -fsSLo "$RUNNER_TEMP/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$asset"
+          mkdir -p "$RUNNER_TEMP/protoc"
+          "$python" -m zipfile -e "$RUNNER_TEMP/protoc.zip" "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
 
       - uses: Swatinem/rust-cache@v2
 
@@ -172,10 +214,31 @@ jobs:
         with:
           components: clippy
 
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: "35.1"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # protoc, pinned to the same version the Windows build script
+      # self-downloads (talen/kernel/proto/build/main.rs PROTOC_VERSION).
+      # arduino/setup-protoc@v3 used to install it, but that action still
+      # ships a Node 20 runtime (last release 2024-01), so GitHub force-runs
+      # it on Node 24 and every job logs a deprecation annotation. The zip
+      # comes straight from the official protobuf release: same URL, version
+      # and trust model as the build script's own Windows fallback. No
+      # checksum asset exists upstream, so integrity rests on TLS plus the
+      # pinned URL.
+      - name: Install protoc
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=35.1
+          case "$RUNNER_OS" in
+            Linux)   asset="protoc-$version-linux-x86_64.zip"; python=python3 ;;
+            Windows) asset="protoc-$version-win64.zip";        python=python ;;
+            *) echo "::error::unsupported runner OS: $RUNNER_OS"; exit 1 ;;
+          esac
+          curl -fsSLo "$RUNNER_TEMP/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$asset"
+          mkdir -p "$RUNNER_TEMP/protoc"
+          "$python" -m zipfile -e "$RUNNER_TEMP/protoc.zip" "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
 
       - uses: Swatinem/rust-cache@v2
 

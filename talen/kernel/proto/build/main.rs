@@ -61,7 +61,8 @@ fn get_cargo_target_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
 }
 
 /// Single source of truth for the bundled protoc; keep it equal to the CI
-/// `arduino/setup-protoc` version in `_gate.yml` and `release.yml`.
+/// "Install protoc" steps in `_gate.yml` and `release.yml` (pinned download
+/// from the official protobuf release).
 #[cfg(target_os = "windows")]
 const PROTOC_VERSION: &str = "35.1";
 
