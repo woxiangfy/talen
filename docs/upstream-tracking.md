@@ -9,7 +9,7 @@
 | 检查覆盖到的上游提交 | `f7d6fc8`（2026-12-15，`perf(tunnel): grow framed read buffers on demand (#2990)`） |
 | 上次检查时间 | 2026-12-16 04:41 +08:00（含 12-10～12-12 历史补查） |
 | **下次起点** | **`f7d6fc8..main` 中 2026-12-16 起的新提交**；若上游历史被改写，则按日期重新取 2026-12-13 之后的全部提交并与此表去重 |
-| 实现进度 | 已移植 4 项 + 1 项部分移植（2026-12-16 低风险性能/健壮性批次），均在本地工作区、尚未提交 |
+| 实现进度 | 已移植 4 项 + 1 项部分移植（低风险性能/健壮性批次），已提交 `3ec1e36` + `0c33b54` 并推送 `main`；GitHub CI 结果见 §5 |
 
 > 本文档只记录「上游改了什么、我们是否能用、用到哪一步」，不替代 `docs/upstream-residue.md`
 > （残留清理清单）和 `docs/secure-mode-migration.md`（安全模式迁移方案）。
@@ -141,4 +141,12 @@
   `bound_url` 等依赖项）、`0cb3971`（监听简写端口溢出拒绝）、`fd07fe4`（Linux D-Bus 夹具探测
   listener）。验证：`cargo test -p talen-core --lib` 1017 passed / 0 failed / 1 ignored；
   `cargo check -p talen-native --tests` 通过；native 测试与 Linux-only 夹具未能在本机实跑，
-  原因见 §3 各行。工作区变更尚未提交。
+  原因见 §3 各行。工作区变更已提交并推送：`3ec1e36`（`fix(native): avoid unused mut on non-unix config writes`，清掉
+  `talen-native` release 下 `config_storage.rs` 的既有 warning）+ `0c33b54`（本批 5 个上游提交 + 本文档）。
+  `cargo build --release -p talen` 零警告。
+- **2026-12-16（CI 验证）**：推送后 `ci` 运行 `49660080947`（`0c33b54`）：`msrv`、`windows` 通过，
+  `linux` 在 `Test kernel` 失败，唯一失败用例 `peers::attached::tests::secure_attached_peer_inherits_exit_nodes_and_updates`
+  （`attached.rs:820` 等路由收敛 60s 超时）。该用例在本次改动之前就反复在 Linux CI 同点失败
+  （历史运行 `e89da88`/`873ee4c`/`9e0315c`/`362b3dc`/`6f63d41`/`213e3b5` 均同为该用例，属既有 flaky，
+  与本次移植无关）；本机 Windows 连续 3 次单独运行该用例均在 0.44s 内通过。
+  因无仓库 admin 权限无法重跑失败 job，推送空提交 `11a6652` 重新触发 `ci` 运行 `49662465833`，结果相同。
