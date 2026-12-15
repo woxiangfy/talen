@@ -799,10 +799,12 @@ mod tests {
         address: Ipv4Addr,
         present: bool,
     ) {
-        // 30s, not 10s: on shared CI runners 1013 lib tests run concurrently and
-        // this 10s window was observed to expire on slow machines even though
-        // convergence itself was healthy.
-        tokio::time::timeout(Duration::from_secs(30), async {
+        // 60s, not less: OSPF foreign-network announcements run on a 10s cycle
+        // (ospf_update_my_foreign_network_interval_sec). If the event-driven
+        // exchange is missed under CI load, convergence only happens on a later
+        // cycle, and multiple misses were observed to exceed 30s on shared
+        // runners. 60s still fails fast on real regressions.
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let found = peer.list_route_snapshots().await.iter().any(|route| {
                     route.peer_id == attached_peer_id
@@ -827,7 +829,7 @@ mod tests {
             .iter()
             .map(|group| (*group).to_owned())
             .collect::<BTreeSet<_>>();
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let advertised = network_peer_manager
                     .get_route()
@@ -846,7 +848,7 @@ mod tests {
     }
 
     async fn wait_for_acl_rules(attached: &AttachedPeerRuntime) {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 if !attached
                     .peer_manager
