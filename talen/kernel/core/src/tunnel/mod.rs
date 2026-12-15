@@ -66,6 +66,55 @@ pub enum TunnelError {
     TunError(String),
 }
 
+impl TunnelError {
+    /// Per-packet rejection: the sink refused one packet (or one batch), but
+    /// the transport is still usable. Writers drop the packet instead of
+    /// tearing down a tunnel shared by every logical connection, because a
+    /// single malformed or oversized packet must not reset them all.
+    ///
+    /// Dropping does give up the reliable-delivery guarantee of a framed
+    /// transport, but a packet rejected here is one the sink cannot encode at
+    /// all, so retrying it would never succeed.
+    pub(crate) fn is_packet_level(&self) -> bool {
+        matches!(
+            self,
+            Self::BufferFull | Self::InvalidPacket(_) | Self::ExceedMaxPacketSize(..)
+        )
+    }
+}
+
+/// Keeps a per-packet sink rejection from ending a writer task, while limiting
+/// how much the drop can log: a systematically rejected packet type (for
+/// example an MTU larger than the session can carry) would otherwise log one
+/// line per packet at line rate.
+pub(crate) struct PacketDropLog {
+    warned: bool,
+}
+
+impl PacketDropLog {
+    pub(crate) fn new() -> Self {
+        Self { warned: false }
+    }
+
+    /// Swallows a per-packet rejection; transport-level errors still propagate
+    /// so the caller can close the tunnel.
+    pub(crate) fn drop_or_propagate(&mut self, error: TunnelError) -> Result<(), TunnelError> {
+        if !error.is_packet_level() {
+            return Err(error);
+        }
+        if self.warned {
+            tracing::debug!(?error, "dropping packet rejected by tunnel sink");
+        } else {
+            self.warned = true;
+            tracing::warn!(
+                ?error,
+                "dropping packet rejected by tunnel sink; further drops log at debug"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl From<TunnelError> for crate::proto::rpc_types::error::Error {
     fn from(value: TunnelError) -> Self {
         Self::TunnelError(value.to_string())

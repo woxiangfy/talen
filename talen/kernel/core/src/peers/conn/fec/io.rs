@@ -11,7 +11,7 @@ use crate::{
     foundation::time::{Duration, Instant, sleep_until, timeout},
     packet::ZCPacket,
     tunnel::{
-        StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
+        StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream, PacketDropLog,
         filter::TunnelFilter,
         mpsc::{MpscTunnelReceiver, MpscTunnelSender},
     },
@@ -119,6 +119,7 @@ async fn writer<F: TunnelFilter + 'static>(
 ) {
     let _close = CloseOnDrop(fec.clone());
     let mut tx = Tx::new(super::MAX_SYMBOL_SIZE);
+    let mut drop_log = PacketDropLog::new();
     let result: Result<(), TunnelError> = async {
         loop {
             if fec.closed() {
@@ -130,13 +131,19 @@ async fn writer<F: TunnelFilter + 'static>(
             if fec.active() && tx.repairs_due(now) {
                 for repair in tx.take_repairs(now) {
                     let bytes = repair.tunnel_payload().len() as u64;
-                    write_one(&mut sink, repair, &fec, &mut tx).await?;
-                    let mut state = fec.state.lock();
-                    state.stats.tx_repairs += 1;
-                    state.stats.tx_repair_bytes += bytes;
-                    if let Some(metrics) = &state.metrics {
-                        metrics.tx_repairs.inc();
-                        metrics.tx_repair_bytes.add(bytes);
+                    match write_one(&mut sink, repair, &fec, &mut tx).await {
+                        Ok(()) => {
+                            let mut state = fec.state.lock();
+                            state.stats.tx_repairs += 1;
+                            state.stats.tx_repair_bytes += bytes;
+                            if let Some(metrics) = &state.metrics {
+                                metrics.tx_repairs.inc();
+                                metrics.tx_repair_bytes.add(bytes);
+                            }
+                        }
+                        Err(error) => {
+                            drop_log.drop_or_propagate(error)?;
+                        }
                     }
                 }
             }
@@ -157,17 +164,27 @@ async fn writer<F: TunnelFilter + 'static>(
                 && let Some((id, frame)) = tx.prepare(&packet)
             {
                 let bytes = frame.tunnel_payload().len() as u64;
-                write_one(&mut sink, frame, &fec, &mut tx).await?;
-                tx.accepted(id, packet.tunnel_payload(), Instant::now());
-                let mut state = fec.state.lock();
-                state.stats.tx_sources += 1;
-                state.stats.tx_source_bytes += bytes;
-                if let Some(metrics) = &state.metrics {
-                    metrics.tx_sources.inc();
-                    metrics.tx_source_bytes.add(bytes);
+                match write_one(&mut sink, frame, &fec, &mut tx).await {
+                    Ok(()) => {
+                        tx.accepted(id, packet.tunnel_payload(), Instant::now());
+                        let mut state = fec.state.lock();
+                        state.stats.tx_sources += 1;
+                        state.stats.tx_source_bytes += bytes;
+                        if let Some(metrics) = &state.metrics {
+                            metrics.tx_sources.inc();
+                            metrics.tx_source_bytes.add(bytes);
+                        }
+                    }
+                    // A rejected source is never committed, so repairs cannot
+                    // reference a symbol the transport refused.
+                    Err(error) => {
+                        drop_log.drop_or_propagate(error)?;
+                    }
                 }
             } else {
-                write_one(&mut sink, packet, &fec, &mut tx).await?;
+                write_one(&mut sink, packet, &fec, &mut tx)
+                    .await
+                    .or_else(|error| drop_log.drop_or_propagate(error))?;
             }
         }
     }

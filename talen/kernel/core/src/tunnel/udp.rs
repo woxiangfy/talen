@@ -117,9 +117,11 @@ impl Sink<SinkItem> for UdpTunnelSink {
         }
 
         let packet = item.convert_type(ZCPacketType::UDP);
+        // A payload the session cannot carry is a per-packet rejection, not a
+        // transport failure: report it as such so the writer drops the packet.
         this.codec
             .validate_payload(packet.udp_payload())
-            .map_err(TunnelError::IOError)?;
+            .map_err(|error| TunnelError::InvalidPacket(error.to_string()))?;
         let outbound = UdpSessionOutbound::TunnelPacket(packet);
         this.session_send_tx
             .force_send(outbound)

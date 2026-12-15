@@ -21,7 +21,7 @@ use crate::{
     packet::{PacketType, ZCPacket},
     peers::traffic_metrics::{TrafficKind, traffic_kind},
     proto::common::TunnelInfo,
-    tunnel::{Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
+    tunnel::{PacketDropLog, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
 };
 
 const ORDINARY_QUEUE_CAPACITY: usize = 32;
@@ -279,8 +279,11 @@ impl<T: Tunnel> MpscTunnel<T> {
         let (stream, mut sink) = tunnel.split();
 
         let task = tokio::spawn(async move {
+            let mut drop_log = PacketDropLog::new();
             loop {
-                if let Err(e) = Self::forward_one_round(&mut rx, &mut sink, send_timeout).await {
+                if let Err(e) =
+                    Self::forward_one_round(&mut rx, &mut sink, send_timeout, &mut drop_log).await
+                {
                     tracing::error!(?e, "forward error");
                     break;
                 }
@@ -303,12 +306,13 @@ impl<T: Tunnel> MpscTunnel<T> {
         rx: &mut MpscTunnelReceiver,
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         send_timeout_ms: Option<Duration>,
+        drop_log: &mut PacketDropLog,
     ) -> Result<(), TunnelError> {
         let item = rx.recv().await.ok_or(TunnelError::Shutdown)?;
         if let Some(timeout_ms) = send_timeout_ms {
-            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms).await
+            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms, drop_log).await
         } else {
-            Self::forward_one_round_no_timeout(rx, sink, item).await
+            Self::forward_one_round_no_timeout(rx, sink, item, drop_log).await
         }
     }
 
@@ -316,10 +320,13 @@ impl<T: Tunnel> MpscTunnel<T> {
         rx: &mut MpscTunnelReceiver,
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         initial_item: ZCPacket,
+        drop_log: &mut PacketDropLog,
     ) -> Result<(), TunnelError> {
         let connection = rx.heartbeat.is_some();
         let heartbeat = connection && is_heartbeat(&initial_item);
-        sink.feed(initial_item).await?;
+        sink.feed(initial_item)
+            .await
+            .or_else(|error| drop_log.drop_or_propagate(error))?;
         if heartbeat {
             return sink.flush().await;
         }
@@ -332,10 +339,9 @@ impl<T: Tunnel> MpscTunnel<T> {
                 break;
             };
             let heartbeat = connection && is_heartbeat(&item);
-            if let Err(e) = sink.feed(item).await {
-                tracing::error!(?e, "feed error");
-                return Err(e);
-            }
+            sink.feed(item)
+                .await
+                .or_else(|error| drop_log.drop_or_propagate(error))?;
             if heartbeat {
                 break;
             }
@@ -349,9 +355,10 @@ impl<T: Tunnel> MpscTunnel<T> {
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         initial_item: ZCPacket,
         timeout_ms: Duration,
+        drop_log: &mut PacketDropLog,
     ) -> Result<(), TunnelError> {
         match timeout(timeout_ms, async move {
-            Self::forward_one_round_no_timeout(rx, sink, initial_item).await
+            Self::forward_one_round_no_timeout(rx, sink, initial_item, drop_log).await
         })
         .await
         {
@@ -690,5 +697,151 @@ mod tests {
             sender.try_send(pong),
             Err(TunnelError::BufferFull)
         ));
+    }
+
+    /// Sink double that rejects a scripted sequence of packets and records the
+    /// payloads it accepts.
+    struct RejectingSink {
+        accepted: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        rejections: Arc<std::sync::Mutex<std::vec::IntoIter<TunnelError>>>,
+    }
+
+    impl futures::Sink<ZCPacket> for RejectingSink {
+        type Error = TunnelError;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: ZCPacket) -> Result<(), Self::Error> {
+            let this = self.get_mut();
+            if let Some(error) = this.rejections.lock().unwrap().next() {
+                return Err(error);
+            }
+            this.accepted.send(item.payload().to_vec()).unwrap();
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct RejectingTunnel {
+        accepted: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        rejections: Arc<std::sync::Mutex<std::vec::IntoIter<TunnelError>>>,
+    }
+
+    impl RejectingTunnel {
+        fn new(
+            accepted: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+            rejections: Vec<TunnelError>,
+        ) -> Self {
+            Self {
+                accepted,
+                rejections: Arc::new(std::sync::Mutex::new(rejections.into_iter())),
+            }
+        }
+    }
+
+    impl Tunnel for RejectingTunnel {
+        fn split(&self) -> crate::tunnel::SplitTunnel {
+            (
+                Box::pin(futures::stream::pending::<crate::tunnel::StreamItem>()),
+                Box::pin(RejectingSink {
+                    accepted: self.accepted.clone(),
+                    rejections: self.rejections.clone(),
+                }),
+            )
+        }
+
+        fn info(&self) -> Option<TunnelInfo> {
+            None
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn packet_level_sink_error_drops_the_packet_only() {
+        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let tunnel = RejectingTunnel::new(
+            accepted_tx,
+            vec![
+                TunnelError::BufferFull,
+                TunnelError::InvalidPacket("too short".to_owned()),
+                TunnelError::ExceedMaxPacketSize(64, 128),
+            ],
+        );
+        let mut tunnel = MpscTunnel::new_peer_conn(tunnel, Duration::from_secs(7));
+        let sender = tunnel.get_sink();
+
+        let payloads: [&[u8]; 4] = [b"drop-full", b"drop-invalid", b"drop-oversize", b"kept"];
+        for payload in payloads {
+            sender
+                .send(ZCPacket::new_with_payload(payload))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            timeout(Duration::from_secs(1), accepted_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"kept"
+        );
+        assert!(
+            accepted_rx.try_recv().is_err(),
+            "rejected packets must not reach the transport"
+        );
+
+        sender
+            .send(ZCPacket::new_with_payload(b"after"))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), accepted_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"after"
+        );
+        tunnel.close();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transport_level_sink_error_closes_the_tunnel() {
+        let (accepted_tx, _accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let tunnel = RejectingTunnel::new(accepted_tx, vec![TunnelError::Shutdown]);
+        let mut tunnel = MpscTunnel::new_peer_conn(tunnel, Duration::from_secs(7));
+        let sender = tunnel.get_sink();
+        sender
+            .send(ZCPacket::new_with_payload(b"first"))
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if let Err(TunnelError::Shutdown) = sender.try_send(rpc_fragment(b"next")) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tunnel.close();
     }
 }
