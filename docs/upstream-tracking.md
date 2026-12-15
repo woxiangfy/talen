@@ -171,4 +171,5 @@
     peer_info 移尾）。
   - **验证**：本机 Windows `cargo test -p talen-core --lib` **1018 passed / 0 failed / 1 ignored**；
     `--test-threads=256` 高并发循环连续 **30** 轮全过（修复前约 1/4～1/10 概率复现，同机同参数）。
-    待推送后由 Linux CI 复核。
+    推送后 GitHub `ci` 运行 `49677744649`（`d0dbf98`）：`gate / msrv`、`gate / linux`（含
+    `Test kernel`、`Format`、`Clippy`）、`gate / windows` **全部 success**。
