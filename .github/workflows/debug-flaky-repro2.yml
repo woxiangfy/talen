@@ -52,7 +52,7 @@ jobs:
         run: cargo test -p talen-core --lib --locked --no-run
 
       # G1: target concurrent with peers::route:: only.
-      - name: G1 - target + route:: concurrent x10
+      - name: "G1 - target + route:: concurrent x10"
         shell: bash
         run: |
           set -uo pipefail
@@ -72,7 +72,7 @@ jobs:
           echo "G1 SUMMARY: ok=$ok fail=$fail"
 
       # G2: target concurrent with peers::conn:: only.
-      - name: G2 - target + conn:: concurrent x10
+      - name: "G2 - target + conn:: concurrent x10"
         shell: bash
         run: |
           set -uo pipefail
