@@ -175,9 +175,6 @@ futures = { workspace = true, features = ["executor"] }
 reed-solomon-erasure = "6.0"
 # Tests read the (easytier.flag) annotations off the schema itself.
 prost-reflect.workspace = true
-# TEMPORARY (flaky-test forensics): gated subscriber for the attached-peer
-# test debug logs. Remove together with the instrumentation in attached.rs.
-tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "ansi", "std", "registry"] }
 
 [target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

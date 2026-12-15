@@ -675,18 +675,13 @@ mod tests {
     }
 
     async fn check_attached_peer_exit_nodes(secure: bool) {
-        init_debug_trace();
-        eprintln!("[stage] start secure={secure}");
         let (network, store) = peer_manager_with_acl_and_secure(Vec::new(), secure);
         network.run().await.unwrap();
         let first_ip = Ipv4Addr::new(10, 82, 0, 10);
         let second_ip = Ipv4Addr::new(10, 82, 0, 11);
         let (first, mut first_packets) = connect_exit_peer(&network, &store, first_ip).await;
-        eprintln!("[stage] first exit peer connected");
         let (second, mut second_packets) = connect_exit_peer(&network, &store, second_ip).await;
-        eprintln!("[stage] second exit peer connected");
         network.update_exit_nodes(vec![first_ip.into()]).await;
-        eprintln!("[stage] exit nodes set to first");
         let client_ip = Ipv4Addr::new(10, 82, 0, 2);
         let attached = AttachedPeerRuntime::connect(
             network.clone(),
@@ -700,14 +695,10 @@ mod tests {
         )
         .await
         .unwrap();
-        eprintln!("[stage] attached runtime connected");
         for (exit, address) in [(&first, first_ip), (&second, second_ip)] {
-            eprintln!("[stage] wait attached route to {address}");
             wait_for_route(&attached.peer_manager, exit.my_peer_id(), address, true).await;
-            eprintln!("[stage] wait exit {address} route to client");
             wait_for_route(exit, attached.peer_id(), client_ip, true).await;
         }
-        eprintln!("[stage] initial route convergence done");
 
         let public_ip = Ipv4Addr::new(203, 0, 113, 255);
         let mut request = vec![0u8; 28];
@@ -724,10 +715,8 @@ mod tests {
             (&second, second_ip, &mut second_packets),
         ] {
             if address == second_ip {
-                eprintln!("[stage] switching exit nodes to second");
                 network.update_exit_nodes(vec![second_ip.into()]).await;
             }
-            eprintln!("[stage] expect dst peer for {address} to be exit");
             assert_eq!(
                 attached
                     .peer_manager
@@ -762,7 +751,6 @@ mod tests {
         }
 
         network.update_exit_nodes(Vec::new()).await;
-        eprintln!("[stage] exit nodes cleared");
         assert_eq!(
             attached
                 .peer_manager
@@ -772,7 +760,6 @@ mod tests {
         );
         // Explicit mesh routes must still win, even with an exit configured.
         network.update_exit_nodes(vec![second_ip.into()]).await;
-        eprintln!("[stage] exit nodes set to second again");
         assert_eq!(
             attached
                 .peer_manager
@@ -806,29 +793,12 @@ mod tests {
         check_attached_peer_exit_nodes(true).await;
     }
 
-    // TEMPORARY (flaky-test forensics): opt-in tracing subscriber so CI can
-    // capture the OSPF/conn debug trail of the flaky hang. Remove together
-    // with the temporary dev-dependency on tracing-subscriber.
-    fn init_debug_trace() {
-        if std::env::var_os("ATTACHED_TEST_TRACE").is_some() {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(tracing_subscriber::EnvFilter::new("talen_core=debug"))
-                .with_writer(std::io::stderr)
-                .try_init();
-            eprintln!("[stage] debug tracing installed");
-        }
-    }
-
     async fn wait_for_route(
         peer: &PeerManagerCore,
         attached_peer_id: PeerId,
         address: Ipv4Addr,
         present: bool,
     ) {
-        eprintln!(
-            "[stage] wait_for_route peer={} want={attached_peer_id} addr={address} present={present}",
-            peer.my_peer_id()
-        );
         // 60s, not less: OSPF foreign-network announcements run on a 10s cycle
         // (ospf_update_my_foreign_network_interval_sec). If the event-driven
         // exchange is missed under CI load, convergence only happens on a later

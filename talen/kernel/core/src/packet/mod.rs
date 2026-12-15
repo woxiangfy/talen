@@ -684,6 +684,14 @@ impl ZCPacket {
         let total_len = payload_off + payload.len();
         ret.inner.reserve(total_len);
         unsafe { ret.inner.set_len(total_len) };
+        // `set_len` exposes the reserved region before the payload (where the
+        // peer-manager and transport headers live) as uninitialized bytes.
+        // `peer_manager_header()` reads that region, so a packet built without
+        // an explicit `fill_peer_manager_hdr` could be misclassified as a
+        // heartbeat (Ping/Pong) depending on allocator reuse, racing the
+        // forward path. Zero it so the default is deterministic
+        // (PacketType::Invalid) until the caller fills in a real header.
+        ret.inner[..payload_off].fill(0);
         ret.mut_payload().copy_from_slice(payload);
         ret
     }
