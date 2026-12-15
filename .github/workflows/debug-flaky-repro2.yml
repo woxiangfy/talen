@@ -1,4 +1,4 @@
-name: debug-flaky-repro
+name: debug-flaky-repro-2
 
 # Temporary evidence-gathering workflow for the flaky
 # secure_attached_peer_inherits_exit_nodes_and_updates test.
