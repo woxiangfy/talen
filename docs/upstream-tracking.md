@@ -86,7 +86,7 @@
 
 | 日期 | 提交 | 标题（PR） | 状态 | 结论与依据 |
 |---|---|---|---|---|
-| 12-13 | `0cb3971` | fix(core): reject listener shorthand port overflow (#2974) | 已移植（P2，仅内核 CLI） | 与 `native/src/core.rs` 的 `gen_listeners` 同源：端口简写 `port + port_offset` 未做 checked_add；偏移 `tcp/udp=0, wg/ws=1, quic/wss=2, faketcp=3`，65533–65535 会溢出（debug panic / release 回绕）。但只影响内核 CLI 路径，`tl/tlm` 不编译 `core.rs`，发版包也不含内核二进制。<br>**已移植**：`gen_listeners` 改返回 `anyhow::Result<Vec<String>>` 并用 `checked_add + with_context`，三处 `parse_listeners` 调用点补 `?`；新增 `listener_shorthand_rejects_port_offset_overflow`（`#[cfg(feature = "websocket")]`）。验证：`cargo check -p talen-native --tests` 通过；native 测试二进制在本机缺 DLL 无法启动（环境问题），未实跑。 |
+| 12-13 | `0cb3971` | fix(core): reject listener shorthand port overflow (#2974) | 已移植（P2，仅内核 CLI） | 与 `native/src/core.rs` 的 `gen_listeners` 同源：端口简写 `port + port_offset` 未做 checked_add；偏移 `tcp/udp=0, wg/ws=1, quic/wss=2, faketcp=3`，65533–65535 会溢出（debug panic / release 回绕）。但只影响内核 CLI 路径，`tl/tlm` 不编译 `core.rs`，发版包也不含内核二进制。<br>**已移植**：`gen_listeners` 改返回 `anyhow::Result<Vec<String>>` 并用 `checked_add + with_context`，三处 `parse_listeners` 调用点补 `?`；新增 `listener_shorthand_rejects_port_offset_overflow`（`#[cfg(feature = "websocket")]`）。验证：`cargo check -p talen-native --tests` 通过；`cargo test -p talen-native --features cli --lib listener_shorthand_rejects_port_offset_overflow` 1 passed。 |
 | 12-13 | `f16ab65` | feat(peers): seal XX session roots and commit after admission (#2980) | 整包（P1，安全模式） | 用一次性 Noise N 密封 CREATE/SYNC 的会话 root，候选会话延迟到准入后再提交，并带并发/超时/容量限制与 `encrypted-root-v1` 能力位；新增 Msg1 字段 7 `client_static_pubkey`、Msg2 字段 12 `encrypted_root_key`。我们 2.7.1 存在其修复的根密钥提前下发与共享表预占问题。改动 11 文件 +1849/-392，API 命名与 2.7.1 不同，不能直接 cherry-pick，需手工回移或先对齐上游。附设计文档可一并参考。 |
 | 12-14 | `db03ec3` | feat(peers): guard shared sessions against handshake downgrades (#2982) | 整包（P1，安全模式） | 依赖 `f16ab65`：记录每个 network+peer 的保护状态，升级时轮换 root，拒绝 legacy/迟到响应，并对中继缓存会话复检路由公钥与凭据信任；新增 Relay Msg1 字段 6、Msg2 字段 11 `protected_session`。PR 注明只带 #2980 的节点与已标记 protected 的对端做中继 IK 可能失败，必须与 `f16ab65` 同批。 |
 | 12-14 | `4f73dab` | fix(peers): share datagram counters across relay and direct paths (#2993) | 仅随安全包 | 修复 `f16ab65` 引入的连接级会话（`connection_only`）与中继会话各自持有发送计数器/重放窗口的问题。我们 2.7.1 直连与中继共用同一个 `(network_name, peer_id)` 会话表，没有该分叉；不要单独移植，随安全包一起带。 |
@@ -149,4 +149,8 @@
   （`attached.rs:820` 等路由收敛 60s 超时）。该用例在本次改动之前就反复在 Linux CI 同点失败
   （历史运行 `e89da88`/`873ee4c`/`9e0315c`/`362b3dc`/`6f63d41`/`213e3b5` 均同为该用例，属既有 flaky，
   与本次移植无关）；本机 Windows 连续 3 次单独运行该用例均在 0.44s 内通过。
-  因无仓库 admin 权限无法重跑失败 job，推送空提交 `11a6652` 重新触发 `ci` 运行 `49662465833`，结果相同。
+  因无仓库 admin 权限无法重跑失败 job，推送空提交 `11a6652` 重新触发 `ci` 运行 `49662465833`，结果相同；
+  更新本文档的提交 `9c53b13` 再次触发 `ci` 运行 `49664435885`，仍为同一用例失败。统计最近 31 次 `ci`
+  运行：成功 14 次、该用例失败 13 次，确认是基线既有高概率 flaky，而非本批改动引入。
+- **2026-12-16（native 测试实跑）**：补跑 `cargo test -p talen-native --features cli --lib
+  listener_shorthand_rejects_port_offset_overflow`：**1 passed**（`target/debug/Packet.dll` 已就位）。
