@@ -2,7 +2,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -26,6 +26,16 @@ use crate::{
 
 const ORDINARY_QUEUE_CAPACITY: usize = 32;
 pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
+
+static MPSC_TUNNEL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// TEMPORARY (flaky-test forensics): opt-in stage traces for the temporary CI
+// workflow. Remove together with the peer test instrumentation.
+fn trace_mpsc(tunnel_id: u64, message: &str) {
+    if std::env::var_os("ATTACHED_TEST_TRACE").is_some() {
+        eprintln!("[mpsc] tunnel {tunnel_id} {message}");
+    }
+}
 
 struct QueuedPacket {
     packet: ZCPacket,
@@ -276,22 +286,25 @@ impl<T: Tunnel> MpscTunnel<T> {
         send_timeout: Option<Duration>,
         (tx, mut rx): (MpscTunnelSender, MpscTunnelReceiver),
     ) -> Self {
+        let tunnel_id = MPSC_TUNNEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        trace_mpsc(tunnel_id, "created");
         let (stream, mut sink) = tunnel.split();
 
         let task = tokio::spawn(async move {
             let mut drop_log = PacketDropLog::new();
             loop {
                 if let Err(e) =
-                    Self::forward_one_round(&mut rx, &mut sink, send_timeout, &mut drop_log).await
+                    Self::forward_one_round(&mut rx, &mut sink, send_timeout, &mut drop_log, tunnel_id)
+                        .await
                 {
-                    tracing::error!(?e, "forward error");
+                    tracing::error!(tunnel_id, ?e, "forward error");
                     break;
                 }
             }
             rx.close();
             drop(rx);
             let close_ret = timeout(Duration::from_secs(5), sink.close()).await;
-            tracing::warn!(?close_ret, "mpsc close sink");
+            tracing::warn!(tunnel_id, ?close_ret, "mpsc close sink");
         });
 
         Self {
@@ -307,12 +320,20 @@ impl<T: Tunnel> MpscTunnel<T> {
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         send_timeout_ms: Option<Duration>,
         drop_log: &mut PacketDropLog,
+        tunnel_id: u64,
     ) -> Result<(), TunnelError> {
-        let item = rx.recv().await.ok_or(TunnelError::Shutdown)?;
+        let item = match rx.recv().await {
+            Some(item) => item,
+            None => {
+                trace_mpsc(tunnel_id, "recv ended (channel closed and drained)");
+                return Err(TunnelError::Shutdown);
+            }
+        };
         if let Some(timeout_ms) = send_timeout_ms {
-            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms, drop_log).await
+            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms, drop_log, tunnel_id)
+                .await
         } else {
-            Self::forward_one_round_no_timeout(rx, sink, item, drop_log).await
+            Self::forward_one_round_no_timeout(rx, sink, item, drop_log, tunnel_id).await
         }
     }
 
@@ -321,14 +342,23 @@ impl<T: Tunnel> MpscTunnel<T> {
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         initial_item: ZCPacket,
         drop_log: &mut PacketDropLog,
+        tunnel_id: u64,
     ) -> Result<(), TunnelError> {
         let connection = rx.heartbeat.is_some();
         let heartbeat = connection && is_heartbeat(&initial_item);
-        sink.feed(initial_item)
-            .await
-            .or_else(|error| drop_log.drop_or_propagate(error))?;
+        if is_heartbeat(&initial_item) {
+            trace_mpsc(tunnel_id, "forwarding heartbeat packet (initial)");
+        }
+        if let Err(error) = sink.feed(initial_item).await
+            && let Err(error) = drop_log.drop_or_propagate(error)
+        {
+            trace_mpsc(tunnel_id, "feed error (initial)");
+            return Err(error);
+        }
         if heartbeat {
-            return sink.flush().await;
+            return sink.flush().await.inspect_err(|_| {
+                trace_mpsc(tunnel_id, "flush error (heartbeat)");
+            });
         }
 
         // Bound each flush/timeout round; a large RPC must not own one
@@ -339,15 +369,25 @@ impl<T: Tunnel> MpscTunnel<T> {
                 break;
             };
             let heartbeat = connection && is_heartbeat(&item);
-            sink.feed(item)
-                .await
-                .or_else(|error| drop_log.drop_or_propagate(error))?;
+            if is_heartbeat(&item) {
+                trace_mpsc(tunnel_id, "forwarding heartbeat packet (batch)");
+            }
+            if let Err(error) = sink.feed(item).await
+                && let Err(error) = drop_log.drop_or_propagate(error)
+            {
+                trace_mpsc(tunnel_id, "feed error (batch)");
+                return Err(error);
+            }
             if heartbeat {
                 break;
             }
         }
 
-        sink.flush().await
+        if let Err(error) = sink.flush().await {
+            trace_mpsc(tunnel_id, "flush error");
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn forward_one_round_with_timeout(
@@ -356,19 +396,20 @@ impl<T: Tunnel> MpscTunnel<T> {
         initial_item: ZCPacket,
         timeout_ms: Duration,
         drop_log: &mut PacketDropLog,
+        tunnel_id: u64,
     ) -> Result<(), TunnelError> {
         match timeout(timeout_ms, async move {
-            Self::forward_one_round_no_timeout(rx, sink, initial_item, drop_log).await
+            Self::forward_one_round_no_timeout(rx, sink, initial_item, drop_log, tunnel_id).await
         })
         .await
         {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => {
-                tracing::error!(?e, "forward error");
+                tracing::error!(tunnel_id, ?e, "forward error");
                 Err(e)
             }
             Err(e) => {
-                tracing::error!(?e, "forward timeout");
+                tracing::error!(tunnel_id, ?e, "forward timeout");
                 Err(e.into())
             }
         }

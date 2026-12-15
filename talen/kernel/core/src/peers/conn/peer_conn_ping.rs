@@ -424,6 +424,19 @@ mod tests {
     async fn pong_latency_includes_waiting_for_send_queue_capacity() {
         use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
 
+        // TEMPORARY (flaky-test forensics): stage markers to pin down a rare CI
+        // failure where the probe send fails with Tunnel(Shutdown). Remove with
+        // the temporary CI workflow.
+        let trace = std::env::var_os("ATTACHED_TEST_TRACE").is_some();
+        macro_rules! pong_stage {
+            ($($arg:tt)*) => {
+                if trace {
+                    eprintln!("[pong] {}", format_args!($($arg)*));
+                }
+            };
+        }
+
+        pong_stage!("start");
         let (left, right) = create_ring_socket_pair(1);
         let tunnel = MpscTunnel::new(RingTunnel::new(left, None), None);
         let remote = RingTunnel::new(right, None);
@@ -442,6 +455,7 @@ mod tests {
             .await
             .is_err()
         );
+        pong_stage!("fill done");
 
         let (ctrl_sender, mut receiver) = broadcast::channel(16);
         let pinger = PeerConnPinger::new(
@@ -464,27 +478,40 @@ mod tests {
                 .await
                 .is_err()
         );
+        pong_stage!("fill-probe window passed, spawning reply");
         let reply = tokio::spawn(async move {
-            while let Some(Ok(packet)) = stream.next().await {
-                if packet.peer_manager_header().unwrap().packet_type == PacketType::Ping as u8 {
-                    ctrl_sender.send(packet).unwrap();
-                    return;
+            while let Some(packet) = stream.next().await {
+                match packet {
+                    Ok(packet) => {
+                        let packet_type = packet.peer_manager_header().map(|h| h.packet_type);
+                        if packet_type == Some(PacketType::Ping as u8) {
+                            pong_stage!("reply saw ping, delivering to ctrl");
+                            ctrl_sender.send(packet).unwrap();
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        pong_stage!("reply stream error: {error:?}");
+                        panic!("queued Ping was not delivered");
+                    }
                 }
             }
+            pong_stage!("reply stream ended without ping");
             panic!("queued Ping was not delivered");
         });
         // 30s, not less: under loaded CI runners the queued Ping can sit behind a
     // congested send queue for multiple seconds even though the mechanism under
     // test (queue wait included in RTT) works fine; 5s was observed to expire.
-    let PingResponse::Pong(rtt) = timeout(Duration::from_secs(30), probe)
+    let probed = timeout(Duration::from_secs(30), probe)
             .await
-            .unwrap()
-            .unwrap()
-        else {
+            .unwrap();
+        pong_stage!("probe done: {probed:?}");
+        let PingResponse::Pong(rtt) = probed.unwrap() else {
             panic!("expected a measured Pong");
         };
         assert!(rtt >= 50_000, "send queue wait was excluded: {rtt} us");
-        reply.await.unwrap();
+        let reply_joined = reply.await.unwrap();
+        pong_stage!("reply joined: {reply_joined:?}");
     }
 
     #[cfg(not(target_os = "wasi"))]

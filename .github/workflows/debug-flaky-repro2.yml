@@ -1,13 +1,16 @@
-name: debug-flaky-repro-2
+name: debug-flaky-repro-3
 
 # Temporary evidence-gathering workflow for the flaky
 # secure_attached_peer_inherits_exit_nodes_and_updates test.
-# Round status: solo passes always; E1 (route+conn) and E2 (rest-of-peers)
-# fail DETERMINISTICALLY 30/30 under default concurrency, with every neighbor
-# test finishing well inside the target's 60s hang window; G1 (route only)
-# and G2 (conn only) pass 10/10. This round instruments the target test with
-# an opt-in tracing subscriber (ATTACHED_TEST_TRACE=1) and stage eprintlns to
-# see WHICH wait hangs and what OSPF/conn debug shows during the hang.
+# Round status: solo passes always; E1 (target+peers::route::+peers::conn::)
+# and E2 fail DETERMINISTICALLY 30/30 under default concurrency; G1/G2 (either
+# alone) pass 10/10; H1 (traced) passed 3/3; H2 (2 threads) hit a DIFFERENT
+# failure once: pong_latency probe send -> Err(Tunnel(Shutdown)), with a single
+# (unpaired, i.e. non-peer-conn) "forward error e=Shutdown" right before it.
+# This round adds tunnel-id + phase traces to tunnel/mpsc.rs and stage markers
+# to the pong test, then: I1 pong solo baseline, I2 E1 set @2 threads (expected
+# intermittent pong/attached failure with forensics), I3 E1 set @4 threads
+# (original-hang attempt with the new traces).
 # Delete once done.
 
 on:
@@ -47,7 +50,7 @@ jobs:
           version=35.1
           asset="protoc-$version-linux-x86_64.zip"
           curl -fsSLo "$RUNNER_TEMP/protoc.zip" \
-            "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$asset"
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$version/protoc-$version-linux-x86_64.zip"
           mkdir -p "$RUNNER_TEMP/protoc"
           unzip -oq "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
@@ -55,8 +58,41 @@ jobs:
       - name: Build test binary once
         run: cargo test -p talen-core --lib --locked --no-run
 
-      # H1: deterministic E1 hang, WITH debug trace.
-      - name: H1 - E1 set traced x3
+      # I1: pong solo baseline (expected: always passes).
+      - name: I1 - pong solo x20
+        shell: bash
+        run: |
+          set -uo pipefail
+          ok=0; fail=0
+          for i in $(seq 1 20); do
+            if cargo test -p talen-core --lib --locked -- \
+                pong_latency_includes_waiting_for_send_queue_capacity \
+                --nocapture \
+                > "i1-run-$i.log" 2>&1; then
+              ok=$((ok+1))
+            else
+              fail=$((fail+1))
+              echo "I1 FAILURE on run $i"
+            fi
+          done
+          echo "I1 SUMMARY: ok=$ok fail=$fail"
+
+      # I2: E1 set @2 threads — the config that produced the H2 pong failure.
+      - name: I2 - E1 set traced 2 threads x8
+        shell: bash
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 8); do
+            cargo test -p talen-core --lib --locked -- \
+                secure_attached_peer_inherits_exit_nodes_and_updates \
+                peers::route:: peers::conn:: \
+                --test-threads=2 --nocapture \
+                > "i2-run-$i.log" 2>&1 || true
+            grep -E "test result" "i2-run-$i.log" || true
+          done
+
+      # I3: E1 set @4 threads — original hang attempt with the new traces.
+      - name: I3 - E1 set traced x3
         shell: bash
         run: |
           set -uo pipefail
@@ -65,42 +101,9 @@ jobs:
                 secure_attached_peer_inherits_exit_nodes_and_updates \
                 peers::route:: peers::conn:: \
                 --nocapture \
-                > "h1-run-$i.log" 2>&1 || true
-            grep -E "test result" "h1-run-$i.log" || true
+                > "i3-run-$i.log" 2>&1 || true
+            grep -E "test result" "i3-run-$i.log" || true
           done
-
-      # H2: same set, two threads — concurrency-level question.
-      - name: H2 - E1 set traced 2 threads x3
-        shell: bash
-        run: |
-          set -uo pipefail
-          for i in $(seq 1 3); do
-            cargo test -p talen-core --lib --locked -- \
-                secure_attached_peer_inherits_exit_nodes_and_updates \
-                peers::route:: peers::conn:: \
-                --test-threads=2 --nocapture \
-                > "h2-run-$i.log" 2>&1 || true
-            grep -E "test result" "h2-run-$i.log" || true
-          done
-
-      # H3: pin down which E2 member matters, starting with peer_manager.
-      - name: H3 - target + peer_manager x10
-        shell: bash
-        run: |
-          set -uo pipefail
-          ok=0; fail=0
-          for i in $(seq 1 10); do
-            if cargo test -p talen-core --lib --locked -- \
-                secure_attached_peer_inherits_exit_nodes_and_updates \
-                peers::peer_manager:: \
-                > "h3-run-$i.log" 2>&1; then
-              ok=$((ok+1))
-            else
-              fail=$((fail+1))
-            fi
-            grep -E "test result" "h3-run-$i.log" || true
-          done
-          echo "H3 SUMMARY: ok=$ok fail=$fail"
 
       - name: Upload logs
         if: always()
@@ -108,7 +111,7 @@ jobs:
         with:
           name: repro-logs
           path: |
-            h1-run-*.log
-            h2-run-*.log
-            h3-run-*.log
+            i1-run-*.log
+            i2-run-*.log
+            i3-run-*.log
           if-no-files-found: warn
