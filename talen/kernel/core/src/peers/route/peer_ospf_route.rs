@@ -1404,6 +1404,10 @@ impl SyncedRouteInfo {
             {
                 self.raw_peer_infos
                     .insert(route_info.peer_id, raw_route_info.clone());
+                // Keep peer_infos ordered by last_update ascending: reverse
+                // iteration in build_route_info stops at the first entry older
+                // than the sync cursor, so updated entries must move to the tail.
+                guard.shift_remove(&route_info.peer_id);
                 guard.insert(route_info.peer_id, route_info);
                 need_inc_version = true;
             }
@@ -1424,6 +1428,10 @@ impl SyncedRouteInfo {
             .get_mut(&peer_id_version.peer_id)
             .is_none_or(|old| peer_id_version.version > old.version.get())
         {
+            // Keep conn_map ordered by last_update ascending: reverse
+            // iteration in build_conn_peer_list stops at the first entry older
+            // than the sync cursor, so updated entries must move to the tail.
+            guard.shift_remove(&peer_id_version.peer_id);
             guard.insert(
                 peer_id_version.peer_id,
                 RouteConnInfo {
@@ -1568,6 +1576,10 @@ impl SyncedRouteInfo {
 
         if my_conn_info.is_none_or(|old| old.connected_peers != connected_peers) {
             let mut guard = RwLockUpgradableReadGuard::upgrade(guard);
+            // Keep conn_map ordered by last_update ascending: reverse
+            // iteration in build_conn_peer_list stops at the first entry older
+            // than the sync cursor, so updated entries must move to the tail.
+            guard.shift_remove(&my_peer_id);
             guard.insert(
                 my_peer_id,
                 RouteConnInfo {
@@ -5926,6 +5938,112 @@ mod tests {
             assert!(sender.build_conn_info(&session, 1).is_none());
             receiver.stop().await;
         }
+    }
+
+    #[test]
+    fn updated_sync_rows_move_to_tail_so_incremental_sync_does_not_starve() {
+        let service = test_service_impl(1);
+        let stale_time = SystemTime::now() - Duration::from_secs(30);
+        {
+            let mut conn_map = service.synced_route_info.conn_map.write();
+            conn_map.insert(
+                1,
+                RouteConnInfo {
+                    connected_peers: BTreeSet::from([2]),
+                    version: 1.into(),
+                    last_update: stale_time,
+                },
+            );
+            // Version-0 leaf row, like a non-relaying credential peer, sits at
+            // the tail after the self row was first inserted.
+            conn_map.insert(
+                4,
+                RouteConnInfo {
+                    connected_peers: BTreeSet::new(),
+                    version: 0.into(),
+                    last_update: stale_time + Duration::from_secs(10),
+                },
+            );
+        }
+        for peer_id in [1, 2, 3, 4] {
+            install_peer_info(&service, peer_id, Vec::new(), false);
+        }
+
+        // Updating the existing self row must move it behind the stale leaf row.
+        assert!(
+            service
+                .synced_route_info
+                .update_my_conn_info(1, BTreeSet::from([2, 3]))
+        );
+        assert_eq!(
+            service
+                .synced_route_info
+                .conn_map
+                .read()
+                .keys()
+                .next_back(),
+            Some(&1)
+        );
+
+        service.update_route_table_and_cached_local_conn_bitmap();
+        assert!(service.route_table.topology_peer_reachable(1));
+
+        let session = SyncRouteSession::new(1, 9);
+        // Cursor advanced past the stale tail row while the self row was newer.
+        session.update_last_sync_succ_timestamp(SystemTime::now() - Duration::from_secs(10));
+        let mut estimated_size = 0;
+        let peer_list = service
+            .build_conn_peer_list(&session, &mut estimated_size)
+            .expect("updated self conn row must not be hidden by a stale tail row");
+        let self_row = peer_list
+            .peer_conn_infos
+            .iter()
+            .find(|row| row.peer_id.is_some_and(|id| id.peer_id == 1))
+            .expect("peer list should carry the updated self row");
+        assert_eq!(self_row.connected_peer_ids, vec![2, 3]);
+        assert_eq!(self_row.peer_id.unwrap().version, 2);
+
+        // Remote peer info updates must move to the tail for the same reason.
+        {
+            let mut peer_infos = service.synced_route_info.peer_infos.write();
+            peer_infos.clear();
+            peer_infos.insert(
+                2,
+                RoutePeerInfo {
+                    peer_id: 2,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+            peer_infos.insert(
+                4,
+                RoutePeerInfo {
+                    peer_id: 4,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut updated = RoutePeerInfo {
+            peer_id: 2,
+            version: 2,
+            ..Default::default()
+        };
+        updated.last_update = Some(Timestamp::now());
+        let raw = [raw_route_peer_info(&updated)];
+        service
+            .synced_route_info
+            .update_peer_infos(1, 42, 9, &[updated], &raw)
+            .unwrap();
+        assert_eq!(
+            service
+                .synced_route_info
+                .peer_infos
+                .read()
+                .keys()
+                .next_back(),
+            Some(&2)
+        );
     }
 
     #[test]

@@ -154,3 +154,21 @@
   运行：成功 14 次、该用例失败 13 次，确认是基线既有高概率 flaky，而非本批改动引入。
 - **2026-12-16（native 测试实跑）**：补跑 `cargo test -p talen-native --features cli --lib
   listener_shorthand_rejects_port_offset_overflow`：**1 passed**（`target/debug/Packet.dll` 已就位）。
+- **2026-12-16（CI flaky 专项修复）**：定位并修复 Linux CI 反复超时的既有 flaky 用例
+  `peers::attached::tests::secure_attached_peer_inherits_exit_nodes_and_updates`（与上游移植无关）。
+  - **根因**：`SyncedRouteInfo` 的 `conn_map` / `peer_infos` 用 `IndexMap` 存有序表，
+    `build_conn_peer_list` / `build_route_info` 反向遍历，遇到 `last_update < last_sync_succ_timestamp`
+    就 `break`，依赖表按 `last_update` 升序；但更新已有条目时只做 `insert`（IndexMap 原位替换），
+    没有像 `update_my_peer_info` 那样先 `shift_remove` 再插到表尾。secure 模式下 attached 是
+    credential peer 且 `allow_relay = false`，其 conn 行被对端拒绝（`do_sync_route_info`），本端
+    由 `fill_empty_peer_info` 留下 version 0 的 stale conn 行在表尾；session 的同步游标一旦越过
+    该行，network 自己更新到 v4（含 attached 连边）的 conn 行就被尾行 `break` 挡住、永远发不出去，
+    exit 学不到 attached 的路由 → `wait_for_route` 超时。属确定性逻辑缺陷，并发/CI 负载只是放大了
+    时序窗口。
+  - **修复**：`update_peer_infos`、`update_conn_info_one_peer`、`SyncedRouteInfo::update_my_conn_info`
+    在更新已有条目时统一 `shift_remove` 后再插入表尾，恢复 `last_update` 升序不变量；新增回归单测
+    `updated_sync_rows_move_to_tail_so_incremental_sync_does_not_starve`（覆盖 conn 行被尾行隐藏与
+    peer_info 移尾）。
+  - **验证**：本机 Windows `cargo test -p talen-core --lib` **1018 passed / 0 failed / 1 ignored**；
+    `--test-threads=256` 高并发循环连续 **30** 轮全过（修复前约 1/4～1/10 概率复现，同机同参数）。
+    待推送后由 Linux CI 复核。
