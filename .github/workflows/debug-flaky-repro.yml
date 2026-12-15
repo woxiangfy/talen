@@ -1,11 +1,10 @@
 name: debug-flaky-repro
 
 # Temporary evidence-gathering workflow for the flaky
-# secure_attached_peer_inherits_exit_nodes_and_updates test. The test passes
-# reliably in isolation (40x solo on linux, 30x on windows) but hangs >60s
-# inside the full parallel suite, so the goal here is to find the interfering
-# neighborhood: (a) peers:: module concurrent, (b) full suite serial,
-# (c) full suite concurrent baseline. Delete this file once diagnosed.
+# secure_attached_peer_inherits_exit_nodes_and_updates test.
+# Round 1 established: passes solo (40x), passes serial (2x), fails inside the
+# concurrent peers:: module (1/10). This round bisects the interfering
+# neighborhood inside peers:: into two halves. Delete once diagnosed.
 
 on:
   workflow_dispatch:
@@ -50,58 +49,47 @@ jobs:
       - name: Build test binary once
         run: cargo test -p talen-core --lib --locked --no-run
 
-      # (a) peers:: module, concurrent — the test's closest neighbors.
-      - name: Experiment A - peers module concurrent x10
+      # H1: attached + route + conn submodules, concurrent with the target.
+      - name: H1 - attached+route+conn concurrent x6
         shell: bash
         run: |
           set -uo pipefail
           ok=0; fail=0
-          for i in $(seq 1 10); do
-            if cargo test -p talen-core --lib --locked "peers::" >> a.log 2>&1; then
+          for i in $(seq 1 6); do
+            if cargo test -p talen-core --lib --locked -- \
+                peers::attached:: peers::route:: peers::conn:: \
+                >> h1.log 2>&1; then
               ok=$((ok+1))
             else
               fail=$((fail+1))
-              cp a.log "a-fail-$i.log"
-              grep -A15 "panicked at" a.log | tail -40 || true
-              : > a.log
+              cp h1.log "h1-fail-$i.log"
+              : > h1.log
             fi
           done
-          echo "A SUMMARY: ok=$ok fail=$fail"
+          echo "H1 SUMMARY: ok=$ok fail=$fail"
 
-      # (b) full suite, fully serial — proves whether parallelism is required.
-      - name: Experiment B - full suite serial x2
+      # H2: every other peers:: submodule, concurrent with the target.
+      - name: H2 - rest of peers concurrent x6
         shell: bash
         run: |
           set -uo pipefail
           ok=0; fail=0
-          for i in 1 2; do
-            if cargo test -p talen-core --lib --locked -- --test-threads=1 >> b.log 2>&1; then
+          for i in $(seq 1 6); do
+            if cargo test -p talen-core --lib --locked -- \
+                peers::acl:: peers::foreign_network:: peers::peer_center:: \
+                peers::public_ipv6:: peers::admission:: peers::context:: \
+                peers::credential_manager:: peers::peer_manager:: \
+                peers::peer_rpc:: peers::relay_peer_map:: \
+                peers::traffic_metrics:: peers::whitelist:: peers::tests:: \
+                >> h2.log 2>&1; then
               ok=$((ok+1))
             else
               fail=$((fail+1))
-              cp b.log "b-fail-$i.log"
-              : > b.log
+              cp h2.log "h2-fail-$i.log"
+              : > h2.log
             fi
           done
-          echo "B SUMMARY: ok=$ok fail=$fail"
-
-      # (c) full suite concurrent — baseline reproduction.
-      - name: Experiment C - full suite concurrent x5
-        shell: bash
-        run: |
-          set -uo pipefail
-          ok=0; fail=0
-          for i in $(seq 1 5); do
-            if cargo test -p talen-core --lib --locked >> c.log 2>&1; then
-              ok=$((ok+1))
-            else
-              fail=$((fail+1))
-              cp c.log "c-fail-$i.log"
-              grep -B2 -A15 "panicked at" c.log | tail -60 || true
-              : > c.log
-            fi
-          done
-          echo "C SUMMARY: ok=$ok fail=$fail"
+          echo "H2 SUMMARY: ok=$ok fail=$fail"
 
       - name: Upload logs
         if: always()
@@ -109,7 +97,6 @@ jobs:
         with:
           name: repro-logs
           path: |
-            a*.log
-            b*.log
-            c*.log
+            h1*.log
+            h2*.log
           if-no-files-found: warn
