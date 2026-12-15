@@ -2,11 +2,13 @@ name: debug-flaky-repro-2
 
 # Temporary evidence-gathering workflow for the flaky
 # secure_attached_peer_inherits_exit_nodes_and_updates test.
-# Established so far: solo passes always (linux+windows, any flags);
-# E1 neighbor set (peers::route:: + peers::conn::) + concurrency fails 30/30
-# DETERMINISTICALLY; the same target inside peers::route:: + peers::conn::
-# serial passes 3/3 (F3). This round splits E1 into halves to identify which
-# module family interferes. Delete once done.
+# Round status: solo passes always; E1 (route+conn) and E2 (rest-of-peers)
+# fail DETERMINISTICALLY 30/30 under default concurrency, with every neighbor
+# test finishing well inside the target's 60s hang window; G1 (route only)
+# and G2 (conn only) pass 10/10. This round instruments the target test with
+# an opt-in tracing subscriber (ATTACHED_TEST_TRACE=1) and stage eprintlns to
+# see WHICH wait hangs and what OSPF/conn debug shows during the hang.
+# Delete once done.
 
 on:
   workflow_dispatch:
@@ -19,6 +21,8 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   RUST_LOG: debug
+  RUST_BACKTRACE: "1"
+  ATTACHED_TEST_TRACE: "1"
 
 jobs:
   repro:
@@ -51,28 +55,36 @@ jobs:
       - name: Build test binary once
         run: cargo test -p talen-core --lib --locked --no-run
 
-      # G1: target concurrent with peers::route:: only.
-      - name: "G1 - target + route:: concurrent x10"
+      # H1: deterministic E1 hang, WITH debug trace.
+      - name: H1 - E1 set traced x3
         shell: bash
         run: |
           set -uo pipefail
-          ok=0; fail=0
-          for i in $(seq 1 10); do
-            if cargo test -p talen-core --lib --locked -- \
+          for i in $(seq 1 3); do
+            cargo test -p talen-core --lib --locked -- \
                 secure_attached_peer_inherits_exit_nodes_and_updates \
-                peers::route:: \
-                >> g1.log 2>&1; then
-              ok=$((ok+1))
-            else
-              fail=$((fail+1))
-              cp g1.log "g1-fail-$i.log"
-              : > g1.log
-            fi
+                peers::route:: peers::conn:: \
+                --nocapture \
+                > "h1-run-$i.log" 2>&1 || true
+            grep -E "test result" "h1-run-$i.log" || true
           done
-          echo "G1 SUMMARY: ok=$ok fail=$fail"
 
-      # G2: target concurrent with peers::conn:: only.
-      - name: "G2 - target + conn:: concurrent x10"
+      # H2: same set, two threads — concurrency-level question.
+      - name: H2 - E1 set traced 2 threads x3
+        shell: bash
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 3); do
+            cargo test -p talen-core --lib --locked -- \
+                secure_attached_peer_inherits_exit_nodes_and_updates \
+                peers::route:: peers::conn:: \
+                --test-threads=2 --nocapture \
+                > "h2-run-$i.log" 2>&1 || true
+            grep -E "test result" "h2-run-$i.log" || true
+          done
+
+      # H3: pin down which E2 member matters, starting with peer_manager.
+      - name: H3 - target + peer_manager x10
         shell: bash
         run: |
           set -uo pipefail
@@ -80,16 +92,15 @@ jobs:
           for i in $(seq 1 10); do
             if cargo test -p talen-core --lib --locked -- \
                 secure_attached_peer_inherits_exit_nodes_and_updates \
-                peers::conn:: \
-                >> g2.log 2>&1; then
+                peers::peer_manager:: \
+                > "h3-run-$i.log" 2>&1; then
               ok=$((ok+1))
             else
               fail=$((fail+1))
-              cp g2.log "g2-fail-$i.log"
-              : > g2.log
             fi
+            grep -E "test result" "h3-run-$i.log" || true
           done
-          echo "G2 SUMMARY: ok=$ok fail=$fail"
+          echo "H3 SUMMARY: ok=$ok fail=$fail"
 
       - name: Upload logs
         if: always()
@@ -97,6 +108,7 @@ jobs:
         with:
           name: repro-logs
           path: |
-            g1*.log
-            g2*.log
+            h1-run-*.log
+            h2-run-*.log
+            h3-run-*.log
           if-no-files-found: warn
