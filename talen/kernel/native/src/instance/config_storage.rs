@@ -36,12 +36,14 @@ impl ConfigFileStorage for NativeConfigFileStorage {
         let path = path.to_owned();
         let contents = contents.to_owned();
         tokio::task::spawn_blocking(move || {
-            let mut options = OpenOptions::new();
+            let options = OpenOptions::new();
             #[cfg(unix)]
-            {
+            let options = {
+                let mut options = options;
                 atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
                 std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            }
+                options
+            };
             let mut file: AtomicWriteFile = options.open(path)?;
             file.write_all(&contents)?;
             file.commit()
