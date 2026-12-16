@@ -35,7 +35,6 @@ harness = false
 [dependencies]
 talen-core.workspace = true
 talen-proto = { workspace = true, features = ["api", "core"] }
-git-version = "0.3.9"
 
 tracing.workspace = true
 log = { workspace = true, features = ["std"] }

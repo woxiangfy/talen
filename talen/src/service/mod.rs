@@ -1,6 +1,6 @@
 //! System service registration and management.
 //!
-//! `talen service ...` registers the node as a real system service — the
+//! The `service ...` subcommand registers the node as a real system service — the
 //! Windows Service Control Manager on Windows, a systemd unit on Linux — so it
 //! starts before anyone logs in and is restarted like any other daemon. The
 //! service runs the same node as the foreground command; only the lifecycle
@@ -121,7 +121,7 @@ fn absolute(base_dir: &Path, path: &Path) -> String {
     }
 }
 
-/// Executes `talen service ...`.
+/// Executes a `service ...` command.
 pub fn dispatch(variant: Variant, command: ServiceCommand) -> Result<()> {
     let ServiceCommand { action, install } = command;
     match action {

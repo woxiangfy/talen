@@ -14,7 +14,7 @@
 4. **foreign network 必须先消除明文**。该路径目前是"半通 + 明文"（见 §5.6），要么拒绝安全模式不一致的连接，要么补网络密钥回退，二选一后再决定是否纳入功能对齐。
 5. **降级攻击面在过渡期无法消除**。`features` 未认证，中间人可把已升级-已升级链路长期压在网络密钥上；过渡期只能靠告警观测，闭环靠全网升级完成后的 strict 模式。
 
-推进节奏：先落基线 commit（当前仓库无任何提交，无法 diff 复核）→ 一次性合入"能力声明 + 连接级判定 + 三向回退 + responder 门禁"→ 逐台开启 `secure_mode.enabled` 并观测回退告警 → 告警归零后切 strict。
+推进节奏：先落基线 commit（当时仓库尚无提交，无法 diff 复核）→ 一次性合入"能力声明 + 连接级判定 + 三向回退 + responder 门禁"→ 逐台开启 `secure_mode.enabled` 并观测回退告警 → 告警归零后切 strict。
 
 ## 1. 硬性约束
 
@@ -31,58 +31,58 @@
 
 ### 2.1 握手层：安全客户端只走 Noise，无回退
 
-- 客户端：[peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L1339) `do_handshake_as_client`，只要安全模式开启就直接 `do_noise_handshake_as_client`。
-- 老服务端在 [peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L1259) `do_handshake_as_server_ext` 中收到 `NoiseHandshakeMsg1` 会走 `else` 分支报 `unexpected packet type` 并断开。
+- 客户端：[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L1339) `do_handshake_as_client`，只要安全模式开启就直接 `do_noise_handshake_as_client`。
+- 老服务端在 [peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L1259) `do_handshake_as_server_ext` 中收到 `NoiseHandshakeMsg1` 会走 `else` 分支报 `unexpected packet type` 并断开。
 - 结论：新客户端 → 老服务端**必然失败**，且失败表现为"连接被关闭/超时"，无法在同一连接上重试另一种握手。
 
 ### 2.2 发送层：安全模式全局跳过网络密钥加密（数据面与 RPC 面共两处）
 
-- 数据面：[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L2495) `try_compress_and_encrypt(..., secure_mode_enabled)`：`secure_mode_enabled == true` 时只压缩、不加密。
-- RPC 面：[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L154-L172) `RpcTransport::send`：只有 `!is_dst_peer_public_server && !is_secure_mode_enabled` 才做网络密钥加密，安全模式下 RPC 同样不加密。**这一处容易被漏掉，S2/S3 的回退必须同时覆盖数据面与 RPC 面**，否则配置下发/状态查询对未升级节点是明文。
-- 真正的加密交给连接级过滤器 [peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L141) `PeerSessionTunnelFilter::before_send`，而它**只有在存在 Noise 会话时才加密**，无会话时原样放行（[peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L158-L171)）。
-- **结论（修正）**：已升级 → 未升级发出的是"压缩 + 明文"，而**未升级节点不会丢弃它**——所有 cipher 在包头 `is_encrypted() == false` 时都直接 `Ok(())` 放行（[aes_gcm.rs](../../talen/kernel/core/src/tunnel/encrypt/aes_gcm.rs#L36-L40)、[chacha20.rs](../../talen/kernel/core/src/tunnel/encrypt/chacha20.rs#L24-L28)、[ring.rs](../../talen/kernel/core/src/tunnel/encrypt/ring.rs#L79-L83)、[openssl.rs](../../talen/kernel/core/src/tunnel/encrypt/openssl.rs#L50-L54)、[xor.rs](../../talen/kernel/core/src/tunnel/encrypt/xor.rs#L26-L30)，`NullCipher` 同理 [mod.rs](../../talen/kernel/core/src/tunnel/encrypt/mod.rs#L86-L94)）。
+- 数据面：[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L2495) `try_compress_and_encrypt(..., secure_mode_enabled)`：`secure_mode_enabled == true` 时只压缩、不加密。
+- RPC 面：[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L154-L172) `RpcTransport::send`：只有 `!is_dst_peer_public_server && !is_secure_mode_enabled` 才做网络密钥加密，安全模式下 RPC 同样不加密。**这一处容易被漏掉，S2/S3 的回退必须同时覆盖数据面与 RPC 面**，否则配置下发/状态查询对未升级节点是明文。
+- 真正的加密交给连接级过滤器 [peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L141) `PeerSessionTunnelFilter::before_send`，而它**只有在存在 Noise 会话时才加密**，无会话时原样放行（[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L158-L171)）。
+- **结论（修正）**：已升级 → 未升级发出的是"压缩 + 明文"，而**未升级节点不会丢弃它**——所有 cipher 在包头 `is_encrypted() == false` 时都直接 `Ok(())` 放行（[aes_gcm.rs](../talen/kernel/core/src/tunnel/encrypt/aes_gcm.rs#L36-L40)、[chacha20.rs](../talen/kernel/core/src/tunnel/encrypt/chacha20.rs#L24-L28)、[ring.rs](../talen/kernel/core/src/tunnel/encrypt/ring.rs#L79-L83)、[openssl.rs](../talen/kernel/core/src/tunnel/encrypt/openssl.rs#L50-L54)、[xor.rs](../talen/kernel/core/src/tunnel/encrypt/xor.rs#L26-L30)，`NullCipher` 同理 [mod.rs](../talen/kernel/core/src/tunnel/encrypt/mod.rs#L86-L94)）。
   因此只要连接能建立，失败模式就是**静默明文**而不是断链，直接违反硬性约束 4 与 §6 的"不得出现明文数据包"。当前同网络路径靠 §2.1（握手失败）与 §2.6（注册被拒）恰好建不起连接；foreign 路径没有这两道门（见 §5.6），S0.5 放开注册门槛后同网络也会暴露。
 
 ### 2.3 接收层：加密包必须有 Noise 会话
 
-- [peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L3273) `handle_local_packet`：安全模式下收到加密包一律走 [relay_peer_map.rs](../../talen/kernel/core/src/peers/relay_peer_map.rs#L692) `decrypt_if_needed`，无会话则丢弃。
+- [peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L3273) `handle_local_packet`：安全模式下收到加密包一律走 [relay_peer_map.rs](../talen/kernel/core/src/peers/relay_peer_map.rs#L692) `decrypt_if_needed`，无会话则丢弃。
 - 老节点发来的网络密钥密文因此进不来。
-- **丢弃日志与预期不同（修正）**：无会话时 `decrypt_if_needed` 会调用 [ensure_session](../../talen/kernel/core/src/peers/relay_peer_map.rs#L303-L326)，后者在无会话时**必然返回 `Err`**（`relay handshake in progress`），经 `?` 传播后实际日志是 `secure decrypt failed`（[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L3290-L3301)）；`secure session not found` 只在"检查时无会话、随后并发建成了会话"的竞态下出现。§6 的观测项必须统计 `secure decrypt failed`，否则会误判为"没有回退流量"。
-- **接收侧握手风暴**：每个无会话的入站包都会触发一次 `ensure_session` → 后台 [handshake_session](../../talen/kernel/core/src/peers/relay_peer_map.rs#L329-L378) 重试 + 指数退避。过渡期未升级节点永不响应 `RelayHandshake`，已升级节点会持续对它们发起中继握手。回退实现必须按连接/对端 legacy 判定**直接短路 `ensure_session`**，不能只在发送侧做回退。
+- **丢弃日志与预期不同（修正）**：无会话时 `decrypt_if_needed` 会调用 [ensure_session](../talen/kernel/core/src/peers/relay_peer_map.rs#L303-L326)，后者在无会话时**必然返回 `Err`**（`relay handshake in progress`），经 `?` 传播后实际日志是 `secure decrypt failed`（[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L3290-L3301)）；`secure session not found` 只在"检查时无会话、随后并发建成了会话"的竞态下出现。§6 的观测项必须统计 `secure decrypt failed`，否则会误判为"没有回退流量"。
+- **接收侧握手风暴**：每个无会话的入站包都会触发一次 `ensure_session` → 后台 [handshake_session](../talen/kernel/core/src/peers/relay_peer_map.rs#L329-L378) 重试 + 指数退避。过渡期未升级节点永不响应 `RelayHandshake`，已升级节点会持续对它们发起中继握手。回退实现必须按连接/对端 legacy 判定**直接短路 `ensure_session`**，不能只在发送侧做回退。
 
 ### 2.4 中继层：无会话即"握手进行中"
 
-- [relay_peer_map.rs](../../talen/kernel/core/src/peers/relay_peer_map.rs#L227) `send_msg`：安全模式下先 `ensure_session`，失败即认为"握手进行中"并缓存报文，最多 32 个，握手彻底失败后丢弃。
+- [relay_peer_map.rs](../talen/kernel/core/src/peers/relay_peer_map.rs#L227) `send_msg`：安全模式下先 `ensure_session`，失败即认为"握手进行中"并缓存报文，最多 32 个，握手彻底失败后丢弃。
 - 老节点永远不会响应 `RelayHandshake`，所以"新节点经中继访问老节点"的数据会被静默丢弃。
 
 ### 2.5 两个可利用的既有事实（决定方案可行性）
 
 | 事实 | 依据 | 意义 |
 |---|---|---|
-| 握手 `features` 是自由字符串列表，未知项被忽略 | [peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L433) `local_features()` 已被 liveness/FEC 使用 | 做能力协商**不需要改 proto**，不会破坏老节点 |
-| 老节点只转发密文，不解析转发内容 | 转发侧早退在 [relay_peer_map.rs](../../talen/kernel/core/src/peers/relay_peer_map.rs#L235-L240) 与 [peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L3209-L3223)；`try_compress_and_encrypt` 本身只按 `secure_mode_enabled` 决定是否用网络密钥加密 | "新 → 老中继 → 新"路径可承载端到端会话密文 |
+| 握手 `features` 是自由字符串列表，未知项被忽略 | [peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L433) `local_features()` 已被 liveness/FEC 使用 | 做能力协商**不需要改 proto**，不会破坏老节点 |
+| 老节点只转发密文，不解析转发内容 | 转发侧早退在 [relay_peer_map.rs](../talen/kernel/core/src/peers/relay_peer_map.rs#L235-L240) 与 [peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L3209-L3223)；`try_compress_and_encrypt` 本身只按 `secure_mode_enabled` 决定是否用网络密钥加密 | "新 → 老中继 → 新"路径可承载端到端会话密文 |
 
-转发并非无条件：Data 类包受 `disable_relay_data`（[traffic_metrics.rs](../../talen/kernel/core/src/peers/traffic_metrics.rs#L211-L216)、[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L3383-L3397)）与 `forward_counter > 7`（[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L3179-L3182)）限制，`RelayHandshake` 属控制面不受 `disable_relay_data` 影响。S4 的"中继透明"结论只在未开启 `disable_relay_data` 的中继上成立，需写入验证前置条件。
+转发并非无条件：Data 类包受 `disable_relay_data`（[traffic_metrics.rs](../talen/kernel/core/src/peers/traffic_metrics.rs#L211-L216)、[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L3383-L3397)）与 `forward_counter > 7`（[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L3179-L3182)）限制，`RelayHandshake` 属控制面不受 `disable_relay_data` 影响。S4 的"中继透明"结论只在未开启 `disable_relay_data` 的中继上成立，需写入验证前置条件。
 
 ### 2.6 注册门槛：同网络安全模式必须一致（混跑的第一处硬阻断）
 
-- [peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L382-L396) `add_new_peer_conn`：
+- [peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L382-L396) `add_new_peer_conn`：
   `peer_secure_mode = !conn_info.noise_remote_static_pubkey.is_empty()`，与 `local_secure_mode` 不一致直接返回 `same-network peers must use the same secure mode`。
 - legacy 连接没有 Noise 结果，pubkey 为空 → 在安全模式节点上注册必被拒。即使 S2 把"受理 legacy 握手 + 收发回退"全部做完，连接也进不了 PeerMap，§4 矩阵的"老 → 新"当前并不成立。
-- 同时拆包/转发路径只持有进程级 `is_secure_mode_enabled`（[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L1911-L1928)），没有"这条连接是否 legacy"的判定入口，回退决策无法按连接区分。进程级 flag 的完整清单（改造时一处都不能漏）：`PeerPacketRouter` / `PeerOutboundPacketRouter`（[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L1927)、[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L2534)）、`RpcTransport`（[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L122-L141)）、`RelayPeerMap`（[relay_peer_map.rs](../../talen/kernel/core/src/peers/relay_peer_map.rs#L64-L160)）、连接级过滤器的 `enabled`（[peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L106-L113)、[peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L360-L366)）。
+- 同时拆包/转发路径只持有进程级 `is_secure_mode_enabled`（[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L1911-L1928)），没有"这条连接是否 legacy"的判定入口，回退决策无法按连接区分。进程级 flag 的完整清单（改造时一处都不能漏）：`PeerPacketRouter` / `PeerOutboundPacketRouter`（[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L1927)、[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L2534)）、`RpcTransport`（[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L122-L141)）、`RelayPeerMap`（[relay_peer_map.rs](../talen/kernel/core/src/peers/relay_peer_map.rs#L64-L160)）、连接级过滤器的 `enabled`（[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L106-L113)、[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L360-L366)）。
 
 ### 2.7 peer 公钥首连接缓存会让节点永远升不上去
 
-- [peer.rs](../../talen/kernel/core/src/peers/conn/peer.rs#L207-L224)：`peer_public_key` 由该 peer 的第一个连接锁定，后续连接 pubkey 不一致即报 `peer public key mismatch` 并拒绝。
+- [peer.rs](../talen/kernel/core/src/peers/conn/peer.rs#L207-L224)：`peer_public_key` 由该 peer 的第一个连接锁定，后续连接 pubkey 不一致即报 `peer public key mismatch` 并拒绝。
 - 滚动升级时，该 peer 上仍挂着 legacy 连接（空 pubkey），新建立的 Noise 连接（32 字节）会被拒；只要老连接不消失，这个 peer 就永远无法升级。这比"多连接/多路径"更确定，是升级路径上的第二处硬阻断。
-- foreign network 侧没有类似 §2.6 的一致性校验（[client.rs](../../talen/kernel/core/src/peers/foreign_network/client.rs#L36-L39) 直接进 peer_map），但同样受本条 pubkey 缓存约束。
-- **同一函数里还有第三处首连接锁定：`peer_identity_type`**（[peer.rs](../../talen/kernel/core/src/peers/conn/peer.rs#L193-L205)）。legacy 连接没有 Noise 结果，默认 `Admin`（[peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L1643-L1648)），Noise 连接按 [classify_remote_identity](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L790-L815) 判定。基线（同网络 + 两端都有 `network_secret`）下两者同为 `Admin` 不冲突，但一旦出现 Credential / SharedNode 组合就会被 `peer identity type mismatch` 拒绝。S0.5 应与 pubkey 缓存一并覆盖，并补"legacy + Noise 并存"用例。
+- foreign network 侧没有类似 §2.6 的一致性校验（[client.rs](../talen/kernel/core/src/peers/foreign_network/client.rs#L36-L39) 直接进 peer_map），但同样受本条 pubkey 缓存约束。
+- **同一函数里还有第三处首连接锁定：`peer_identity_type`**（[peer.rs](../talen/kernel/core/src/peers/conn/peer.rs#L193-L205)）。legacy 连接没有 Noise 结果，默认 `Admin`（[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L1643-L1648)），Noise 连接按 [classify_remote_identity](../talen/kernel/core/src/peers/conn/peer_conn.rs#L790-L815) 判定。基线（同网络 + 两端都有 `network_secret`）下两者同为 `Admin` 不冲突，但一旦出现 Credential / SharedNode 组合就会被 `peer identity type mismatch` 拒绝。S0.5 应与 pubkey 缓存一并覆盖，并补"legacy + Noise 并存"用例。
 
 ### 2.8 中继侧"节点能力判定"不能依赖 `noise_static_pubkey` 是否为空
 
-- 路由信息广播 pubkey 时**不检查 `enabled`**（[peer_ospf_route.rs](../../talen/kernel/core/src/peers/route/peer_ospf_route.rs#L783-L787)），只要配置里还留着密钥就会广播；而 `normalize_secure_mode_config` 在 `enabled == false` 时原样返回、不清密钥（[config/mod.rs](../../talen/kernel/core/src/config/mod.rs#L111-L116)）。
+- 路由信息广播 pubkey 时**不检查 `enabled`**（[peer_ospf_route.rs](../talen/kernel/core/src/peers/route/peer_ospf_route.rs#L783-L787)），只要配置里还留着密钥就会广播；而 `normalize_secure_mode_config` 在 `enabled == false` 时原样返回、不清密钥（[config/mod.rs](../talen/kernel/core/src/config/mod.rs#L111-L116)）。
 - 后果一：路由尚未收敛时 pubkey 也为空 → 两个都启用安全模式的节点之间会被误判成"老节点"，静默降级到网络密钥，这不是过渡期行为而是永久性弱化。
-- 后果二：单台回滚（关掉 `enabled` 但保留密钥）后仍广播 pubkey，对端按"有能力"直接做 Noise IK，本端**并不是"不接受"**（失败模式修正）：[handle_handshake_packet](../../talen/kernel/core/src/peers/relay_peer_map.rs#L539-L559) 与 [handle_relay_msg1](../../talen/kernel/core/src/peers/relay_peer_map.rs#L561-L690) 都没有 `enabled` 判定，[get_local_keypair](../../talen/kernel/core/src/peers/relay_peer_map.rs#L162-L174) 只要求配置存在，因此回滚节点会正常应答并建立会话；随后 [decrypt_if_needed](../../talen/kernel/core/src/peers/relay_peer_map.rs#L692-L695) 因非安全模式直接 `Ok(false)`，数据落到网络密钥解密分支去解 Noise 密文 → **握手成功、数据全丢**。修复必须在 responder 侧同样加门禁（未启用就不应答 `RelayHandshake`），只在 initiator 侧加能力位不足以让"单台可回滚"成立。这与 §6 的回滚要求直接冲突。
+- 后果二：单台回滚（关掉 `enabled` 但保留密钥）后仍广播 pubkey，对端按"有能力"直接做 Noise IK，本端**并不是"不接受"**（失败模式修正）：[handle_handshake_packet](../talen/kernel/core/src/peers/relay_peer_map.rs#L539-L559) 与 [handle_relay_msg1](../talen/kernel/core/src/peers/relay_peer_map.rs#L561-L690) 都没有 `enabled` 判定，[get_local_keypair](../talen/kernel/core/src/peers/relay_peer_map.rs#L162-L174) 只要求配置存在，因此回滚节点会正常应答并建立会话；随后 [decrypt_if_needed](../talen/kernel/core/src/peers/relay_peer_map.rs#L692-L695) 因非安全模式直接 `Ok(false)`，数据落到网络密钥解密分支去解 Noise 密文 → **握手成功、数据全丢**。修复必须在 responder 侧同样加门禁（未启用就不应答 `RelayHandshake`），只在 initiator 侧加能力位不足以让"单台可回滚"成立。这与 §6 的回滚要求直接冲突。
 - 结论：需要显式的能力位（复用 `RoutePeerInfo.feature_flag` 或新增字段；注意这属于路由广播字段，若在 `PeerFeatureFlag` 上加位即是一次 proto 变更，prost 对未知字段是忽略的、对老节点兼容，但与 §5.1"握手 features 无协议变更"要区分开），并区分"未收敛"与"无能力"；空值不得当作"老节点"。
 
 ## 3. 方案对比
@@ -143,17 +143,17 @@
 
 已升级服务端受理 legacy `HandShake` 并回包后，若对端声明 `secure-mode` 且属于本网络，则在短超时（建议 3s）内等待 `NoiseHandshakeMsg1` 完成升级；超时/未收到则保持 legacy。实现上必须写死以下语义：
 
-- `recv_next_peer_manager_packet` 超时会返回 `Err`（[peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L640-L673)），必须转成"按 legacy 成功收尾"，不能向上传播成握手失败。
+- `recv_next_peer_manager_packet` 超时会返回 `Err`（[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L640-L673)），必须转成"按 legacy 成功收尾"，不能向上传播成握手失败。
 - 等待期间该函数会吞掉所有非 `NoiseHandshakeMsg1` 的包（含对端已发出的 Ping/数据），需显式定义缓冲或丢弃语义，并计入指标。
 - `NoiseHandshakeMsg1` 中的 `peer_id` / `network_name` 必须与已完成的 legacy 握手一致，不一致直接断连（防止同一连接中途换身份）。
 - 升级成功后用 Noise 结果覆盖 `info`，并重新 `set_remote_features`，否则 liveness/FEC 仍按 legacy 的能力集工作。
-- 窗口关闭后的 `NoiseHandshakeMsg1` 必须显式处理：msg1 的 `to_peer_id` 为 0（[peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L856-L860)），若窗口超时后才到达，会落进转发路径（[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L3166-L3182)）并以 `no peer for dst_peer_id: 0` 丢弃。语义写死为"窗口关闭后收到 msg1 即断连并记指标"，不要留给转发路径兜底。
+- 窗口关闭后的 `NoiseHandshakeMsg1` 必须显式处理：msg1 的 `to_peer_id` 为 0（[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L856-L860)），若窗口超时后才到达，会落进转发路径（[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L3166-L3182)）并以 `no peer for dst_peer_id: 0` 丢弃。语义写死为"窗口关闭后收到 msg1 即断连并记指标"，不要留给转发路径兜底。
 
 ### 5.4 加密决策从"全局"改为"按连接/按会话"
 
 - 发送（数据面）：直连 peer 由连接级过滤器在有会话时用 Noise 加密、无会话时改用网络密钥（`enable_encryption` 与算法沿用本地配置，未开启则用 `NullCipher`）。管理层的"安全模式跳过网络密钥"逻辑保持不变，避免双重加密。
-  **边界**：过滤器只处理 `from == 我 && to == 本连接 peer`（[peer_conn.rs](../../talen/kernel/core/src/peers/conn/peer_conn.rs#L158-L171)），经直连邻居转发到**远端 dest** 的流量不走这条路径，必须落到中继回退，否则明文出网。
-- 发送（RPC 面）：`RpcTransport::send`（[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L154-L172)）同样要按"目标 peer 是否 legacy"决定是否用网络密钥加密；漏改会让配置下发/状态查询以明文到达未升级节点。
+  **边界**：过滤器只处理 `from == 我 && to == 本连接 peer`（[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs#L158-L171)），经直连邻居转发到**远端 dest** 的流量不走这条路径，必须落到中继回退，否则明文出网。
+- 发送（RPC 面）：`RpcTransport::send`（[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L154-L172)）同样要按"目标 peer 是否 legacy"决定是否用网络密钥加密；漏改会让配置下发/状态查询以明文到达未升级节点。
 - 接收：安全模式下收到加密包，若该 peer **有会话** → Noise 解密（原逻辑）；**无会话** → 网络密钥解密。注意直连连接的包已在过滤器 `after_received` 内解密，`decrypt_if_needed` 实际只处理中继转发来的包。
 - 接收侧必须短路 `ensure_session`：对已判定为 legacy 的对端，不要因为"无会话"就发起中继握手（见 §2.3 的握手风暴），否则回退生效后仍会持续产生 `RelayHandshake` 重试。
 - 中继：**不使用 `noise_static_pubkey` 是否为空作为判定**（原因见 2.8）。改为读取显式能力位：只有明确"不支持 relay noise"才回退，"未知/未收敛"不得当作未升级节点；判定结果做短 TTL 缓存，且需区分"缓存未命中"与"确认无能力"。responder 侧同样按能力位与本地 `enabled` 决定是否应答（见 §2.8 后果二）。
@@ -168,7 +168,7 @@
 
 ### 5.6 foreign network 的范围
 
-foreign 路径使用同一进程级 flag 与同样的丢弃逻辑（[foreign_network/mod.rs](../../talen/kernel/core/src/peers/foreign_network/mod.rs#L1497-L1508)），且没有 §2.6 那种一致性校验（[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L2106)、[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L2226)、[client.rs](../../talen/kernel/core/src/peers/foreign_network/client.rs#L36-L39)）。因此它**不是单纯断链**：
+foreign 路径使用同一进程级 flag 与同样的丢弃逻辑（[foreign_network/mod.rs](../talen/kernel/core/src/peers/foreign_network/mod.rs#L1497-L1508)），且没有 §2.6 那种一致性校验（[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L2106)、[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L2226)、[client.rs](../talen/kernel/core/src/peers/foreign_network/client.rs#L36-L39)）。因此它**不是单纯断链**：
 
 - "未升级 foreign/共享节点 → 已升级节点"可以正常建连（legacy `HandShake` 在服务端不受安全模式限制）；
 - 该方向的入站包是网络密钥密文，被 `decrypt_if_needed` 丢弃；

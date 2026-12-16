@@ -1,4 +1,4 @@
-# Cargo 依赖待办（2026-12-14 复核）
+# Cargo 依赖待办（2026-12-15 更新）
 
 | 项目 | 内容 |
 |---|---|
@@ -28,7 +28,7 @@ P2-11（不排期）：`native/Cargo.toml` 的 4 个功能 fork——`tokio-webs
 |---|---|
 | toolchain（本机） | cargo/rustc 1.98.1；edition 2024 / MSRV 1.95 / resolver 3 |
 | MSRV | 1.95 已由 `_gate.yml` 的 `msrv` job 与本机 `cargo +1.95 check -p talen --locked` 实测通过 |
-| `Cargo.lock` 包数 | 665（`reed-solomon-erasure` 仅剩 dev 依赖，仍计入 lock） |
+| `Cargo.lock` 包数 | 663（2026-12-15 移除 `git-version` / `git-version-macro` 后由 665 减少；`reed-solomon-erasure` 仅剩 dev 依赖，仍计入 lock） |
 | 产品闭包 Windows / Linux musl | 420 / 394 |
 | proto 构建闭包（Windows） | 242 |
 | kernel `full` 闭包（Windows） | 615 |

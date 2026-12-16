@@ -1,5 +1,5 @@
-//! `talen trace`: the path this node uses to reach one peer, and how long each
-//! hop takes to answer.
+//! The `trace` subcommand: the path this node uses to reach one peer, and how
+//! long each hop takes to answer.
 //!
 //! Two different sources are joined here, and they answer different questions:
 //!

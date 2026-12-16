@@ -6,14 +6,14 @@
 //! which is why the status file is opt-in rather than the default read path.
 //!
 //! One request is one connection carrying one line in and one line out. That is
-//! enough for `talen status` / `peers` / `routes` and keeps the server free of
+//! enough for `status` / `peers` / `routes` and keeps the server free of
 //! framing state.
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 /// How long a client waits for an answer before giving up.
 ///
-/// A node that is alive but wedged must not turn `talen status` into a hang:
+/// A node that is alive but wedged must not turn `status` into a hang:
 /// a monitor script cannot tell "still working" from "never coming back".
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a connection may stay silent before the server drops it.

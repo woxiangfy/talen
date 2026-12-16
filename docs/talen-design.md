@@ -88,7 +88,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 
 - 依赖方向单向向下，内核不感知界面。
 - 只有两条数据流：内核状态 → 快照 → 页面；页面动作 → 产品层 → 内核。
-- UI 与内核同进程，因此产品层调用内核不需要跨进程 RPC、不需要独立 CLI 进程；但实例管理与只读状态接口仍复用内核的 management-rpc 类型（只引入 `easytier-proto/api`，不含 Web 客户端与 JSON-RPC 服务）。
+- UI 与内核同进程，因此产品层调用内核不需要跨进程 RPC、不需要独立 CLI 进程；但实例管理与只读状态接口仍复用内核的 management-rpc 类型（只引入 `talen-proto/api`，不含 Web 客户端与 JSON-RPC 服务）。
 
 ### 2.3 与上游形态的对比
 
@@ -114,7 +114,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 | D5 | 交付形态 | 单文件 + 可选服务模式 + 便携模式 | 安装包 + 托盘常驻 | 便携优先；服务模式只做后台，不驻留托盘 |
 | D6 | 协议边界 | 协议、握手、加密语义冻结 | 私有扩展 | 互通的前提；改协议即自绝于官方节点 |
 | D7 | 依赖自持 | git 依赖全部 pin 到具体 rev，最终本地化 | 跟随上游分支 / 继续依赖上游仓库 | pin rev 保证可复现；尚未本地化，上游删库仍会阻断构建（见 `docs/upstream-residue.md` §3.1） |
-| D8 | 管理能力边界 | 关闭 management，保留 management-rpc | 整体移除 RPC 能力 / 启用完整 management | 实例管理器与只读快照入口都在 management-rpc 下，代价仅为 `easytier-proto/api` |
+| D8 | 管理能力边界 | 关闭 management，保留 management-rpc | 整体移除 RPC 能力 / 启用完整 management | 实例管理器与只读快照入口都在 management-rpc 下，代价仅为 `talen-proto/api` |
 | D9 | 变体构建 | 同源构建两个变体：full（带界面）与 mini（无界面） | 只做 full / 两套代码 | 网络能力完全相同，差异只在界面与状态通道，用编译特性隔离，避免双份维护 |
 
 ---
@@ -159,7 +159,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 | DNS | Magic DNS（et.net） | feature | 高 | 移除 | hickory + zbus |
 | DNS | DNS resolver 转发 | feature | 中 | 移除 | 与 Magic DNS 绑定；endpoint-discovery 自身的解析不受影响 |
 | 管理 | 本地管理界面 | 项目自有 | 中 | full 保留 | 仅 full；mini 不编译呈现层 |
-| 管理 | 实例管理 + 只读状态接口（management-rpc） | feature | 低 | 两形态保留 | 仅 `easytier-proto/api`；实例句柄与快照入口依赖它 |
+| 管理 | 实例管理 + 只读状态接口（management-rpc） | feature | 低 | 两形态保留 | 仅 `talen-proto/api`；实例句柄与快照入口依赖它 |
 | 管理 | 基础状态输出（status / peers / routes / trace） | 项目自有 | 低 | 两形态保留 | mini 的唯一对外能力；full 也可用，均经本机 IPC 按需查询 |
 | 管理 | management 总特性（web-client / JSON-RPC / extended-services） | feature | 高 | 移除 | 含配置服务器客户端与扩展服务 |
 | 管理 | easytier-cli | feature | 高 | 移除 | 由 `status` / `peers` / `routes` / `trace` 子命令替代 |
@@ -218,7 +218,7 @@ E1 的实际范围不是一处 cfg：需要把 `credential_manager` 模块移出
 - 不需要拆 TUN 的 Linux 依赖（只影响 Linux 目标）；
 - 不需要拆 smoltcp（包解析属代码级依赖，拆不掉）。
 
-保留 management-rpc 的说明：实例管理器、compact 工厂与只读状态接口都在该 feature 下，体积代价仅为 `easytier-proto/api`；上游 mini 的实测体积基线也包含它。
+保留 management-rpc 的说明：实例管理器、compact 工厂与只读状态接口都在该 feature 下，体积代价仅为 `talen-proto/api`；上游 mini 的实测体积基线也包含它。
 
 ---
 

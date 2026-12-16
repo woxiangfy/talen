@@ -63,13 +63,13 @@ Conversely, core must not absorb an OS mechanism or a protocol engine whose
 dependencies cannot satisfy the core target contract.
 
 `talen` is the product composition root of this repository's distribution. It
-sits above `easytier` and uses only that crate's public native surface: it loads
+sits above `talen-native` and uses only its public native surface: it loads
 one TOML configuration, creates the native instance manager, answers read-only
 snapshots on a local IPC endpoint (`status` / `peers` / `routes` / `trace`), and, in the
 `full` variant, serves an embedded static page over a loopback HTTP listener. It
 owns no protocol, routing, packet, or platform implementation and must not
 become a second owner of peer, route, instance, or connectivity state.
-`easytier` remains the native composition root for upstream binaries; `talen` is
+`talen-native` remains the native composition root for upstream binaries; `talen` is
 a thin product layer that packages the same kernel.
 
 `trace` splits into two answers with different owners. The **path** is rebuilt by
@@ -87,7 +87,7 @@ the product layer still decides how many samples to take and how to present them
 All project code lives under `talen/`: `talen/src` is the product layer,
 `talen/assets` the embedded page, and `talen/kernel/` the kernel crates
 (`native`, `core`, `proto`, packages `talen-native`, `talen-core`,
-`talen-proto`, imported as `easytier`, `easytier_core`, `easytier_proto`). The kernel is a pinned copy of
+`talen-proto`, imported as `talen_native`, `talen_core`, `talen_proto`). The kernel is a pinned copy of
 EasyTier 2.7.1 that this repository now owns: there is no upstream remote, and
 changes are recorded in `talen/kernel/README.md`. Migration only flows inward —
 product code moves into `talen/src`, kernel code is trimmed and eventually
@@ -100,7 +100,7 @@ Upstream CI workflows are archived under `archive/upstream/github-workflows/`
 and do not run. Historical design notes live under `docs/legacy/`; they record
 past investigations and are not current specifications.
 
-### `easytier-proto`
+### `talen-proto`
 
 The protobuf crate is split by public Cargo features:
 
@@ -112,7 +112,7 @@ The protobuf crate is split by public Cargo features:
   plane.
 - `full` is the compatibility aggregate used by complete products.
 
-The core crate depends on `easytier-proto` with default features disabled and
+The core crate depends on `talen-proto` with default features disabled and
 enables only `core`, adding API or JSON-RPC types through its own management
 features.
 
@@ -125,12 +125,12 @@ required so unknown fields survive mixed-version, multi-hop propagation.
 Generated Rust types remain responsible for normal message construction and
 validation.
 
-Descriptor sets are still generated and embedded by `easytier-proto`; removing
+Descriptor sets are still generated and embedded by `talen-proto`; removing
 runtime reflection did not remove descriptor data used by configuration and
 RPC tooling. The OHOS integration has its own schema service and dependency
 policy and is outside this replacement.
 
-### `easytier-core`
+### `talen-core`
 
 Core owns portable behaviour and exposes capability seams. Its normal
 dependencies use Tokio runtime, time, synchronization, and I/O traits without
@@ -141,7 +141,7 @@ enabled. It does not create real native TCP/UDP sockets, alter routes, open a
 TUN device, enter a network namespace, configure system DNS, manage a service,
 or invoke UPnP/NAT-PMP directly.
 
-### `easytier`
+### `talen-native`
 
 The native crate owns:
 
@@ -332,7 +332,7 @@ the domain rather than reaching into a parallel native peer owner.
 
 `rpc/` owns the peer-flavoured RPC transport, packet fragmentation, client and
 server lifecycle, handler registry, and standalone listener/client lifecycle.
-Generated service descriptors and message types remain in `easytier-proto`.
+Generated service descriptors and message types remain in `talen-proto`.
 
 ### Gateway
 
@@ -371,10 +371,10 @@ and error semantics.
 
 The proposed restructuring of the smoltcp data plane, SOCKS5 and port-forward
 Adapters, portable KCP engine, event-driven FFI/WASI completion model, and Go
-Host integration is tracked in
-[`data-plane-runtime-plan.md`](data-plane-runtime-plan.md). That document is a
-future implementation plan; this document remains the source of truth for the
-currently implemented architecture until the plan is completed.
+Host integration is recorded in
+[`legacy/data-plane-runtime-plan.md`](legacy/data-plane-runtime-plan.md). That
+document is a historical plan; this document remains the source of truth for the
+implemented architecture.
 
 ### Instance and management
 
@@ -600,7 +600,7 @@ optional `tracing` feature selects the tokio-console subscriber integration;
 only that diagnostic profile pulls the main crate's `tracing-subscriber` and
 `console-subscriber` dependencies.
 
-The native CLI enables the `CORE` and `easytier_core::instance::manager` console
+The native CLI enables the `CORE` and `talen_core::instance::manager` console
 targets by default. Instance startup failures are reported immediately with the
 instance ID and complete error chain, including the listener URL for bind
 failures. When all instances stop, the CLI's failure summary retains each failed
@@ -656,7 +656,7 @@ configuration, management, packet-plane, or test-support interfaces.
 
 ## Architectural invariants
 
-1. Portable EasyTier policy has one owner in `easytier-core`.
+1. Portable EasyTier policy has one owner in `talen-core`.
 2. Core does not perform real OS socket, DNS, TUN, route, filesystem
    configuration, process, or service-manager operations.
 3. Host-OS policy is runtime input; a WASI compile target is not Host policy.

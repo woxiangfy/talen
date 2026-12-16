@@ -35,14 +35,14 @@
 - `PacketType::HandShake`：传统 PeerConn 握手
 - `PacketType::NoiseHandshake`：安全模式下的 Noise 握手
 
-参考：[packet_def.rs](file:///data/project/EasyTier/easytier/src/tunnel/packet_def.rs#L59-L77)。
+参考：[packet/mod.rs](../../core/src/packet/mod.rs)。
 
 PeerManager 会在连接建立时走不同入口：
 
 - 主动方：`add_client_tunnel` -> `PeerConn::do_handshake_as_client`
 - 被动方：`add_tunnel_as_server` -> `PeerConn::do_handshake_as_server`
 
-参考：[peer_manager.rs](file:///data/project/EasyTier/easytier/src/peers/peer_manager.rs#L361-L379)。
+参考：[peer_manager.rs](../../core/src/peers/peer_manager.rs)。
 
 ### 多连接与 foreign network
 
@@ -50,7 +50,7 @@ PeerManager 会在连接建立时走不同入口：
 
 此外，当握手得到的对端 `network_name` 与本地不一致时，PeerManager 会将该连接纳入 foreign network 相关逻辑（例如 foreign network client/manager）以支持“共享节点”模式与跨网络转发：
 
-参考：[peer_manager.rs](file:///data/project/EasyTier/easytier/src/peers/peer_manager.rs#L361-L377)。
+参考：[peer_manager.rs](../../core/src/peers/peer_manager.rs)。
 
 ### 为什么需要本方案
 
@@ -61,7 +61,7 @@ PeerManager 会在连接建立时走不同入口：
 - epoch/key 轮换
 - 多 PeerConn 复用 PeerSession
 
-参考：[packet_def.rs:AesGcmTail](file:///data/project/EasyTier/easytier/src/tunnel/packet_def.rs#L266-L273)、[ring_chacha20.rs](file:///data/project/EasyTier/easytier/src/peers/encrypt/ring_chacha20.rs#L69-L93)。
+参考：[packet/mod.rs:AeadTail](../../core/src/packet/mod.rs#L356-L369)、[ring.rs](../../core/src/tunnel/encrypt/ring.rs)。
 
 ---
 
@@ -91,7 +91,7 @@ PeerManager 会在连接建立时走不同入口：
 
 ### 2.1 PeerManagerHeader（16B）
 
-来自 [packet_def.rs](file:///data/project/EasyTier/easytier/src/tunnel/packet_def.rs#L93-L105)：
+来自 [packet/mod.rs](../../core/src/packet/mod.rs#L149-L159)：
 
 | 字段            |     类型 |    大小 |
 | --------------- | -------: | ------: |
@@ -106,7 +106,7 @@ PeerManager 会在连接建立时走不同入口：
 
 ### 2.2 AES-GCM 包尾（28B）
 
-来自 [packet_def.rs](file:///data/project/EasyTier/easytier/src/tunnel/packet_def.rs#L266-L273)：
+来自 [packet/mod.rs](../../core/src/packet/mod.rs#L356-L369)：
 
 ```text
 AesGcmTail {
@@ -116,7 +116,7 @@ AesGcmTail {
 ```
 
 ring ChaCha20-Poly1305 的尾部结构与之同形：
-[ring_chacha20.rs](file:///data/project/EasyTier/easytier/src/peers/encrypt/ring_chacha20.rs#L8-L16)。
+[ring.rs](../../core/src/tunnel/encrypt/ring.rs)。
 
 ---
 
@@ -489,7 +489,7 @@ secret_proof = HMAC-SHA256(
 ## 9. 与包尾 nonce 加密格式的关系
 
 项目当前的 ring chacha20 加密实现使用随机 nonce 并将 nonce 明文附在包尾：
-[ring_chacha20.rs](file:///data/project/EasyTier/easytier/src/peers/encrypt/ring_chacha20.rs#L69-L93)
+[ring.rs](../../core/src/tunnel/encrypt/ring.rs)
 
 本文将随机 nonce 替换为结构化 `epoch||seq`：
 

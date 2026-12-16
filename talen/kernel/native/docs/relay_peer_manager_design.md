@@ -4,8 +4,8 @@
 
 当前出站转发路径中，PeerManager 根据路由直接选择下一跳并发送，转发路径以“取下一跳 → 发送”为核心流程：
 
-- 发送内部路径：[peer_manager.rs:L1053-L1082](file:///data/project/EasyTier/easytier/src/peers/peer_manager.rs#L1053-L1082)
-- 数据面发送入口：[peer_manager.rs:L1187-L1238](file:///data/project/EasyTier/easytier/src/peers/peer_manager.rs#L1187-L1238)
+- 发送内部路径：[peer_manager.rs](../../core/src/peers/peer_manager.rs)（`send_msg_internal`）
+- 数据面发送入口：[peer_manager.rs](../../core/src/peers/peer_manager.rs)（`send_msg_by_ip`）
 
 现状缺少面向“非直连目标”的统一管理模块，无法对 Relay Peer 进行会话、状态与策略层面的治理。
 

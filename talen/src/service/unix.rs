@@ -1,6 +1,6 @@
 //! systemd service registration and management.
 //!
-//! `talen service install` writes a unit into `/etc/systemd/system` and drives
+//! `service install` writes a unit into `/etc/systemd/system` and drives
 //! it through `systemctl`, so the node starts before anyone logs in and survives
 //! reboots. Installing needs root once; the unit itself only keeps
 //! `CAP_NET_ADMIN` / `CAP_NET_RAW` instead of the full capability set.

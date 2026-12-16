@@ -2,7 +2,7 @@
 
 ## Module layers
 
-`easytier-core` layers dependencies from `foundation` upward through the
+`talen-core` layers dependencies from `foundation` upward through the
 portable networking domains. `foundation` contains infrastructure Modules
 that have no dependency on a networking domain and may be used by any higher
 layer.
@@ -126,7 +126,7 @@ discriminator position with ordinary peer packets; ordinary packet types
 must stay below 64. UDP sessions remain ordinary transports.
 The Implementation neither interprets inner traffic nor introduces feedback,
 congestion actions or an independent security protocol. See
-[the wire and lifecycle contract](docs/udp-fec-design.md).
+[the wire and lifecycle contract](../../docs/legacy/udp-fec-design.md).
 Performance validation separates erasure recovery from congestion: the
 2026-10-29 diagnosis traced TCP variance to pre-rate bursts overflowing a
 128-packet queue. Test-side pacing removed queue loss without changing FEC,

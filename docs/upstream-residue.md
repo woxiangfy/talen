@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | 维护中（每轮清理后更新） |
-| 最近更新 | 2026-12-13 |
+| 最近更新 | 2026-12-15 |
 | 基线 | EasyTier 2.7.1 的 fork（`kernel/` 为受控拷贝） |
 | 判据 | 「能不能改」看**是否改变对外行为或协议**，不看「名字像不像别人的」 |
 
@@ -82,10 +82,10 @@ UA 改动**不涉及握手内容**，对端不会因此不认——真正会互�
 | 项 | 说明 |
 |---|---|
 | 枚举 `UdpSessionMode::EasyTierMux` / `UdpSessionKind::EasyTierMux` | 内部类型名，不出现在日志/协议里 |
-| 常量 `EASYTIER_VERSION` / `RAW_VERSION` | 内部命名；其**值**（`CARGO_PKG_VERSION`）会报给对端，改值才是协议行为 |
+| 常量 `EASYTIER_VERSION` | 内部命名；其值现在由 `talen/Cargo.toml` 产品版本 + git 短哈希生成（见 `docs/release.md` §1），会随 peer info 报给对端，但全仓无任何比较/解析，仅展示 |
 | crate 包名 `tun-easytier`（`tun` 的 package rename） | 上游 fork 包名，换源才涉及 |
 
-> lib 名 `easytier` / `easytier_core` / `easytier_proto` **不属于「对外不可见」**：它是每行日志的 target（实测 `INFO easytier_core::peers::acl::processor: ...`）。见 §3.0。
+> 原 lib 名 `easytier` / `easytier_core` / `easytier_proto` 会出现在每行日志的 target 里，已按 §3.0 改为 `talen_native` / `talen_core` / `talen_proto`。
 
 ### 2.3 配置字段 `easytier_version`
 
@@ -132,12 +132,12 @@ UA 改动**不涉及握手内容**，对端不会因此不认——真正会互�
 
 | 依赖 | 位置 |
 |---|---|
-| `tokio-websockets`（`EasyTier/tokio-websockets`） | `native/Cargo.toml:99` |
-| `tun-easytier`（`EasyTier/rust-tun`） | `native/Cargo.toml:114` |
-| `service-manager`（`EasyTier/service-manager-rs`） | `native/Cargo.toml:202` |
-| `kcp-sys`（`EasyTier/kcp-sys`） | `native/Cargo.toml:204` |
+| `tokio-websockets`（`EasyTier/tokio-websockets`） | `native/Cargo.toml:98` |
+| `tun-easytier`（`EasyTier/rust-tun`） | `native/Cargo.toml:113` |
+| `service-manager`（`EasyTier/service-manager-rs`） | `native/Cargo.toml:198` |
+| `kcp-sys`（`EasyTier/kcp-sys`） | `native/Cargo.toml:200` |
 
-原第 5 个 `thunk-rs` 已删除（仅服务 Win7 兼容与 VC-LTL 体积优化），登记见 `docs/cargo-dependency-plan.md` P2-12。
+原第 5 个 `thunk-rs` 已删除（仅服务 Win7 兼容与 VC-LTL 体积优化，见 `talen/kernel/README.md` 变更记录）。
 
 卡点：这四个都 pin 了具体 `rev`，**能编译不代表上游不会删库/改 rev**。彻底解绑需自己 fork 或用 crates.io 版本，涉及构建可复现性，不是字符串替换。
 
@@ -153,7 +153,7 @@ UA 改动**不涉及握手内容**，对端不会因此不认——真正会互�
 
 ### 3.4 内核自带文档的品牌
 
-`kernel/native/docs/credential_peer.md`（36 处）、`peer_conn_secure_mode_v3.md`（9 处）、`kernel/CONTEXT.md`（5 处）。这些是内核内联设计文档，与 §2.5 同理属存档，未清洗正文。
+`kernel/native/docs/credential_peer.md`（37 处）、`peer_conn_secure_mode_v3.md`（1 处）、`kernel/CONTEXT.md`（3 处，2026-12-15 复核）。这些是内核内联设计文档，与 §2.5 同理属存档，未清洗正文。
 
 ### 3.5 `faketcp` → `pnet` → `Packet.dll` 的绑定
 
@@ -190,14 +190,13 @@ UA 改动**不涉及握手内容**，对端不会因此不认——真正会互�
 
 ## 4. 当前品牌残留量化
 
-口径：`git grep -n -i easytier -- 'talen/**/*.rs'` 的匹配行数（2026-12-13 复核）。
+口径：`git grep -n -i easytier -- 'talen/**/*.rs'` 的匹配行数（2026-12-15 复核）。
 
 | 分类（互斥） | 行数 |
 |---|---|
-| crate 路径（`use easytier*`、`easytier::`、`easytier_core/proto/native::`） | 410 |
-| 遗留 bin 源码内、且不含上述路径（`easytier-cli.rs` 为主） | 28 |
-| 其余（标识符、注释、测试数据、§2 保留项） | 479 |
-| **合计** | **917** |
+| 遗留 bin 源码内（`easytier-cli.rs` / `easytier-core.rs`） | 30 |
+| 其余（标识符、注释、测试数据、§2 保留项） | 476 |
+| **合计** | **506** |
 
 `kernel/core/src` 内已无实际使用中的第三方域名：唯一一处 `easytier.cn` 出现在
 `config/mod.rs` 的注释里，作为「默认 STUN 必须为空」的反例。

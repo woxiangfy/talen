@@ -1,7 +1,7 @@
 //! Read-only peer and route projections.
 //!
 //! Both the management UI (`/api/peers`, `/api/routes`) and the on-demand query
-//! channel (`talen peers`, `talen routes`) read from these projections, so the
+//! channel (`peers`, `routes`) read from these projections, so the
 //! two surfaces cannot drift apart.
 
 use std::collections::{BTreeSet, HashMap};
@@ -201,7 +201,7 @@ pub(crate) async fn collect_routes(manager: &NativeInstanceManager) -> Vec<Route
     out
 }
 
-/// One row of the `talen peers` table: the peer's route attributes joined with
+/// One row of the `peers` table: the peer's route attributes joined with
 /// the counters of its preferred connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PeerRow {

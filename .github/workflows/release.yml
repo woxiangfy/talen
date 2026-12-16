@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           # Full history + tags: talen-native's build script shells out to `git
-          # log` for the commit date, and resolving a tag needs the tag ref.
+          # describe` to derive the version string, which needs the tag refs.
           fetch-depth: 0
           fetch-tags: true
 
@@ -234,6 +234,7 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.sha }}
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'

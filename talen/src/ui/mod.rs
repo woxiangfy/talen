@@ -82,10 +82,9 @@ pub fn write_token_file(path: &Path, token: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Applies a platform-specific owner-only ACL when the filesystem write above
-/// cannot express it. A failure is logged: a running node without a readable
-/// token file would otherwise be unusable, while the file still lives in the
-/// user's own state directory.
+/// Applies a platform-specific owner-only ACL where the atomic write alone
+/// cannot express it. Failure is logged rather than fatal: the token stays
+/// usable, but its permissions may be broader than intended.
 fn restrict_token_file(path: &Path) {
     #[cfg(windows)]
     if let Err(error) = crate::win_acl::restrict_to_current_user_and_system(path) {

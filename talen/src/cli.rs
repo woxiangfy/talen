@@ -53,7 +53,7 @@ pub struct RunOptions {
     pub run_as_service: bool,
 }
 
-/// Which lifecycle operation `talen service` performs.
+/// Which lifecycle operation the `service` subcommand performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceAction {
     Install,
@@ -77,7 +77,7 @@ impl ServiceAction {
     }
 }
 
-/// `talen service ...` command line.
+/// `service ...` command line.
 #[derive(Debug, Clone)]
 pub struct ServiceCommand {
     pub action: ServiceAction,
@@ -85,7 +85,7 @@ pub struct ServiceCommand {
     pub install: Option<ServiceInstall>,
 }
 
-/// Service definition captured by `talen service install`.
+/// Service definition captured by `service install`.
 #[derive(Debug, Clone)]
 pub struct ServiceInstall {
     pub run: RunOptions,
@@ -382,7 +382,7 @@ fn parse_run(variant: Variant, pending: Vec<OsString>, usage: &str) -> anyhow::R
     }))
 }
 
-/// Parses `talen service <action> [node options]`.
+/// Parses `service <action> [node options]`.
 ///
 /// Only `install` takes node options — they become the service definition.
 /// `--start-type` belongs to the install command rather than the node, so it is

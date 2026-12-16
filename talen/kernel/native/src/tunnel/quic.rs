@@ -1,6 +1,8 @@
-//! This example demonstrates how to make a QUIC connection that ignores the server certificate.
+//! QUIC tunnel backend built on `quinn`: client dialing and accepted-session
+//! handoff.
 //!
-//! Checkout the `README.md` for guidance.
+//! Dialers try the EasyTier `ETQ1` version first and fall back to standard QUIC
+//! version 1 when the peer rejects it; servers accept both.
 
 use crate::proto::common::TunnelInfo;
 use anyhow::Context;

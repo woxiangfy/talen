@@ -12,6 +12,12 @@
   发布为 GitHub 的 pre-release，不会显示为 latest。
 - **内核版本独立**：`talen-native` / `talen-core` / `talen-proto` 跟随上游语义
   走 2.7.x，不参与 tag 校验。发版只认产品版本。
+- **运行时版本串**：内核上报的 `EASYTIER_VERSION`（对端 `peers` 的 version 列、
+  panic 报告、内核 CLI 的 `--version`；产品 `tl --version` / `tlm --version`
+  直接打印产品版本）由 `native/build/main.rs` 在构建期生成：HEAD 正好在
+  `v<产品版本>` tag 上且工作树干净时为 `<产品版本>`，否则为
+  `<产品版本>+g<8位短哈希>`，有未提交改动再加 `.dirty`；无 git 时退回纯产品版本。
+  它只是展示字段，不参与任何协议比较。
 - 版本不一致由 `preflight` 拦下，构建不会开始：
   `tag v0.2.0 指向 0.2.0，但 talen/Cargo.toml 是 0.1.0`。
 
@@ -79,7 +85,7 @@ tag 一律由 `talen/Cargo.toml` 的版本推导，手工填 tag 正是「tag �
 
 | 输入 | 行为 |
 | --- | --- |
-| `dry_run` 勾选（默认） | 构建当前分支 HEAD，tag 取 manifest 版本（当前 `v0.1.4`）仅供参考，产物留在本次 run 的 artifacts，**不创建 tag、不创建 Release** |
+| `dry_run` 勾选（默认） | 构建当前分支 HEAD，tag 取 manifest 版本（如 `v0.1.5`）仅供参考，产物留在本次 run 的 artifacts，**不创建 tag、不创建 Release** |
 | `dry_run` 取消 | 构建当前提交；若该版本对应的 tag 还不存在，`preflight` 当场创建并推送（注解 tag），随后照常发布 |
 | 推送一个 `v*` tag | 检出 tag 指向的提交构建发布；tag 不存在不可能发生（推送即存在），不匹配则直接报错 |
 
