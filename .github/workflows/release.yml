@@ -305,6 +305,7 @@ jobs:
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
           PLATFORM: ${{ matrix.platform }}
+          PUBLISH: ${{ needs.preflight.outputs.publish }}
           # The commit that was actually built: on a dispatch run GITHUB_SHA is
           # the branch head, which is not necessarily the tag we are building.
           COMMIT: ${{ needs.preflight.outputs.sha }}
@@ -326,6 +327,23 @@ jobs:
           [ "$got" = "tl $VERSION" ] || { echo "::error::tl --version 输出 '$got'，期望 'tl $VERSION'"; exit 1; }
           got="$("$mini/tlm" --version)"
           [ "$got" = "tlm $VERSION" ] || { echo "::error::tlm --version 输出 '$got'，期望 'tlm $VERSION'"; exit 1; }
+
+          # `--version` only prints talen/Cargo.toml's version. The kernel build
+          # identity (`EASYTIER_VERSION`, reported to peers and in panic reports)
+          # is a separate string derived from git at build time; assert it too.
+          # A published build is cut on the release tag and must report the bare
+          # version — a stale tag/revision is how `2.7.1-v0.1.5-20261215`
+          # shipped while `tl --version` still said `0.1.5`. A dry run on a
+          # branch head may legitimately carry `+g<8 hex>`.
+          for bin in "$full/tl" "$mini/tlm"; do
+            got="$("$bin" --kernel-version)"
+            if [ "$PUBLISH" = "true" ]; then
+              [ "$got" = "$VERSION" ] || { echo "::error::$bin --kernel-version 输出 '$got'，期望 '$VERSION'"; exit 1; }
+            else
+              pattern="^$(printf '%s' "$VERSION" | sed 's/[.+]/\\&/g')(\\+g[0-9a-f]{8})?\$"
+              printf '%s' "$got" | grep -Eq "$pattern" || { echo "::error::$bin --kernel-version 输出 '$got'，期望 '$VERSION' 或 '$VERSION+g<8位哈希>'"; exit 1; }
+            fi
+          done
 
           # Statically linked is the entire reason for the musl target: a glibc
           # dependency would make this tarball fail on any older distribution.
@@ -382,6 +400,7 @@ jobs:
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
           PLATFORM: ${{ matrix.platform }}
+          PUBLISH: ${{ needs.preflight.outputs.publish }}
           COMMIT: ${{ needs.preflight.outputs.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -419,6 +438,23 @@ jobs:
             $got = ($got -join '').Trim()
             if ($got -ne "$($pkg.bin) $env:VERSION") {
               throw "$($pkg.bin).exe --version 输出 '$got'，期望 '$($pkg.bin) $env:VERSION'"
+            }
+
+            # Kernel build identity (`EASYTIER_VERSION`), separate from
+            # `--version`: a published build sits on the release tag and must
+            # report the bare version; a dry run on a branch head may carry
+            # `+g<8 hex>`. See the Linux step for the incident this blocks.
+            $kv = (& $exe --kernel-version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "$($pkg.bin).exe --kernel-version 退出码 $LASTEXITCODE" }
+            if ($env:PUBLISH -eq 'true') {
+              if ($kv -ne $env:VERSION) {
+                throw "$($pkg.bin).exe --kernel-version 输出 '$kv'，期望 '$env:VERSION'"
+              }
+            } else {
+              $pattern = '^' + [regex]::Escape($env:VERSION) + '(\+g[0-9a-f]{8})?$'
+              if ($kv -notmatch $pattern) {
+                throw "$($pkg.bin).exe --kernel-version 输出 '$kv'，期望 '$env:VERSION' 或 '$env:VERSION+g<8位哈希>'"
+              }
             }
           }
 

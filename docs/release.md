@@ -14,7 +14,8 @@
   走 2.7.x，不参与 tag 校验。发版只认产品版本。
 - **运行时版本串**：内核上报的 `EASYTIER_VERSION`（对端 `peers` 的 version 列、
   panic 报告、内核 CLI 的 `--version`；产品 `tl --version` / `tlm --version`
-  直接打印产品版本）由 `native/build/main.rs` 在构建期生成：HEAD 正好在
+  直接打印产品版本，`tl --kernel-version` / `tlm --kernel-version` 打印这个
+  运行时版本串）由 `native/build/main.rs` 在构建期生成：HEAD 正好在
   `v<产品版本>` tag 上且工作树干净时为 `<产品版本>`，否则为
   `<产品版本>+g<8位短哈希>`，有未提交改动再加 `.dirty`；无 git 时退回纯产品版本。
   它只是展示字段，不参与任何协议比较。
@@ -73,9 +74,13 @@ manifest 版本推导出 tag，不存在时由 `preflight` 自动创建并推送
   （`-p talen`）不引用它，**不随包发布**。
 - 四个包各产出一份 `.sha256`，`publish` 合并为 `SHA256SUMS.txt` 并逐个复核
   后再上传，所以 Release 里的校验和是下载回来验过的。
-- 每个包在打包**之前**会执行其中二进制（full 包 `tl --version`、mini 包
-  `tlm --version`）并断言输出等于 tag 版本：版本串与 tag 不一致时，校验和与
-  发布说明都发现不了。
+- 每个包在打包**之前**会执行其中二进制，断言两个版本串：`tl --version` /
+  `tlm --version` 等于 `tl <version>` / `tlm <version>`，`--kernel-version`
+  等于 `<version>`（正式发布）或 `<version>[+g<8位哈希>]`（干跑）；版本串与
+  tag 不一致时，校验和与发布说明都发现不了。`--kernel-version` 这一条是补上
+  之前只查 `--version` 的漏检：内核上报给对端的版本串走另一条 git 推导路径，
+  曾经在旧 tag 提交上发出 `2.7.1-v0.1.5-20261215` 而 `tl --version` 仍显示
+  `tl 0.1.5`。
 
 ## 4. 手动触发（干跑 / 直接发布）
 

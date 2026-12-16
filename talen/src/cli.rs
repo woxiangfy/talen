@@ -132,6 +132,8 @@ pub enum Command {
     Trace(TraceOptions),
     Service(ServiceCommand),
     Version,
+    /// Kernel build identity (`EASYTIER_VERSION`), printed by `--kernel-version`.
+    KernelVersion,
     Help,
 }
 
@@ -151,7 +153,8 @@ pub(crate) fn usage(variant: Variant) -> String {
          {binary} trace <PEER_ID|HOSTNAME|IPV4> [--pipe <NAME>] [--count <N>] [--json]\n       \
          {binary} service install [--config <FILE>] [--pipe <NAME>] [--state-file <PATH>] \
          [--start-type auto|manual]\n       \
-         {binary} service uninstall|start|stop|restart|status\n\
+         {binary} service uninstall|start|stop|restart|status\n       \
+         {binary} --kernel-version\n\
          --config defaults to config.toml next to the executable"
     )
 }
@@ -220,6 +223,12 @@ pub fn parse_args(
 
     if first == "service" {
         return parse_service(variant, args, &usage);
+    }
+    // Build identity reported to peers and in panic reports; kept separate
+    // from `--version` (the product version) so release smoke tests can assert
+    // the tagged build reports the tag instead of a stale `+g<hash>` suffix.
+    if first == "--kernel-version" {
+        return Ok(Command::KernelVersion);
     }
 
     let kind = match first.to_str() {
@@ -825,6 +834,10 @@ mod tests {
     fn help_and_version_short_circuit() {
         assert!(matches!(parse(&["--help"]).unwrap(), Command::Help));
         assert!(matches!(parse(&["-V"]).unwrap(), Command::Version));
+        assert!(matches!(
+            parse(&["--kernel-version"]).unwrap(),
+            Command::KernelVersion
+        ));
         assert!(matches!(parse(&["status", "-h"]).unwrap(), Command::Help));
         assert!(matches!(
             parse(&["peers", "--help"]).unwrap(),

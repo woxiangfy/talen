@@ -76,6 +76,10 @@ pub async fn main_with_variant(variant: Variant) -> anyhow::Result<()> {
             println!("{} {}", variant.binary_name(), env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Command::KernelVersion => {
+            println!("{}", talen_native::VERSION);
+            Ok(())
+        }
         Command::Query(options) => run_query(options).await,
         Command::Trace(options) => match trace::run(&options).await {
             Ok(()) => Ok(()),
