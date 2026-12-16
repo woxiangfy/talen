@@ -9,7 +9,7 @@ use log::LevelFilter;
 use talen_native::{
     common::{
         config::ConfigFileControl,
-        entry::{self, EntryConfig, InstanceId, LoadedInstance, ResolvedLogOptions},
+        entry::{self, EntryConfig, InstanceId, ResolvedLogOptions},
         log as et_log,
     },
     instance::factory::{NativeInstanceManager, native_compact_instance_manager_with_runtime},
@@ -45,10 +45,12 @@ where
     S: Future<Output = anyhow::Result<()>>,
     F: FnOnce(),
 {
-    // Read and validate the entry config before installing the logger so the
-    // startup order stays fail-fast: bad entry -> bad logging -> bad instances.
-    let prepared = prepare(&options)?;
+    // Fail-fast startup order: parse the entry and resolve logging, install
+    // the logger (so every later failure lands in the rolling log too), then
+    // expand and validate every instance before any of them starts.
+    let prepared = prepare_entry(&options)?;
     init_logging(&prepared.log)?;
+    let instances = entry::expand_instances(&prepared.entry, &options.config)?;
 
     // Reserve the query endpoint before touching the network. A duplicate
     // `--pipe` means another node is already running; failing here keeps this
@@ -59,11 +61,19 @@ where
     let manager = Arc::new(native_compact_instance_manager_with_runtime(
         tokio::runtime::Handle::current(),
     ));
-    let mut started: Vec<(InstanceId, String)> = Vec::with_capacity(prepared.instances.len());
-    for instance in prepared.instances {
-        let instance_id =
-            manager.run_network_instance(instance.config, ConfigFileControl::STATIC_CONFIG)?;
-        started.push((instance_id, instance.instance_name));
+    let mut started: Vec<(InstanceId, String)> = Vec::with_capacity(instances.len());
+    for instance in instances {
+        match manager.run_network_instance(instance.config, ConfigFileControl::STATIC_CONFIG) {
+            Ok(instance_id) => started.push((instance_id, instance.instance_name)),
+            Err(error) => {
+                let started_ids: Vec<InstanceId> = started.iter().map(|(id, _)| *id).collect();
+                let _ = manager.delete_network_instances(started_ids).await;
+                return Err(error.context(format!(
+                    "failed to start instance {:?}",
+                    instance.instance_name
+                )));
+            }
+        }
     }
     let instance_ids: Vec<InstanceId> = started.iter().map(|(id, _)| *id).collect();
 
@@ -187,28 +197,23 @@ where
 }
 
 /// Entry-level state needed before the logger exists.
-struct PreparedRun {
-    #[allow(dead_code)]
+#[derive(Debug)]
+struct PreparedEntry {
     entry: EntryConfig,
     log: ResolvedLogOptions,
-    instances: Vec<LoadedInstance>,
 }
 
-/// Reads the entry file once, decides single vs manifest mode, resolves the
-/// logging options and validates every instance. Pure with respect to the
+/// Reads the entry file once, decides single vs manifest mode and resolves the
+/// logging options. Instance expansion is a separate step so the logger is
+/// installed before instance validation can fail. Pure with respect to the
 /// network and the logger, so it is unit-testable on its own.
-fn prepare(options: &RunOptions) -> anyhow::Result<PreparedRun> {
+fn prepare_entry(options: &RunOptions) -> anyhow::Result<PreparedEntry> {
     let source = options.config.display().to_string();
     let text = std::fs::read_to_string(&options.config)
         .with_context(|| format!("failed to read config file: {source}"))?;
     let entry = entry::parse_entry(&text, &source)?;
     let log = entry::resolve_log_options(&entry, &options.config, &options.pipe, &options.log)?;
-    let instances = entry::expand_instances(&entry, &options.config)?;
-    Ok(PreparedRun {
-        entry,
-        log,
-        instances,
-    })
+    Ok(PreparedEntry { entry, log })
 }
 
 /// Waits until every instance is ready.
@@ -373,7 +378,7 @@ fn init_logging(log: &ResolvedLogOptions) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use talen_native::common::entry::LogOverrides;
+    use talen_native::common::entry::{LoadedInstance, LogOverrides};
 
     use super::*;
 
@@ -386,6 +391,13 @@ mod tests {
             log,
             run_as_service: false,
         }
+    }
+
+    /// Mirrors the startup sequence: entry + logging first, then expansion.
+    fn prepare(options: &RunOptions) -> anyhow::Result<(PreparedEntry, Vec<LoadedInstance>)> {
+        let prepared = prepare_entry(options)?;
+        let instances = entry::expand_instances(&prepared.entry, &options.config)?;
+        Ok((prepared, instances))
     }
 
     #[test]
@@ -401,10 +413,10 @@ mod tests {
         opts.log.file = Some(LevelFilter::Debug);
         opts.log.count = Some(3);
 
-        let prepared = prepare(&opts).unwrap();
+        let (prepared, instances) = prepare(&opts).unwrap();
         assert_eq!(prepared.entry.mode(), entry::EntryMode::Single);
-        assert_eq!(prepared.instances.len(), 1);
-        assert_eq!(prepared.instances[0].instance_name, "office");
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].instance_name, "office");
         assert_eq!(prepared.log.file, LevelFilter::Debug);
         assert_eq!(prepared.log.count, 3);
         assert_eq!(prepared.log.dir, dir.path().join("logs"));
@@ -469,14 +481,27 @@ mod tests {
         )
         .unwrap();
 
-        let prepared = prepare(&options(config, LogOverrides::default())).unwrap();
-        let names: Vec<&str> = prepared
-            .instances
+        let (prepared, instances) = prepare(&options(config, LogOverrides::default())).unwrap();
+        let names: Vec<&str> = instances
             .iter()
             .map(|instance| instance.instance_name.as_str())
             .collect();
         assert_eq!(names, ["node-a", "node-b"]);
         assert_eq!(prepared.log.console, Some(LevelFilter::Warn));
+    }
+
+    /// An instance-file problem must surface only after the entry parser and
+    /// logging resolver have produced the logger options, so the caller can
+    /// install the logger before expansion fails.
+    #[test]
+    fn entry_and_logging_resolve_before_instance_expansion_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "instance = [\"missing.toml\"]\n").unwrap();
+        let prepared = prepare_entry(&options(config.clone(), LogOverrides::default())).unwrap();
+        assert_eq!(prepared.entry.mode(), entry::EntryMode::Manifest);
+        assert_eq!(prepared.log.console, Some(LevelFilter::Info));
+        assert!(entry::expand_instances(&prepared.entry, &config).is_err());
     }
 
     #[test]

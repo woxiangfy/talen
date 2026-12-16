@@ -389,6 +389,10 @@ pub fn expand_instances(
                     ),
                 }
 
+                let instance_dir = resolved
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
                 let resolved_display = resolved.display().to_string();
                 let loader = TomlConfigLoader::new_from_str_with_source(&resolved_display, &text)
                     .with_context(|| {
@@ -397,6 +401,13 @@ pub fn expand_instances(
                             entry_context()
                         )
                     })?;
+                // Relative paths inside an instance file belong to that file's
+                // own directory, not to the process working directory.
+                if let Some(credential_file) = loader.get_credential_file()
+                    && credential_file.is_relative()
+                {
+                    loader.set_credential_file(Some(instance_dir.join(credential_file)));
+                }
                 let instance_name = loader.get_inst_name();
                 if let Some(previous) = seen_names.get(&instance_name) {
                     anyhow::bail!(
@@ -747,6 +758,46 @@ count = 3
         format!(
             "instance_name = \"{name}\"\nipv4 = \"10.144.144.1/24\"\nlisteners = [\"tcp://0.0.0.0:11010\"]\n{extra}"
         )
+    }
+
+    #[test]
+    fn single_mode_entry_is_read_once_and_keeps_its_cached_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "instance_name = \"office\"\n").unwrap();
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        let entry = parse_entry(&text, &config_path.display().to_string()).unwrap();
+        // Removing the file after parsing must not affect expansion: the single
+        // instance is built from the already-read text.
+        std::fs::remove_file(&config_path).unwrap();
+        let loaded = expand_instances(&entry, &config_path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].instance_name, "office");
+    }
+
+    #[test]
+    fn instance_relative_credential_file_is_anchored_to_its_instance_file() {
+        let (dir, config_path) = manifest_fixture(&[
+            (
+                "a.toml",
+                &instance_file("node-a", "credential_file = \"cred/a.json\"\n"),
+            ),
+            (
+                "sub/b.toml",
+                &instance_file("node-b", "credential_file = \"cred/b.json\"\n"),
+            ),
+        ]);
+        let text = "instance = [\"a.toml\", \"sub/b.toml\"]\n";
+        let entry = parse_entry(text, &config_path.display().to_string()).unwrap();
+        let loaded = expand_instances(&entry, &config_path).unwrap();
+        assert_eq!(
+            loaded[0].config.get_credential_file(),
+            Some(dir.path().join("cred").join("a.json"))
+        );
+        assert_eq!(
+            loaded[1].config.get_credential_file(),
+            Some(dir.path().join("sub").join("cred").join("b.json"))
+        );
     }
 
     #[test]

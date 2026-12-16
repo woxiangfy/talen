@@ -224,7 +224,7 @@ complete again once the global peer map fills in (10–15 s after the network se
 `config.toml` 是唯一的入口文件，按顶层是否出现 `instance` 键分两种模式：
 
 - **单实例模式**（没有 `instance` 键）：就是 4.1 的网络配置，可附加进程级日志段；
-- **manifest 多实例模式**（`instance = ["a.toml", "b.toml"]`）：入口只放实例清单与日志段，每个条目是普通网络配置文件（字段与 4.1 相同、**不含日志段**，必须显式写非空且互不重复的 `instance_name`）。路径相对 `config.toml` 所在目录解析；manifest 顶层出现网络字段、未知键、空数组、重复路径、自引用都会直接报错，任一实例文件不合法则一个实例都不启动。
+- **manifest 多实例模式**（`instance = ["a.toml", "b.toml"]`）：入口只放实例清单与日志段，每个条目是普通网络配置文件（字段与 4.1 相同、**不含日志段**，必须显式写非空且互不重复的 `instance_name`）。`instance` 条目相对 `config.toml` 所在目录解析；实例文件内其它相对路径字段（如 `credential_file`）相对该实例文件自身所在目录解析。manifest 顶层出现网络字段、未知键、空数组、重复路径、自引用都会直接报错，任一实例文件不合法则一个实例都不启动。
 
 日志默认行为：控制台 + 文件都输出 `info`，文件写到配置文件同目录的 `talen.log`，单文件 100 MB、保留 10 个滚动文件。日志只属于入口 `config.toml`，进程级单文件（多实例混写，用 `instance_name` 区分）：
 
