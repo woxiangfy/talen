@@ -312,17 +312,9 @@ impl InstancePatrol {
         events
     }
 
-    fn observe(
-        &mut self,
-        manager: &NativeInstanceManager,
-        ids: &[InstanceId],
-    ) -> Vec<PatrolEvent> {
+    fn observe(&mut self, manager: &NativeInstanceManager, ids: &[InstanceId]) -> Vec<PatrolEvent> {
         let current = ids.iter().map(|id| match manager.instance(*id) {
-            Some(instance) => (
-                id.to_string(),
-                instance.is_ready(),
-                instance.latest_error(),
-            ),
+            Some(instance) => (id.to_string(), instance.is_ready(), instance.latest_error()),
             None => (
                 id.to_string(),
                 false,
@@ -495,12 +487,14 @@ mod tests {
         ]);
 
         // Still healthy: no events.
-        assert!(patrol
-            .observe_health([
-                ("id-a".to_owned(), true, None),
-                ("id-b".to_owned(), true, None),
-            ])
-            .is_empty());
+        assert!(
+            patrol
+                .observe_health([
+                    ("id-a".to_owned(), true, None),
+                    ("id-b".to_owned(), true, None),
+                ])
+                .is_empty()
+        );
 
         // node-a dies: one event carrying its error.
         let events = patrol.observe_health([
@@ -521,16 +515,18 @@ mod tests {
         );
 
         // Repeated observations of the same outage stay quiet.
-        assert!(patrol
-            .observe_health([
-                (
-                    "id-a".to_owned(),
-                    false,
-                    Some("listener bound failed".to_owned()),
-                ),
-                ("id-b".to_owned(), true, None),
-            ])
-            .is_empty());
+        assert!(
+            patrol
+                .observe_health([
+                    (
+                        "id-a".to_owned(),
+                        false,
+                        Some("listener bound failed".to_owned()),
+                    ),
+                    ("id-b".to_owned(), true, None),
+                ])
+                .is_empty()
+        );
 
         // node-b dying is reported once, without touching node-a's state.
         let events = patrol.observe_health([
@@ -546,9 +542,11 @@ mod tests {
         assert_eq!(events[0].error, None);
 
         // Recovery re-arms the transition detection.
-        assert!(patrol
-            .observe_health([("id-a".to_owned(), true, None)])
-            .is_empty());
+        assert!(
+            patrol
+                .observe_health([("id-a".to_owned(), true, None)])
+                .is_empty()
+        );
         assert_eq!(
             patrol
                 .observe_health([("id-a".to_owned(), false, None)])

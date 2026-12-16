@@ -193,7 +193,10 @@ mod tests {
             error: Some("listener bound failed".to_owned()),
         };
         let text = serde_json::to_string(&failed).unwrap();
-        assert!(text.contains(r#""error":"listener bound failed""#), "{text}");
+        assert!(
+            text.contains(r#""error":"listener bound failed""#),
+            "{text}"
+        );
         let parsed: InstanceStatus = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.error.as_deref(), Some("listener bound failed"));
 

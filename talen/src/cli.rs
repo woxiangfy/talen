@@ -468,7 +468,6 @@ fn default_config_path() -> anyhow::Result<PathBuf> {
     Ok(dir.join(DEFAULT_CONFIG_FILE))
 }
 
-
 fn parse_query(
     kind: QueryKind,
     mut args: impl Iterator<Item = OsString>,

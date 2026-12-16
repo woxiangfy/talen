@@ -433,11 +433,13 @@ mtu = 1380
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         assert!(ensure_single_mode(&path, "instance = [\"a.toml\"]\n").is_err());
-        assert!(ensure_single_mode(
-            &path,
-            "instance_name = \"office\"\n[file_logger]\nlevel = \"info\"\n"
-        )
-        .is_ok());
+        assert!(
+            ensure_single_mode(
+                &path,
+                "instance_name = \"office\"\n[file_logger]\nlevel = \"info\"\n"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
