@@ -11,6 +11,8 @@ use log::LevelFilter;
 
 use crate::{Variant, service::StartType};
 
+pub use talen_native::common::entry::LogOverrides;
+
 /// Environment variable naming an explicit status-export file.
 pub const STATE_FILE_ENV: &str = "TALEN_STATE_FILE";
 /// Environment variable overriding the query endpoint name.
@@ -20,24 +22,7 @@ pub const PIPE_ENV: &str = "TALEN_PIPE";
 /// path at all.
 pub const DEFAULT_CONFIG_FILE: &str = "config.toml";
 const DEFAULT_PIPE: &str = "talen";
-const DEFAULT_LOG_FILE: &str = "talen.log";
-const DEFAULT_LOG_SIZE_MB: u64 = 100;
-const DEFAULT_LOG_COUNT: usize = 10;
 const DEFAULT_UI_TOKEN_FILE: &str = "talen.ui.token";
-
-/// Logging configuration resolved from the command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogOptions {
-    /// Console level; defaults to `info` for every target so a node started
-    /// without flags still says what it is doing.
-    pub console: Option<LevelFilter>,
-    /// File level; [`LevelFilter::Off`] disables the rolling file sink.
-    pub file: LevelFilter,
-    pub dir: PathBuf,
-    pub file_name: String,
-    pub size_mb: u64,
-    pub count: usize,
-}
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -46,7 +31,9 @@ pub struct RunOptions {
     /// Explicit status-export file; nothing is written when this is `None`.
     pub state_file: Option<PathBuf>,
     pub ui_token_file: PathBuf,
-    pub log: LogOptions,
+    /// Explicit logging flags only; unset fields fall back to the config file
+    /// (or the built-in default) when the entry config is resolved.
+    pub log: LogOverrides,
     /// Set on the command line the service manager launches (`--run-as-service`).
     /// The node then hosts the platform service dispatcher instead of running
     /// as an interactive console process.
@@ -266,12 +253,12 @@ fn parse_run(variant: Variant, pending: Vec<OsString>, usage: &str) -> anyhow::R
     let mut pipe = default_pipe();
     let mut state_file = default_state_file();
     let mut ui_token_file: Option<PathBuf> = None;
-    let mut console_level = Some(LevelFilter::Info);
-    let mut file_level = LevelFilter::Info;
+    let mut console_level: Option<LevelFilter> = None;
+    let mut file_level: Option<LevelFilter> = None;
     let mut log_dir: Option<PathBuf> = None;
     let mut log_file: Option<String> = None;
-    let mut log_size_mb = DEFAULT_LOG_SIZE_MB;
-    let mut log_count = DEFAULT_LOG_COUNT;
+    let mut log_size_mb: Option<u64> = None;
+    let mut log_count: Option<usize> = None;
     let mut run_as_service = false;
 
     let mut iter = pending.into_iter();
@@ -329,7 +316,7 @@ fn parse_run(variant: Variant, pending: Vec<OsString>, usage: &str) -> anyhow::R
         }
         if arg == "--log-file-level" {
             let value = required_value(&mut iter, "--log-file-level")?;
-            file_level = parse_level("--log-file-level", &value)?;
+            file_level = Some(parse_level("--log-file-level", &value)?);
             continue;
         }
         if arg == "--log-dir" {
@@ -347,12 +334,12 @@ fn parse_run(variant: Variant, pending: Vec<OsString>, usage: &str) -> anyhow::R
         }
         if arg == "--log-size-mb" {
             let value = required_value(&mut iter, "--log-size-mb")?;
-            log_size_mb = parse_number("--log-size-mb", &value)?;
+            log_size_mb = Some(parse_number("--log-size-mb", &value)?);
             continue;
         }
         if arg == "--log-count" {
             let value = required_value(&mut iter, "--log-count")?;
-            log_count = parse_number("--log-count", &value)?;
+            log_count = Some(parse_number("--log-count", &value)?);
             continue;
         }
         anyhow::bail!("unknown argument {arg:?}; {usage}");
@@ -363,23 +350,28 @@ fn parse_run(variant: Variant, pending: Vec<OsString>, usage: &str) -> anyhow::R
         None => default_config_path()?,
     };
     crate::ipc::validate_name(&pipe)?;
-    if log_count == 0 {
+    // Explicit flags are checked here so a bad value fails before any file is
+    // read; config-file values are validated by the native resolver with the
+    // config path in the error message.
+    if log_count == Some(0) {
         anyhow::bail!("--log-count must be at least 1");
     }
+    if log_size_mb == Some(0) {
+        anyhow::bail!("--log-size-mb must be at least 1");
+    }
 
-    // Logs default next to the configuration so a shortcut launched from any
-    // working directory still writes them somewhere the operator can find.
-    let log_dir = log_dir.unwrap_or_else(|| parent_or_current(&config));
+    // The UI token defaults next to the configuration so a shortcut launched
+    // from any working directory still finds it beside the config that owns
+    // the listener. Logging defaults are resolved with the entry config.
     let ui_token_file =
         ui_token_file.unwrap_or_else(|| parent_or_current(&config).join(DEFAULT_UI_TOKEN_FILE));
-    let log_file = log_file.unwrap_or_else(|| default_log_file(&pipe));
 
     Ok(RunParse::Options(RunOptions {
         config,
         pipe,
         state_file,
         ui_token_file,
-        log: LogOptions {
+        log: LogOverrides {
             console: console_level,
             file: file_level,
             dir: log_dir,
@@ -476,15 +468,6 @@ fn default_config_path() -> anyhow::Result<PathBuf> {
     Ok(dir.join(DEFAULT_CONFIG_FILE))
 }
 
-/// Default log file name, keyed by endpoint so two nodes sharing a directory do
-/// not interleave into one file.
-fn default_log_file(pipe: &str) -> String {
-    if pipe == DEFAULT_PIPE {
-        DEFAULT_LOG_FILE.to_owned()
-    } else {
-        format!("talen-{pipe}.log")
-    }
-}
 
 fn parse_query(
     kind: QueryKind,
@@ -668,7 +651,6 @@ mod tests {
         let options = run_options(&[]);
         assert!(options.config.is_absolute());
         assert!(options.config.ends_with(DEFAULT_CONFIG_FILE));
-        assert_eq!(options.log.dir, options.config.parent().unwrap());
         assert_eq!(
             options.ui_token_file,
             options.config.parent().unwrap().join(DEFAULT_UI_TOKEN_FILE)
@@ -734,48 +716,15 @@ mod tests {
     }
 
     #[test]
-    fn logging_defaults_to_an_info_file_next_to_the_config() {
-        // Built from components rather than a `C:\pf\talen\config.toml` literal:
-        // on a host whose separator is `/` that literal has no parent at all, so
-        // the expectation would only hold on Windows.
-        let dir = PathBuf::from("pf").join("talen");
-        let config = dir.join("config.toml");
-        let log = run_options(&["--config", config.to_str().unwrap()]).log;
-        assert_eq!(log.file, LevelFilter::Info);
-        assert_eq!(log.dir, dir);
-        assert_eq!(log.file_name, "talen.log");
-        assert_eq!(log.size_mb, DEFAULT_LOG_SIZE_MB);
-        assert_eq!(log.count, DEFAULT_LOG_COUNT);
-        assert_eq!(log.console, Some(LevelFilter::Info));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn logging_keeps_a_drive_absolute_config_directory() {
-        // The portable-copy layout this project ships: the drive-letter path the
-        // platform-independent test cannot express.
-        let dir = PathBuf::from(r"C:\pf\talen");
-        let config = dir.join("config.toml");
-        let log = run_options(&["--config", config.to_str().unwrap()]).log;
-        assert_eq!(log.dir, dir);
+    fn logging_flags_default_to_none_so_the_config_can_decide() {
+        // Without --log-* flags the resolver keeps deciding from config.toml
+        // (or the built-in defaults); nothing is frozen at parse time.
+        let log = run_options(&["--config", "t.toml"]).log;
+        assert_eq!(log, LogOverrides::default());
     }
 
     #[test]
-    fn log_file_name_follows_the_endpoint() {
-        assert_eq!(
-            run_options(&["--config", "t.toml"]).log.file_name,
-            "talen.log"
-        );
-        assert_eq!(
-            run_options(&["--config", "t.toml", "--pipe", "node-a"])
-                .log
-                .file_name,
-            "talen-node-a.log"
-        );
-    }
-
-    #[test]
-    fn logging_flags_override_the_defaults() {
+    fn logging_flags_are_recorded_only_when_explicit() {
         let log = run_options(&[
             "--config",
             "t.toml",
@@ -794,23 +743,24 @@ mod tests {
         ])
         .log;
         assert_eq!(log.console, Some(LevelFilter::Warn));
-        assert_eq!(log.file, LevelFilter::Debug);
-        assert_eq!(log.dir, PathBuf::from("logs"));
-        assert_eq!(log.file_name, "node.log");
-        assert_eq!(log.size_mb, 8);
-        assert_eq!(log.count, 3);
+        assert_eq!(log.file, Some(LevelFilter::Debug));
+        assert_eq!(log.dir, Some(PathBuf::from("logs")));
+        assert_eq!(log.file_name.as_deref(), Some("node.log"));
+        assert_eq!(log.size_mb, Some(8));
+        assert_eq!(log.count, Some(3));
     }
 
     #[test]
     fn file_logging_can_be_switched_off() {
         let log = run_options(&["--config", "t.toml", "--log-file-level", "off"]).log;
-        assert_eq!(log.file, LevelFilter::Off);
+        assert_eq!(log.file, Some(LevelFilter::Off));
     }
 
     #[test]
     fn invalid_levels_and_counts_are_rejected() {
         assert!(parse(&["--config", "t.toml", "--log-file-level", "loud"]).is_err());
         assert!(parse(&["--config", "t.toml", "--log-count", "0"]).is_err());
+        assert!(parse(&["--config", "t.toml", "--log-size-mb", "0"]).is_err());
         assert!(parse(&["--config", "t.toml", "--log-size-mb", "big"]).is_err());
     }
 

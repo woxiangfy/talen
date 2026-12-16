@@ -5,8 +5,8 @@ use crate::{
             ConfigFileControl, ConfigLoader, ConsoleLoggerConfig, FileLoggerConfig,
             LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
             VpnPortalClientConfig, VpnPortalConfig, add_proxy_network_to_config,
-            load_config_from_file, load_toml_config_from_path,
-            load_toml_config_from_str_with_source, parse_mapped_listener_urls,
+            load_config_from_file, load_toml_config_from_str_with_source,
+            parse_mapped_listener_urls, warn_ignored_logging_sections,
         },
         constants::EASYTIER_VERSION,
         log,
@@ -1385,6 +1385,12 @@ async fn run_with_manager(
             cli.disable_env_parsing,
         )
         .await?;
+        // easytier-core ignores TOML logging sections (logging here is
+        // process-wide and driven by CLI/env); warn so an operator expecting
+        // them to take effect is not silently misled.
+        if let Ok(raw) = tokio::fs::read_to_string(&config_file).await {
+            warn_ignored_logging_sections(&config_file.display().to_string(), &raw);
+        }
 
         if cli.network_options.can_merge(
             &cfg,
@@ -1612,9 +1618,15 @@ async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
                 .read_to_string(&mut stdin)
                 .await
                 .context("failed to read config from stdin")?;
+            warn_ignored_logging_sections("stdin", &stdin);
             load_toml_config_from_str_with_source("stdin", stdin.as_str())?;
         } else {
-            load_toml_config_from_path(config_file)?;
+            let raw = std::fs::read_to_string(config_file).with_context(|| {
+                format!("failed to read config file: {}", config_file.display())
+            })?;
+            let source = config_file.display().to_string();
+            warn_ignored_logging_sections(&source, &raw);
+            load_toml_config_from_str_with_source(&source, &raw)?;
         };
     }
 

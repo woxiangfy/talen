@@ -219,20 +219,44 @@ complete again once the global peer map fills in (10–15 s after the network se
 > 全部跳都测不通（`loss=100%`）时，命令会额外打印最后一条错误并提示原因：最常见的是对端 ACL 拦了 peer RPC，或对端是更老的、没有这个只读 RPC 的版本。这时路径本身仍然可信——它来自全局拓扑（见上文），和探测是两条独立的信息。
 > 探测总耗时上限 6 秒，超过就把剩余跳标成 `skipped`，不会让命令看起来像卡死。
 
-### 4.5 日志
+### 4.5 日志与入口配置双模式
 
-默认行为：控制台 + 文件都输出 `info`，文件写到配置文件同目录的 `talen.log`，单文件 100 MB、保留 10 个滚动文件。
+`config.toml` 是唯一的入口文件，按顶层是否出现 `instance` 键分两种模式：
 
-| 参数 | 默认 | 说明 |
-|---|---|---|
-| `--log-level` | `info` | 控制台级别：`off`/`error`/`warn`/`info`/`debug`/`trace` |
-| `--log-file-level` | `info` | 文件级别；设成 `off` 则完全不写文件 |
-| `--log-dir` | 配置文件所在目录 | 日志目录，不存在会自动创建 |
-| `--log-file` | `talen.log` / `talen-<pipe>.log` | 文件名 |
-| `--log-size-mb` | `100` | 单个文件上限 |
-| `--log-count` | `10` | 保留的滚动文件数 |
+- **单实例模式**（没有 `instance` 键）：就是 4.1 的网络配置，可附加进程级日志段；
+- **manifest 多实例模式**（`instance = ["a.toml", "b.toml"]`）：入口只放实例清单与日志段，每个条目是普通网络配置文件（字段与 4.1 相同、**不含日志段**，必须显式写非空且互不重复的 `instance_name`）。路径相对 `config.toml` 所在目录解析；manifest 顶层出现网络字段、未知键、空数组、重复路径、自引用都会直接报错，任一实例文件不合法则一个实例都不启动。
 
-> 文件级别只认 `--log-file-level`。环境变量 `RUST_LOG` **只影响控制台**——否则服务环境里一个残留的 `RUST_LOG=warn` 会把排障日志压成空的，而且看不出原因。
+日志默认行为：控制台 + 文件都输出 `info`，文件写到配置文件同目录的 `talen.log`，单文件 100 MB、保留 10 个滚动文件。日志只属于入口 `config.toml`，进程级单文件（多实例混写，用 `instance_name` 区分）：
+
+```toml
+[console_logger]
+level = "info"          # 可选；off 直接关闭控制台
+
+[file_logger]           # 可选；整段缺省为 level = "info"
+level = "info"          # off = 不写文件、不建目录
+dir = "logs"            # 缺省：config.toml 所在目录；相对路径相对 config.toml 所在目录
+file = "talen.log"      # 缺省：talen.log；非默认 pipe 时为 talen-<pipe>.log
+size_mb = 100           # >= 1
+count = 10              # >= 1
+```
+
+字段与 `--log-*` 命令行参数按**字段独立合并**，优先级 **显式命令行 > 配置文件 > 内置默认**；`--log-dir` 相对当前工作目录，`file_logger.dir` 相对 `config.toml` 所在目录。
+
+| 参数 | 默认 | 对应配置 | 说明 |
+|---|---|---|---|
+| `--log-level` | `info` | `console_logger.level` | 控制台级别：`off`/`error`/`warn`/`info`/`debug`/`trace` |
+| `--log-file-level` | `info` | `file_logger.level` | 文件级别；设成 `off` 则完全不写文件 |
+| `--log-dir` | 配置文件所在目录 | `file_logger.dir` | 日志目录，不存在会自动创建 |
+| `--log-file` | `talen.log` / `talen-<pipe>.log` | `file_logger.file` | 文件名（不自动补 `.log`） |
+| `--log-size-mb` | `100` | `file_logger.size_mb` | 单个文件上限，`>= 1` |
+| `--log-count` | `10` | `file_logger.count` | 保留的滚动文件数，`>= 1` |
+
+> 文件级别只认 `file_logger.level` / `--log-file-level`。环境变量 `RUST_LOG` **只影响控制台**——否则服务环境里一个残留的 `RUST_LOG=warn` 会把排障日志压成空的，而且看不出原因。配置里把控制台设为 `off` 时 `RUST_LOG` 也不生效。
+>
+> 日志段与 manifest 都是**重启生效**（`service restart` 或重启进程），不是热加载。
+> 显式 `--log-*` 仍会覆盖同名配置；`service install` 只把显式传入的日志参数写进服务定义，没传的留给 `config.toml`。
+>
+> **升级注意**：旧版本服务定义里冻结了默认 `--log-*`，升级后请重新执行一次 `service install`；旧单实例配置里的 `[console_logger]`/`[file_logger]` 以前只告警忽略，现在**真的生效**（写坏的段如 `file_logger = "ignored"` 会直接报错，删掉或改合法即可）。
 
 排查时临时开详细日志：
 
@@ -280,7 +304,8 @@ http://127.0.0.1:52341/?token=<TOKEN>
 
 - 只读：实例状态、节点（直连/延迟/丢包/流量）、路由（地址、开销、代理网段）
 - 配置：网络名称、网络密钥、本机地址、监听、主机名、MTU
-- 保存配置：产品层校验 → 原子写回 TOML → 停止旧实例并按新配置重启；非法 IPv4 / MTU / 监听会被拒绝且不改文件
+- 保存配置：产品层校验 → 原子写回 TOML → 停止旧实例并按新配置重启；非法 IPv4 / MTU / 监听会被拒绝且不改文件；单实例配置里的日志段在写回前按同一解析器校验并保留
+- **manifest 多实例模式：配置页只读**，页面显示实例清单并提示直接编辑 `config.toml` 与实例文件，`POST /api/config` 被拒绝且不改任何文件
 
 > 管理页只监听 `127.0.0.1` 的随机端口，不对外暴露；不要尝试用 `0.0.0.0` 方式远程访问。
 
@@ -440,7 +465,7 @@ cd C:\talen
 .\tlm.exe service install --pipe talen
 ```
 
-安装会把可执行文件注册成 SCM 服务，服务名为 `Talen` / `Talen-mini`（两个变体互不覆盖，且不会与 `tl` 这类两字母服务重名），默认随开机自动启动，并配置崩溃后自动重启。`--config` 省略时同样默认取 exe 同目录的 `config.toml`。服务命令行记录的是**安装时给出的全部节点参数**（`--config`、`--pipe`、`--state-file`、`--log-*` 等），相对路径按执行安装时的当前目录转为绝对路径；未给 `--state-file` 时会显式写入 `--no-state-file`，避免机器级环境变量让服务意外写盘。
+安装会把可执行文件注册成 SCM 服务，服务名为 `Talen` / `Talen-mini`（两个变体互不覆盖，且不会与 `tl` 这类两字母服务重名），默认随开机自动启动，并配置崩溃后自动重启。`--config` 省略时同样默认取 exe 同目录的 `config.toml`。服务命令行记录**安装时显式给出的节点参数**（`--config`、`--pipe`、`--state-file`，以及只在你显式传入时才记录的 `--log-*`），相对路径按执行安装时的当前目录转为绝对路径；未给 `--state-file` 时会显式写入 `--no-state-file`，避免机器级环境变量让服务意外写盘。日志配置默认不冻结进服务定义：改 `config.toml` 的日志段或实例清单后 `service restart` 即可生效。
 
 日常管理：
 
@@ -453,7 +478,7 @@ cd C:\talen
 ```
 
 - `service install` 重复执行是**原地更新**：只改服务命令行与启动类型，不会先删服务（避免留下"服务不存在"的窗口），服务原本在运行会自动停一次再拉起。
-- 安装前会先尝试加载配置：文件读不到或 TOML 解析失败会直接报错，不会注册一个起不来的服务。默认配置路径是 exe 同目录的 `config.toml`，**移动 exe 目录后需要重新执行一次 `service install`**。
+- 安装前会做与启动一致的完整校验（入口解析、日志段、manifest 展开、全部实例网络配置）：任一不通过直接报错，不会注册一个起不来的服务。默认配置路径是 exe 同目录的 `config.toml`，**移动 exe 目录后需要重新执行一次 `service install`**。
 - `--start-type manual` 表示只注册、不设置开机自启，之后仍需手动 `service start`。
 - 服务以 `LocalSystem` 运行，`status` / `peers` 查询需要**管理员终端**，否则会报权限错误（见第 7 节与第 11 节）；也可以给 `--state-file` 让外部监控读导出文件。
 - 日志、token 仍按第 3 节落在配置文件目录，不写系统目录。
@@ -475,9 +500,10 @@ cd C:\talen
 
 1. 停止进程：`Stop-Process -Name tlm,tl -Force`
 2. 备份 `config.toml` 与 token 文件（`talen-state.json` 只是运行期导出，不用备份；日志按需留档）。
-3. 替换 exe（配置格式未变，无需迁移）。
-4. 启动并执行第 4.3 或第 8 节验收。
-5. 回滚：换回旧 exe，保留原配置即可。
+3. 替换 exe（单实例网络配置格式未变，无需迁移）。
+4. 若之前注册过服务，建议重新执行一次 `service install`，让旧定义里冻结的默认 `--log-*` 不再盖住 `config.toml`（见 4.5）。
+5. 启动并执行第 4.3 或第 8 节验收。
+6. 回滚：换回旧 exe，保留原配置即可。
 
 ---
 
@@ -488,6 +514,8 @@ cd C:\talen
 | 启动即退出，日志提示网卡/驱动 | 缺少 `wintun.dll` 或未提权 | 放驱动到同目录并以管理员运行；或改 `no_tun = true` |
 | `peers=0` | 网络名/密钥不一致、对端地址错、端口未放行 | 核对 `network_name`、`network_secret`、`[[peer]].uri`、防火墙 |
 | `status` 回 `not running` | 进程没起，或启动与查询用的 `--pipe` 不是同一个名字 | `Get-Process tlm,tl` 确认；两处 `--pipe` 保持一致 |
+| 启动报 `[file_logger].level` / `[console_logger]` | 旧配置里写坏的日志段现在会直接报错 | 按 4.5 修正日志段或删除该段 |
+| manifest 启动失败提示 `instance[0]` | 实例文件缺失、TOML 非法、缺少 `instance_name` 或含日志段 | 按 4.5 逐个核对实例文件；任一项失败不会启动任何实例 |
 | `status` 报 `access to ... was denied ... may not connect to it` | 节点以更高权限（管理员/SYSTEM）运行，当前账号无权访问端点 | 用管理员终端或启动节点的账号查询；或换专用服务账号；退出码为 1，不是「未运行」 |
 | `trace` 显示路径正常但每跳 `loss=100%` | 对端 ACL 拦了 peer RPC，或对端版本更老、没有这个只读 RPC | 检查对端 ACL；路径本身仍可信（来自全局拓扑，不是探测结果），只是测不到时延 |
 | `trace` 提示 `first_hop_only` / `incomplete` | 中心节点的全局拓扑还没同步到本机（刚启动、或网络里没有可用中心节点） | 等 10–15 秒重试；一直这样就查 `status` 里 `peers=` 是否已稳定，以及各节点版本是否一致 |

@@ -24,6 +24,8 @@ use windows_sys::Win32::{
     },
 };
 
+use talen_native::common::entry::ResolvedLogOptions;
+
 use crate::{Variant, cli::RunOptions, service::StartType};
 
 use super::{
@@ -37,7 +39,12 @@ const SERVICE_STATUS_POLL_ATTEMPTS: u32 = 60;
 
 /// Registers the running executable as a service (or updates the existing
 /// definition in place, without deleting the service).
-pub(crate) fn install(variant: Variant, options: &RunOptions, start_type: StartType) -> Result<()> {
+pub(crate) fn install(
+    variant: Variant,
+    options: &RunOptions,
+    log: &ResolvedLogOptions,
+    start_type: StartType,
+) -> Result<()> {
     let exe_path = std::env::current_exe().context("failed to locate the running executable")?;
     let base_dir = crate::service::install_base_dir()?;
     log::debug!("executable path: {}", exe_path.display());
@@ -61,7 +68,7 @@ pub(crate) fn install(variant: Variant, options: &RunOptions, start_type: StartT
     }
     println!("start type: {}", start_type.label());
     println!("configuration: {}", options.config.display());
-    println!("log directory: {}", options.log.dir.display());
+    println!("log directory: {}", log.dir.display());
     Ok(())
 }
 

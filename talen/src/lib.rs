@@ -24,7 +24,7 @@ mod win_acl;
 pub mod ui;
 
 pub use cli::{
-    Command, LogOptions, PIPE_ENV, QueryKind, QueryOptions, RunOptions, STATE_FILE_ENV,
+    Command, LogOverrides, PIPE_ENV, QueryKind, QueryOptions, RunOptions, STATE_FILE_ENV,
     ServiceAction, ServiceCommand, ServiceInstall, TraceOptions, parse_args,
 };
 pub use service::StartType;

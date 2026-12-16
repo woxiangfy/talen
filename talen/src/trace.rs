@@ -136,32 +136,68 @@ fn resolve<'a>(
     let wanted = target.trim();
     anyhow::ensure!(!wanted.is_empty(), "the target must not be empty");
 
-    if let Ok(peer_id) = wanted.parse::<u32>()
-        && let Some(route) = routes.iter().find(|route| route.peer_id == peer_id)
-    {
-        return Ok(route);
+    if let Ok(peer_id) = wanted.parse::<u32>() {
+        let matches: Vec<_> = routes
+            .iter()
+            .filter(|route| route.peer_id == peer_id)
+            .collect();
+        if let Some(route) = pick_unique(matches, wanted)? {
+            return Ok(route);
+        }
     }
 
     // `10.144.199.3` and `10.144.199.3/24` both name the same peer: the route
     // table stores the address with its prefix length.
     let bare = wanted.split('/').next().unwrap_or(wanted);
-    if let Some(route) = routes.iter().find(|route| {
-        route
-            .ipv4
-            .as_deref()
-            .is_some_and(|cidr| cidr.split('/').next() == Some(bare))
-    }) {
+    let matches: Vec<_> = routes
+        .iter()
+        .filter(|route| {
+            route
+                .ipv4
+                .as_deref()
+                .is_some_and(|cidr| cidr.split('/').next() == Some(bare))
+        })
+        .collect();
+    if let Some(route) = pick_unique(matches, wanted)? {
         return Ok(route);
     }
 
-    if let Some(route) = routes
+    let matches: Vec<_> = routes
         .iter()
-        .find(|route| route.hostname.eq_ignore_ascii_case(wanted))
-    {
+        .filter(|route| route.hostname.eq_ignore_ascii_case(wanted))
+        .collect();
+    if let Some(route) = pick_unique(matches, wanted)? {
         return Ok(route);
     }
 
     anyhow::bail!("no peer matches {wanted:?}{}", known_peers(routes))
+}
+
+/// Returns the only match, or reports the instances when several instances
+/// claim the same name/address instead of silently tracing the first one.
+/// Several instances that omit `hostname` share the machine's default name, so
+/// this is a normal multi-instance situation, not a corrupted table.
+fn pick_unique<'a>(
+    matches: Vec<&'a projection::RouteEntry>,
+    wanted: &str,
+) -> anyhow::Result<Option<&'a projection::RouteEntry>> {
+    match matches.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only)),
+        _ => {
+            let mut instances: Vec<&str> = matches
+                .iter()
+                .map(|route| route.instance.as_str())
+                .collect();
+            instances.sort_unstable();
+            instances.dedup();
+            anyhow::bail!(
+                "target {wanted:?} matches more than one instance ({}); use the peer id or give \
+                 each instance a distinct hostname",
+                instances.join(", ")
+            )
+        }
+    }
 }
 
 /// Lists a few reachable names to help a typo fix itself.
@@ -597,6 +633,23 @@ mod tests {
         assert_eq!(resolve(&routes, "10.144.199.3/24").unwrap().peer_id, 3);
         assert_eq!(resolve(&routes, "LEAF-C").unwrap().peer_id, 3);
         assert_eq!(resolve(&routes, " 3 ").unwrap().peer_id, 3);
+    }
+
+    #[test]
+    fn a_target_claimed_by_two_instances_is_an_error_not_a_guess() {
+        let mut other = route(7, 1, 1, "hub", "10.144.144.7/24");
+        other.instance = "node-b".to_owned();
+        let mut routes = relayed();
+        routes.push(other);
+
+        // A hostname present in two instances is ambiguous.
+        let error = resolve(&routes, "hub").unwrap_err().to_string();
+        assert!(error.contains("more than one instance"), "{error}");
+        assert!(error.contains("node-a"), "{error}");
+        assert!(error.contains("node-b"), "{error}");
+
+        // A peer id that exists only once still resolves normally.
+        assert_eq!(resolve(&routes, "3").unwrap().peer_id, 3);
     }
 
     #[test]

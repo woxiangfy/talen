@@ -9,7 +9,10 @@ use std::{path::Path, time::Duration};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use talen_native::{
-    common::config::{ConfigFileControl, TomlConfig, load_toml_config_from_path},
+    common::{
+        config::{ConfigFileControl, TomlConfigLoader},
+        entry::{self, EntryMode, LogOverrides},
+    },
     instance::factory::NativeInstanceManager,
 };
 
@@ -27,6 +30,12 @@ pub(crate) struct ConfigPatch {
 
 #[derive(Serialize)]
 pub(crate) struct ConfigView {
+    /// `"single"` or `"manifest"`; manifest mode is read-only here.
+    mode: &'static str,
+    editable: bool,
+    /// Raw `instance` entries in manifest mode, empty in single mode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    instances: Vec<String>,
     network_name: Option<String>,
     ipv4: Option<String>,
     listeners: Vec<String>,
@@ -38,6 +47,22 @@ pub(crate) struct ConfigView {
 pub(crate) fn read_config_view(path: &Path) -> anyhow::Result<ConfigView> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
+    let parsed = entry::parse_entry(&text, &path.display().to_string())?;
+    if parsed.mode() == EntryMode::Manifest {
+        // A manifest has no network fields to edit here; do not invent empty
+        // ones — report the mode and the instance list for display only.
+        return Ok(ConfigView {
+            mode: "manifest",
+            editable: false,
+            instances: parsed.manifest_instances().unwrap_or_default().to_vec(),
+            network_name: None,
+            ipv4: None,
+            listeners: Vec::new(),
+            hostname: None,
+            mtu: None,
+            has_secret: false,
+        });
+    }
     let root: toml::Value = toml::from_str(&text).context("config is not valid TOML")?;
     let table = root.as_table();
     let identity = table
@@ -45,6 +70,9 @@ pub(crate) fn read_config_view(path: &Path) -> anyhow::Result<ConfigView> {
         .and_then(|value| value.as_table());
 
     Ok(ConfigView {
+        mode: "single",
+        editable: true,
+        instances: Vec::new(),
         network_name: identity
             .and_then(|t| t.get("network_name"))
             .and_then(|value| value.as_str())
@@ -78,6 +106,20 @@ pub(crate) fn read_config_view(path: &Path) -> anyhow::Result<ConfigView> {
             .and_then(|value| value.as_integer())
             .map(|value| value as u32),
     })
+}
+
+/// Rejects manifest-mode writes before any file is touched: the management
+/// page only edits a single-instance config.
+fn ensure_single_mode(path: &Path, text: &str) -> anyhow::Result<()> {
+    let parsed = entry::parse_entry(text, &path.display().to_string())?;
+    if parsed.mode() == EntryMode::Manifest {
+        anyhow::bail!(
+            "multi-instance mode: {} only holds the instance list and logging; the management \
+             page is read-only here — edit config.toml and the instance files directly",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Applies a patch to a parsed TOML document without touching the filesystem.
@@ -195,6 +237,8 @@ pub(crate) async fn apply_config(
 
     let previous = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
+    // Multi-instance configs are read-only in the management page.
+    ensure_single_mode(path, &previous)?;
     let mut root: toml::Value = toml::from_str(&previous).context("config is not valid TOML")?;
     let original = root.clone();
     apply_patch(&mut root, patch)?;
@@ -203,7 +247,13 @@ pub(crate) async fn apply_config(
     }
 
     let new_text = toml::to_string_pretty(&root).context("failed to serialize config")?;
-    TomlConfig::new_from_str(&new_text).context("edited config failed validation")?;
+    TomlConfigLoader::new_from_str(&new_text).context("edited config failed validation")?;
+    // The logging sections survived the edit unchanged in shape; validate them
+    // with the same parser the node uses at startup before replacing the file.
+    let edited = entry::parse_entry(&new_text, &path.display().to_string())
+        .context("edited config failed logging validation")?;
+    entry::resolve_log_options(&edited, path, entry::DEFAULT_PIPE, &LogOverrides::default())
+        .context("edited config failed logging validation")?;
     fsutil::write_atomic(path, new_text.as_bytes(), false)?;
 
     match restart_instances(manager, path).await {
@@ -237,12 +287,16 @@ async fn restore_previous(
 
 /// How long a restart may take before it is treated as failed.
 const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(15);
-const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 async fn restart_instances(manager: &NativeInstanceManager, path: &Path) -> anyhow::Result<()> {
+    // Restarting the single instance (delete every instance, start one) is
+    // only valid in single-instance mode.
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    ensure_single_mode(path, &text)?;
     // Load before deleting: an unreadable configuration must not leave the
     // process without any instance.
-    let config = load_toml_config_from_path(&path.to_path_buf())?;
+    let config = TomlConfigLoader::new_from_str_with_source(&path.display().to_string(), &text)?;
     let ids = manager.instance_ids();
     manager.delete_network_instances(ids).await?;
     let instance_id = manager.run_network_instance(config, ConfigFileControl::STATIC_CONFIG)?;
@@ -250,24 +304,7 @@ async fn restart_instances(manager: &NativeInstanceManager, path: &Path) -> anyh
     // `run_network_instance` starts the instance on the runtime and returns
     // before startup completes. Observe the new instance so a failed start
     // still takes the rollback path instead of reporting success.
-    let deadline = tokio::time::Instant::now() + RESTART_READY_TIMEOUT;
-    loop {
-        let Some(instance) = manager.instance(instance_id) else {
-            anyhow::bail!("restarted instance disappeared before becoming ready");
-        };
-        if instance.is_ready() {
-            return Ok(());
-        }
-        if let Some(error) = instance.latest_error() {
-            anyhow::bail!("restarted instance failed to start: {error}");
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "restarted instance did not become ready within {}s",
-            RESTART_READY_TIMEOUT.as_secs()
-        );
-        tokio::time::sleep(RESTART_POLL_INTERVAL).await;
-    }
+    crate::run::wait_until_ready(manager, &[instance_id], RESTART_READY_TIMEOUT).await
 }
 
 #[cfg(test)]
@@ -389,6 +426,72 @@ mtu = 1380
         )
         .unwrap();
         assert_eq!(root, before);
+    }
+
+    #[test]
+    fn manifest_mode_rejects_edits_but_single_mode_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(ensure_single_mode(&path, "instance = [\"a.toml\"]\n").is_err());
+        assert!(ensure_single_mode(
+            &path,
+            "instance_name = \"office\"\n[file_logger]\nlevel = \"info\"\n"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn config_view_reports_manifest_as_read_only_with_instance_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "instance = [\"a.toml\", \"b.toml\"]\n").unwrap();
+        let view = read_config_view(&path).unwrap();
+        assert_eq!(view.mode, "manifest");
+        assert!(!view.editable);
+        assert_eq!(view.instances, ["a.toml", "b.toml"]);
+        assert!(view.network_name.is_none());
+        assert!(view.listeners.is_empty());
+
+        std::fs::write(
+            &path,
+            "network_identity = { network_name = \"office\" }\nipv4 = \"10.144.144.1/24\"\n[file_logger]\nlevel = \"warn\"\n",
+        )
+        .unwrap();
+        let view = read_config_view(&path).unwrap();
+        assert_eq!(view.mode, "single");
+        assert!(view.editable);
+        assert!(view.instances.is_empty());
+        assert_eq!(view.network_name.as_deref(), Some("office"));
+    }
+
+    #[test]
+    fn patching_keeps_logging_sections_intact() {
+        let mut root: toml::Value = toml::from_str(
+            "ipv4 = \"10.144.144.1/24\"\n[console_logger]\nlevel = \"warn\"\n[file_logger]\nlevel = \"debug\"\ndir = \"logs\"\ncount = 3\n",
+        )
+        .unwrap();
+        apply_patch(
+            &mut root,
+            ConfigPatch {
+                hostname: Some("renamed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rendered = toml::to_string_pretty(&root).unwrap();
+        let reparsed = entry::parse_entry(&rendered, "edited.toml").unwrap();
+        let resolved = entry::resolve_log_options(
+            &reparsed,
+            Path::new("dir/config.toml"),
+            entry::DEFAULT_PIPE,
+            &LogOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved.console, Some(log::LevelFilter::Warn));
+        assert_eq!(resolved.file, log::LevelFilter::Debug);
+        assert_eq!(resolved.dir, Path::new("dir").join("logs"));
+        assert_eq!(resolved.count, 3);
+        assert!(rendered.contains("hostname = \"renamed\""));
     }
 
     #[test]

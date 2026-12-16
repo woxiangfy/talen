@@ -88,7 +88,7 @@
       document.getElementById('instances').innerHTML = snap.instances.map((i) => `
         <tr>
           <td>${esc(i.instance_name)}<br><span class="muted">${esc(i.instance_id)}</span></td>
-          <td class="${i.running ? 'ok' : 'idle'}">${i.running ? '运行中' : '未就绪'}</td>
+          <td class="${i.running ? 'ok' : 'idle'}">${i.running ? '运行中' : '未就绪'}${i.error ? '<br><span class="muted">' + esc(i.error) + '</span>' : ''}</td>
           <td>${esc(i.ipv4 || '-')}</td>
           <td>${i.peer_count}</td>
           <td>${(i.listeners && i.listeners.length) ? i.listeners.map(esc).join('<br>') : '-'}</td>
@@ -145,9 +145,23 @@
       }
     }
 
+    let configEditable = true;
+
     async function loadConfig() {
       try {
         const cfg = await getJSON('/api/config');
+        const form = document.getElementById('configForm');
+        if (cfg.editable === false) {
+          // Manifest multi-instance mode: read-only here, edit the files directly.
+          configEditable = false;
+          form.querySelectorAll('input, button').forEach((el) => { el.disabled = true; });
+          const list = (cfg.instances || []).join(', ');
+          document.getElementById('cfgStatus').textContent =
+            '多实例模式：配置页只读，请直接编辑 config.toml 与实例文件' + (list ? '（实例：' + list + '）' : '');
+          return;
+        }
+        configEditable = true;
+        form.querySelectorAll('input, button').forEach((el) => { el.disabled = false; });
         document.getElementById('cfgNetworkName').value = cfg.network_name || '';
         document.getElementById('cfgIpv4').value = cfg.ipv4 || '';
         document.getElementById('cfgListeners').value = (cfg.listeners || []).join(', ');
@@ -162,6 +176,7 @@
     document.getElementById('configForm').addEventListener('submit', async (event) => {
       event.preventDefault();
       const status = document.getElementById('cfgStatus');
+      if (!configEditable) return;
       const button = event.target.querySelector('button');
       const patch = {
         network_name: document.getElementById('cfgNetworkName').value.trim(),

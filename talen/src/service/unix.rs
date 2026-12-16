@@ -14,12 +14,19 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 
+use talen_native::common::entry::ResolvedLogOptions;
+
 use crate::{Variant, cli::RunOptions, service::StartType};
 
 /// Where systemd looks for administrator-provided units.
 const UNIT_DIR: &str = "/etc/systemd/system";
 
-pub(crate) fn install(variant: Variant, options: &RunOptions, start_type: StartType) -> Result<()> {
+pub(crate) fn install(
+    variant: Variant,
+    options: &RunOptions,
+    log: &ResolvedLogOptions,
+    start_type: StartType,
+) -> Result<()> {
     let name = unit_name(variant);
     let unit_path = unit_path(variant);
     let unit = render_unit(variant, options)?;
@@ -59,7 +66,7 @@ pub(crate) fn install(variant: Variant, options: &RunOptions, start_type: StartT
 
     println!("start type: {}", start_type.label());
     println!("configuration: {}", options.config.display());
-    println!("log directory: {}", options.log.dir.display());
+    println!("log directory: {}", log.dir.display());
     println!("next: systemctl start {name}");
     Ok(())
 }

@@ -42,6 +42,9 @@ fn print_summary(snapshot: &StatusSnapshot) {
                 instance.listeners.join(",")
             }
         );
+        if let Some(error) = &instance.error {
+            println!("  error: {error}");
+        }
     }
 }
 

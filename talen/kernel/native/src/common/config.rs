@@ -16,8 +16,6 @@ pub use talen_core::config::toml::*;
 
 #[cfg(feature = "management")]
 use crate::common::env_parser;
-#[cfg(feature = "logging")]
-use crate::common::log;
 use crate::tunnel::IpScheme;
 
 #[cfg(feature = "management")]
@@ -43,24 +41,29 @@ pub fn load_toml_config_from_str_with_source(
     source_name: &str,
     config_str: &str,
 ) -> Result<TomlConfigLoader, anyhow::Error> {
-    let config = TomlConfigLoader::new_from_str_with_source(source_name, config_str)?;
-    #[cfg(feature = "logging")]
-    {
-        let ignored_sections = ignored_logging_sections(config_str);
-        if !ignored_sections.is_empty() {
-            log::warn!(
-                config_source = source_name,
-                ?ignored_sections,
-                "Logging configuration in TOML is ignored because logging is process-wide. \
-                 Use command-line options (e.g. --console-log-level, --file-log-level, --file-log-dir) \
-                 or ET_* logging environment variables instead."
-            );
-        }
-    }
-    Ok(config)
+    TomlConfigLoader::new_from_str_with_source(source_name, config_str)
 }
 
-#[cfg(any(feature = "logging", test))]
+/// Warns when a config file that easytier-core loads still carries
+/// `[console_logger]` / `[file_logger]` sections. Those sections are ignored by
+/// the kernel CLI (logging there is process-wide and driven by CLI/env); the
+/// Talen product reads them through its own entry parser instead, so this
+/// warning is only emitted from easytier-core's load sites.
+#[cfg(feature = "management")]
+pub(crate) fn warn_ignored_logging_sections(source_name: &str, config_str: &str) {
+    let ignored_sections = ignored_logging_sections(config_str);
+    if !ignored_sections.is_empty() {
+        crate::common::log::warn!(
+            config_source = source_name,
+            ?ignored_sections,
+            "Logging configuration in TOML is ignored because logging is process-wide. \
+             Use command-line options (e.g. --console-log-level, --file-log-level, --file-log-dir) \
+             or ET_* logging environment variables instead."
+        );
+    }
+}
+
+#[cfg(any(feature = "management", test))]
 fn ignored_logging_sections(config_str: &str) -> Vec<&'static str> {
     let Ok(config) = toml::from_str::<toml::Table>(config_str) else {
         return Vec::new();

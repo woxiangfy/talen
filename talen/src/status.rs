@@ -37,6 +37,10 @@ pub struct InstanceStatus {
     #[serde(default)]
     pub direct_peer_count: usize,
     pub listeners: Vec<String>,
+    /// Why the instance is not running, when the kernel reported one. Absent
+    /// from older exports; omitted when there is nothing to report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Read-only snapshot of the whole process.
@@ -86,6 +90,7 @@ pub async fn collect_status(manager: &NativeInstanceManager) -> StatusSnapshot {
             peer_count,
             direct_peer_count,
             listeners: node.listeners.iter().map(ToString::to_string).collect(),
+            error: instance.latest_error(),
         });
     }
     StatusSnapshot {
@@ -151,6 +156,7 @@ mod tests {
                 peer_count: 2,
                 direct_peer_count: 1,
                 listeners: vec!["tcp://0.0.0.0:11010".to_owned()],
+                error: None,
             }],
         };
         let text = serde_json::to_string(&snapshot).unwrap();
@@ -169,5 +175,34 @@ mod tests {
         assert_eq!(parsed.instances[0].direct_peer_count, 0);
         // A snapshot written before the local peer id was recorded still loads.
         assert_eq!(parsed.instances[0].peer_id, 0);
+        assert_eq!(parsed.instances[0].error, None);
+    }
+
+    #[test]
+    fn failed_instance_error_round_trips_and_is_omitted_when_absent() {
+        let failed = InstanceStatus {
+            instance_id: "id".to_owned(),
+            instance_name: "node-b".to_owned(),
+            peer_id: 1,
+            hostname: "node-b".to_owned(),
+            running: false,
+            ipv4: None,
+            peer_count: 0,
+            direct_peer_count: 0,
+            listeners: Vec::new(),
+            error: Some("listener bound failed".to_owned()),
+        };
+        let text = serde_json::to_string(&failed).unwrap();
+        assert!(text.contains(r#""error":"listener bound failed""#), "{text}");
+        let parsed: InstanceStatus = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.error.as_deref(), Some("listener bound failed"));
+
+        let healthy = InstanceStatus {
+            error: None,
+            running: true,
+            ..failed
+        };
+        let text = serde_json::to_string(&healthy).unwrap();
+        assert!(!text.contains("error"), "{text}");
     }
 }

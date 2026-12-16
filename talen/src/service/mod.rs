@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use talen_native::common::entry::validate_entry_file;
+
 use crate::{
     Variant,
     cli::{RunOptions, ServiceAction, ServiceCommand},
@@ -95,20 +97,33 @@ pub(crate) fn definition_args(
         args.push(absolute(base_dir, &options.ui_token_file));
     }
 
+    // Only explicitly passed logging flags are frozen into the definition;
+    // everything else stays decided by the entry config.toml, so a later
+    // `service restart` picks up edited logging settings.
     if let Some(console) = options.log.console {
         args.push("--log-level".to_owned());
         args.push(console.as_str().to_ascii_lowercase());
     }
-    args.push("--log-file-level".to_owned());
-    args.push(options.log.file.as_str().to_ascii_lowercase());
-    args.push("--log-dir".to_owned());
-    args.push(absolute(base_dir, &options.log.dir));
-    args.push("--log-file".to_owned());
-    args.push(options.log.file_name.clone());
-    args.push("--log-size-mb".to_owned());
-    args.push(options.log.size_mb.to_string());
-    args.push("--log-count".to_owned());
-    args.push(options.log.count.to_string());
+    if let Some(file) = options.log.file {
+        args.push("--log-file-level".to_owned());
+        args.push(file.as_str().to_ascii_lowercase());
+    }
+    if let Some(dir) = &options.log.dir {
+        args.push("--log-dir".to_owned());
+        args.push(absolute(base_dir, dir));
+    }
+    if let Some(file) = &options.log.file_name {
+        args.push("--log-file".to_owned());
+        args.push(file.clone());
+    }
+    if let Some(size_mb) = options.log.size_mb {
+        args.push("--log-size-mb".to_owned());
+        args.push(size_mb.to_string());
+    }
+    if let Some(count) = options.log.count {
+        args.push("--log-count".to_owned());
+        args.push(count.to_string());
+    }
 
     args
 }
@@ -129,15 +144,18 @@ pub fn dispatch(variant: Variant, command: ServiceCommand) -> Result<()> {
             let install = install.context("service install is missing its node options")?;
             // Refuse before touching the service manager: a definition whose
             // configuration does not load would only crash-loop, and the SCM
-            // recovery actions would give up after a few attempts.
-            talen_native::common::config::load_toml_config_from_path(&install.run.config)
-                .with_context(|| {
-                    format!(
-                        "refusing to install the service: configuration {} does not load",
-                        install.run.config.display()
-                    )
-                })?;
-            platform::install(variant, &install.run, install.start_type)
+            // recovery actions would give up after a few attempts. The check is
+            // the same full validation the node runs at startup: entry parse,
+            // logging sections, manifest expansion and every instance config.
+            let validated =
+                validate_entry_file(&install.run.config, &install.run.pipe, &install.run.log)
+                    .with_context(|| {
+                        format!(
+                            "refusing to install the service: configuration {} does not load",
+                            install.run.config.display()
+                        )
+                    })?;
+            platform::install(variant, &install.run, &validated.log, install.start_type)
         }
         ServiceAction::Uninstall => platform::uninstall(variant),
         ServiceAction::Start => platform::start(variant),
@@ -162,7 +180,7 @@ pub async fn run_node(variant: Variant, options: RunOptions) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::LogOptions;
+    use crate::cli::LogOverrides;
 
     fn run_options(state_file: Option<PathBuf>) -> RunOptions {
         RunOptions {
@@ -170,15 +188,19 @@ mod tests {
             pipe: "node-a".to_owned(),
             state_file,
             ui_token_file: PathBuf::from("talen.ui.token"),
-            log: LogOptions {
-                console: Some(log::LevelFilter::Info),
-                file: log::LevelFilter::Info,
-                dir: PathBuf::from("logs"),
-                file_name: "talen-node-a.log".to_owned(),
-                size_mb: 100,
-                count: 10,
-            },
+            log: LogOverrides::default(),
             run_as_service: false,
+        }
+    }
+
+    fn explicit_log_options() -> LogOverrides {
+        LogOverrides {
+            console: Some(log::LevelFilter::Info),
+            file: Some(log::LevelFilter::Info),
+            dir: Some(PathBuf::from("logs")),
+            file_name: Some("talen-node-a.log".to_owned()),
+            size_mb: Some(100),
+            count: Some(10),
         }
     }
 
@@ -218,9 +240,24 @@ mod tests {
     }
 
     #[test]
-    fn definition_keeps_the_logging_options() {
+    fn definition_does_not_freeze_default_logging_options() {
+        // Without explicit --log-* flags the definition must leave logging to
+        // config.toml; otherwise a later `service restart` could never pick up
+        // an edited logging section.
         let base = Path::new("/opt/talen");
         let args = definition_args(Variant::Mini, &run_options(None), base);
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--log-")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn definition_keeps_explicit_logging_options() {
+        let base = Path::new("/opt/talen");
+        let mut options = run_options(None);
+        options.log = explicit_log_options();
+        let args = definition_args(Variant::Mini, &options, base);
         assert_eq!(value(&args, "--log-level"), "info");
         assert_eq!(value(&args, "--log-file-level"), "info");
         assert_eq!(
@@ -271,12 +308,7 @@ mod tests {
                 assert_eq!(parsed.pipe, "node-a");
                 assert_eq!(parsed.state_file, Some(base.join("state.json")));
                 assert_eq!(parsed.ui_token_file, base.join("talen.ui.token"));
-                assert_eq!(parsed.log.dir, base.join("logs"));
-                assert_eq!(parsed.log.file_name, "talen-node-a.log");
-                assert_eq!(parsed.log.console, Some(log::LevelFilter::Info));
-                assert_eq!(parsed.log.file, log::LevelFilter::Info);
-                assert_eq!(parsed.log.size_mb, 100);
-                assert_eq!(parsed.log.count, 10);
+                assert_eq!(parsed.log, LogOverrides::default());
                 assert!(!parsed.run_as_service);
             }
             other => panic!("expected a run command, got {other:?}"),
