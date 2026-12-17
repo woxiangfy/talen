@@ -2773,13 +2773,10 @@ impl PeerOutboundPacketRouter {
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv6()
-            .map(|x| x.network_length())
-            .unwrap_or(64);
-        let ipv6_inet = cidr::Ipv6Inet::new(*ipv6_addr, network_length).unwrap();
-        ipv6_addr.is_multicast() || *ipv6_addr == ipv6_inet.last_address()
+        ipv6_addr.is_multicast()
+            || self.context.ipv6().is_some_and(|local| {
+                local.network_length() < 127 && *ipv6_addr == local.last_address()
+            })
     }
 
     fn select_ipv4_broadcast_peers<'a>(
@@ -2836,6 +2833,9 @@ impl PeerOutboundPacketRouter {
     }
 
     pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
+        if !self.context.flags().enable_ipv6 {
+            return (Vec::new(), false);
+        }
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
@@ -3742,7 +3742,9 @@ mod tests {
         config::{CoreConfig, IpPrefix, NetworkIdentity, NodeConfig, ProxyNetworkConfig},
         host::packet::{HostPacketSender, host_packet_channel},
         peers::context::{PeerContext, PeerEvent},
+        peers::route::{RouteInterfaceBox, RoutePeerIdentity},
         proto::common::{PeerFeatureFlag, StunInfo},
+        proto::peer_rpc::RoutePeerInfo,
     };
 
     impl PeerManagerCore {
@@ -4216,11 +4218,13 @@ mod tests {
                 runtime.core.routes.ipv6 = Some(IpPrefix::new(address, 64).unwrap());
             }
             let (sender, receiver) = host_packet_channel();
-            let peer = PeerManagerCore::new_portable_for_test(
-                PortablePeerManagerConfig::new(runtime),
-                sender,
-            )
-            .unwrap();
+            let mut config = PortablePeerManagerConfig::new(runtime);
+            if address.is_ipv6() {
+                // Portable fixtures bypass TOML flag resolution; match the
+                // production default of enable_ipv6 = true.
+                config.snapshot.flags.enable_ipv6 = true;
+            }
+            let peer = PeerManagerCore::new_portable_for_test(config, sender).unwrap();
             peer.run().await.unwrap();
             peers.push(peer);
             receivers.push(receiver);
@@ -4628,6 +4632,101 @@ mod tests {
                 "prefix {prefix:?}, destination {dst}",
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ipv6_broadcast_uses_local_subnet() {
+        for (prefix, dst, expected) in [
+            (Some(64), "fd00:1::ffff:ffff:ffff:ffff", true),
+            (Some(64), "fd00:2::ffff:ffff:ffff:ffff", false),
+            (Some(127), "fd00:1::1", false),
+            (Some(128), "fd00:1::1", false),
+            (None, "fd00:1::ffff:ffff:ffff:ffff", false),
+            (None, "ff02::1", true),
+        ] {
+            let mut runtime = portable_runtime_config("portable-net");
+            runtime.core.routes.ipv6 =
+                prefix.map(|len| IpPrefix::new("fd00:1::1".parse().unwrap(), len).unwrap());
+            let core = build_portable_for_test(runtime).unwrap();
+            assert_eq!(
+                core.outbound_packet_router
+                    .is_all_peers_broadcast_ipv6(&dst.parse().unwrap()),
+                expected,
+                "prefix {prefix:?}, destination {dst}",
+            );
+        }
+    }
+
+    struct Ipv6BroadcastRoute;
+
+    #[async_trait::async_trait]
+    impl Route for Ipv6BroadcastRoute {
+        async fn open(&self, _interface: RouteInterfaceBox) -> Result<u8, ()> {
+            Ok(0)
+        }
+
+        async fn close(&self) {}
+
+        async fn get_next_hop(&self, _peer_id: PeerId) -> Option<PeerId> {
+            None
+        }
+
+        async fn list_routes(&self) -> Vec<CoreRoute> {
+            vec![CoreRoute {
+                peer_id: 2,
+                ..Default::default()
+            }]
+        }
+
+        async fn list_proxy_cidrs(&self) -> std::collections::BTreeSet<cidr::Ipv4Cidr> {
+            std::collections::BTreeSet::new()
+        }
+
+        async fn list_proxy_cidrs_v6(&self) -> std::collections::BTreeSet<cidr::Ipv6Cidr> {
+            std::collections::BTreeSet::new()
+        }
+
+        async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+            None
+        }
+
+        async fn get_peer_identity(&self, _peer_id: PeerId) -> Option<RoutePeerIdentity> {
+            None
+        }
+
+        async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
+            quanta::Instant::now()
+        }
+
+        fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+            Arc::new(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_routing_respects_enable_ipv6_flag() {
+        let mut runtime = portable_runtime_config("portable-net");
+        runtime.core.routes.ipv6 = Some(IpPrefix::new("fd00:1::1".parse().unwrap(), 64).unwrap());
+        let mut enabled_config = PortablePeerManagerConfig::new(runtime);
+        enabled_config.snapshot.flags.enable_ipv6 = true;
+        let enabled = build_portable_config_for_test(enabled_config).unwrap();
+        enabled.peers.add_route(Arc::new(Ipv6BroadcastRoute)).await;
+        assert_eq!(
+            enabled
+                .get_msg_dst_peer_ipv6(&"fd00:1::ffff:ffff:ffff:ffff".parse().unwrap())
+                .await,
+            (vec![2], false)
+        );
+
+        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
+        config.snapshot.flags.enable_ipv6 = false;
+        let disabled = build_portable_config_for_test(config).unwrap();
+        disabled.peers.add_route(Arc::new(Ipv6BroadcastRoute)).await;
+        let (peers, is_exit) = disabled
+            .get_msg_dst_peer_ipv6(&"ff02::1".parse().unwrap())
+            .await;
+        assert!(peers.is_empty());
+        assert!(!is_exit);
     }
 
     #[tokio::test]
