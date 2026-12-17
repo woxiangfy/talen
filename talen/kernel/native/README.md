@@ -5,7 +5,7 @@ and socket backends, protocol engines, and configuration persistence.
 
 - Not an application entry point. The `easytier-core` / `easytier-cli` binaries
   declared in this crate are upstream tooling and are not built by the product.
-- Consumed by `talen` under the `easytier` import name (`[lib] name`).
+- Consumed by `talen` under the `talen_native` import name (`[lib] name`).
 - Provenance: derived from EasyTier 2.7.1 (LGPL-3.0). Authors and licences are
   retained; there is no upstream remote.
 - Policy, ownership, and change log: [`../README.md`](../README.md).

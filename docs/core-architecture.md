@@ -63,14 +63,17 @@ Conversely, core must not absorb an OS mechanism or a protocol engine whose
 dependencies cannot satisfy the core target contract.
 
 `talen` is the product composition root of this repository's distribution. It
-sits above `talen-native` and uses only its public native surface: it loads
-one TOML configuration, creates the native instance manager, answers read-only
-snapshots on a local IPC endpoint (`status` / `peers` / `routes` / `trace`), and, in the
-`full` variant, serves an embedded static page over a loopback HTTP listener. It
-owns no protocol, routing, packet, or platform implementation and must not
-become a second owner of peer, route, instance, or connectivity state.
-`talen-native` remains the native composition root for upstream binaries; `talen` is
-a thin product layer that packages the same kernel.
+sits above `talen-native` and uses only its public native surface: it reads one
+entry `config.toml` (a single-instance network config or a manifest of instance
+files, parsed by native `common::entry` together with process-level logging),
+creates the native instance manager, starts every configured instance behind
+one readiness gate, answers read-only snapshots on a local IPC endpoint
+(`status` / `peers` / `routes` / `trace`), and, in the `full` variant, serves
+an embedded static page over a loopback HTTP listener. It owns no protocol,
+routing, packet, or platform implementation and must not become a second owner
+of peer, route, instance, or connectivity state. `talen-native` remains the
+native composition root for upstream binaries; `talen` is a thin product layer
+that packages the same kernel.
 
 `trace` splits into two answers with different owners. The **path** is rebuilt by
 the product layer from `CoreInstance::global_peer_map_snapshot()`, the peer
@@ -606,6 +609,16 @@ instance ID and complete error chain, including the listener URL for bind
 failures. When all instances stop, the CLI's failure summary retains each failed
 instance's ID and saved error. Explicit console levels and `RUST_LOG` directives
 still control which records are emitted.
+
+The product resolves process-level logging from the entry `config.toml`
+(`[console_logger]` / `[file_logger]`): native `common::entry` parses those
+sections strictly and merges them field by field with CLI overrides
+(`--log-*` > config file > built-in default). The product installs the
+logger before expanding manifest instances, so failures after that point
+(including an invalid instance file) reach the rolling log in service mode.
+The kernel `easytier-core` CLI does not consume those sections; its own load
+sites call `warn_ignored_logging_sections` so an operator expecting them to
+take effect is not silently misled.
 
 Contrib applications and platform integrations may have independent logging
 requirements and are not implicitly wired to the native process logger.

@@ -102,8 +102,9 @@ pub(crate) struct ProbeReply {
 
 /// Sends one probe through one instance.
 ///
-/// A node normally runs a single instance, so `instance` is only needed to
-/// disambiguate; when it is omitted the first running instance is used.
+/// `instance` selects which instance probes the peer; `trace` always passes the
+/// instance that owns the route target. Omitting it probes the first running
+/// instance, which is enough for a single-instance node.
 async fn probe(
     manager: &NativeInstanceManager,
     peer_id: u32,

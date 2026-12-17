@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | 架构评审稿（实现核对至 2026-12-12） |
+| 文档状态 | 架构评审稿（实现核对至 2026-12-12；2026-12-17 补记入口配置双模式） |
 | 日期 | 2026-12-12 |
 | 分析基线 | EasyTier 2.7.1（本仓库 vendored 基线） |
 | 目标产物 | Windows / Linux 单文件可执行程序，两个变体：full（内置本地管理界面）与 mini（无界面，仅基础状态） |
@@ -241,7 +241,7 @@ E1 的实际范围不是一处 cfg：需要把 `credential_manager` 模块移出
 | 实例 | 实例名 / ID、运行状态、本机地址、在线节点数、监听地址 |
 | 节点 | 每个 peer 的连接、直连标记、延迟、丢包、收发字节 |
 | 路由 | 节点、主机名、地址、下一跳、开销、路径延迟、代理网段 |
-| 配置 | 网络名、密钥、本机地址、监听、主机名、MTU 表单；提交后校验、写回并重启实例 |
+| 配置 | 网络名、密钥、本机地址、监听、主机名、MTU 表单；提交后校验、写回并重启实例（manifest 多实例模式下该区只读，仅展示实例清单） |
 
 页面只做“展示 + 提交动作”，不承载协议判断；所有校验以产品层为准。图表、多语言、主题，以及 ACL / 网关 / 日志页面不在当前实现内。
 
@@ -385,7 +385,7 @@ feature 差异需要单独验证：对端启用 zstd / lzo / QUIC / KCP / IPv6 �
 
 每阶段结束时再确定该阶段的接口、字段与文件结构；不进本方案，避免过早固化。
 
-当前状态（2026-12-13）：P0、P1 已完成；P1 含按需查询通道（`status` / `peers` / `routes` / `trace`）与日志落盘。P2 已完成配置写入（校验 → 原子写回 → 重启，失败回滚上一次配置与实例）。P3 未完成：驱动随包已由 `release` 流程提供（zip 内含 `wintun.dll`），仍需完成的是内嵌释放与便携模式开关（服务注册已提供：`service install`，Windows 走 SCM、Linux 走 systemd）；Linux musl 产物由 CI 构建、未在本机验证。P2 的写面范围与是否引入热更新待定，见 §10.1。
+当前状态（2026-12-17）：P0、P1 已完成；P1 含按需查询通道（`status` / `peers` / `routes` / `trace`）与日志落盘。P2 已完成配置写入（校验 → 原子写回 → 重启，失败回滚上一次配置与实例）；2026-12-16 起入口 `config.toml` 支持单实例 / manifest 多实例双模式，日志段（`[console_logger]` / `[file_logger]`）收归入口并进程级生效（见 §11.4 第 13 条），manifest 模式下管理页配置区只读。P3 未完成：驱动随包已由 `release` 流程提供（zip 内含 `wintun.dll`），仍需完成的是内嵌释放与便携模式开关（服务注册已提供：`service install`，Windows 走 SCM、Linux 走 systemd）；Linux musl 产物由 CI 构建、未在本机验证。P2 的写面范围与是否引入热更新待定，见 §10.1。
 
 ### 10.1 待定：P2 写通道的范围与热更新
 
@@ -480,6 +480,7 @@ easytier-windows-x86_64/
 | 10 | mini 状态通道 | 无界面、无监听端口；本地 IPC 按需查询 `status` / `peers` / `routes` / `trace`，空闲不写盘 |
 | 11 | 默认 STUN 服务器 | 不内置任何服务器，开箱不打洞；需显式配 `stun_servers` / `tcp_stun_servers`（≥2 个可解析地址）才启用 NAT 判定与打洞 |
 | 12 | 上游品牌残留 | 用户可见文本、日志、默认文件名、UA、防火墙组名一律改 talen；协议契约（`easytier.flag`、`et.net.`、TUN GUID、`easytier_version` 字段）与 LGPL 署名保留。清单见 `docs/upstream-residue.md` |
+| 13 | 入口配置双模式与日志归属 | 入口恒为 `config.toml`：顶层无 `instance` 键为单实例网络配置，有 `instance` 键为 manifest 多实例；`[console_logger]`/`[file_logger]` 只从入口读取、进程级生效，按字段优先级 CLI 显式 > 配置文件 > 默认；manifest 模式下管理页配置区只读。详见 `docs/logging-config-plan.md` |
 
 ### 11.5 P0–P2 实测（Windows x86_64）
 
