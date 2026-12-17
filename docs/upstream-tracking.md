@@ -8,9 +8,9 @@
 | 我们的基线 | 上游 main 快照 `d6a1b6d`（2026-12-05）；版本号仍为 2.7.1（派生自 EasyTier 2.7.1 系列，源码包含 v2.7.1 tag 之后到 `d6a1b6d` 的提交） |
 | 上次检查窗口 | 已连续覆盖 `d6a1b6d..f7d6fc8`：12-10～12-12 补查 12 个 + 12-13～12-15 8 个，共 20 个提交 |
 | 检查覆盖到的上游提交 | `f7d6fc8`（2026-12-15，`perf(tunnel): grow framed read buffers on demand (#2990)`） |
-| 上次检查时间 | 2026-12-16 04:41 +08:00（含 12-10～12-12 历史补查） |
+| 上次检查时间 | 2026-12-17 20:40 +08:00（复查 main 仍为 `f7d6fc8`，无新合并提交；开放 PR 见 §3.2） |
 | **下次起点** | **`f7d6fc8..main` 中 2026-12-16 起的新提交**；若上游历史被改写，则按日期重新取 2026-12-13 之后的全部提交并与此表去重 |
-| 实现进度 | 低风险批次 5 项已移植（`0c33b54`）+ 基线测试稳定性修复 `d0dbf98`；CI 结果见 §5 |
+| 实现进度 | 低风险批次 5 项已移植（`0c33b54`）+ 基线测试稳定性修复 `d0dbf98`；开放 PR `#3008`/`#3007`/`#3001` 已本地移植（见 §3.2/§5，待推送 CI） |
 
 > 本文档只记录「上游改了什么、我们是否能用、用到哪一步」，不替代 `docs/upstream-residue.md`
 > （残留清理清单）和 `docs/secure-mode-migration.md`（安全模式迁移方案）。
@@ -202,6 +202,25 @@
 | 12-12 | `49342cf` | fix(web): upgrade SQLite and session dependencies (#2939) | 不适用 | 仅 `easytier-web`，本仓未引入。 |
 | 12-12 | `5bcac06` | deps: refresh QUIC, URL, cookie and zstd lock entries (#2944) | 可选（低优先） | 仅 `Cargo.lock` 依赖刷新（如 quinn-proto 0.11.18→0.11.19、url 2.5.8→2.5.9、zstd 0.14.0→0.14.5、cookie）；本仓 lock 仍在旧版本，未跟。由依赖治理单独评估，不随 bug 修复强行升级。 |
 
+### 3.2 上游开放 PR 观察清单（未合入，不计入水位；2026-12-17 复查）
+
+复查时上游 `main` 仍为 `f7d6fc8`（2026-12-15T16:40Z），12-16～12-17 的活动全部是**未合入的开放 PR**，
+不能按已发布提交对待；下列为已核对本地同源、值得优先关注合入的候选（合入后再按 §1 流程转 §3 正式跟踪）。
+
+| PR / 分支 | 状态 | 标题 | 本地核对结论与建议 |
+|---|---|---|---|
+| #3008 `9ae93a1`（base main，含 `4205cc5`） | open → 已本地移植 | fix(peers): avoid PeerMap mutual-dial race and Peer::close_peer_conn shutdown panic | **已移植**（P1）。本地原为 `get().is_none()` + 无条件 `insert` 的 TOCTOU 形态（并发互拨覆盖先建 `Peer`、重复 `PeerAdded`；并发删除时 `.get().unwrap()` panic），`close_peer_conn` 为 `.send(...).await.unwrap()`。移植：`peer.rs` 新增 `pending_admissions`/`announced` 与 `AtomicUsize`，`close_peer_conn` 忽略发送失败；`peer_map.rs` 改 `entry()` + `begin_admission`（`guarden::guard::ContextGuard`）+ `remove_idle_peer`，`clean_peer_without_conn` 改走空闲清理。**本地适配**：本仓无安全模式 `commit_session` API，无法用「会话已消费」触发 `add_peer_conn` 失败，准入失败/挂起清理改为验证 `pending_admissions` 保护与 `PeerAdded` 只发一次，另补 `close_peer_conn` 在 close listener 退出后不 panic 测试；`admin_context` 夹具改用 `NoopPeerContext`。验证见 §5。 |
+| #3007 `6d75ec1`（base main） | open → 已本地移植 | fix(peers): scope IPv6 subnet broadcast to local CIDR and honor enable_ipv6 | **已移植**（P1）。原 `is_all_peers_broadcast_ipv6` 按目的地址重建 `Ipv6Inet` 判 `last_address()`，并把未配置 ipv6 时默认长度当 64（任何远端 `/64` 末地址都算全网广播，`/127`、`/128` 误判）；`get_msg_dst_peer_ipv6` 未检查 `enable_ipv6`。移植：改为匹配 `self.context.ipv6()` 本地前缀 `network_length() < 127 && last_address()`，并在 `get_msg_dst_peer_ipv6` 开头对 `!flags().enable_ipv6` 返回 `(Vec::new(), false)`。**本地适配**：portable 夹具直接构造 `Flags::default()` 绕过 TOML 默认解析（`enable_ipv6` 为 false，生产 TOML 默认 true），故新增测试的启用分支与既有 `nic_filter_rewritten_ipv6_destination_controls_routing` 夹具显式置 `enable_ipv6 = true`，并增加 `Ipv6BroadcastRoute` 让禁用分支可观测（而不是空路由恒等通过）。验证见 §5。 |
+| #3001 `a37ce1c`（base main） | open → 已本地移植 | fix(connectivity): jitter retries for offline manual peers | **已移植**（P2）。`RetryBackoff` 由固定 `delay` 改为 `base_delay` + deadline 抖动（`base_delay..=2×base_delay`，封顶后 45–60s），保留快速首连；失败重连不再锁步。**本地适配**：本仓 `rand = 0.10.2`，用 `rand::rng().random_range(range)` + `rand::RngExt` 替代上游 `thread_rng().gen_range`；`offline_connector_backs_off_independently_until_recovery` 测试同步为区间断言。验证见 §5。 |
+| #3000 `e74ac76`（base main） | open，12-17 | fix(quic): release idle accepted UDP sessions | 可选（P2，仅 `quic` feature）。本地 `listener/transport.rs:107-110` 的 acceptor 循环仍把 `TunnelError::Shutdown` 当错误返回，`native/src/tunnel/quic.rs:535-596` 的 `run_quic_accepted_session` 无 idle 释放（最后一个连接结束后 Quinn endpoint 与会话许可长期滞留）。产品 `tl/tlm` 未启用 `quic`，只影响内核/CLI 的 quic 构建面。 |
+| #3006 `a669181`（base main） | open，12-16 | fix(easytier): include smoltcp, icmp-proxy, and magic-dns in runtime proxy_enabled | 低优先（产品路径不受影响）。本地 `native/src/instance/config.rs:53` 同上游旧形态，但产品走 `compact_runtime_core_host_config`（`:74` 已按 `cfg!(feature = "smoltcp")` 置 true），仅非 compact 的内核 CLI 在「关掉 kcp/quic 但开 smoltcp/icmp-proxy」自定义组合下受影响；改动 1 文件 +20/-1，可顺手跟。 |
+| #2987 `6e82331`（base `perf/rpc-control-queues`） | open，12-17 | perf(rpc): store boxed packets in internal rings | 仅观察。父 PR #2986 及同系列 #2988/#2989/#2985 均未合入，分支未对 main；内部 ring 改 `Box<ZCPacket>`（测例 31.6MiB→4.0MiB，多连接场景）。等整组合入 main 后再评估。 |
+| #3009～#3012 | open，12-17 | feat: DERP overlay peers 系列（4 个 PR） | 仅观察。新增无地址 overlay peer / DERP 发现连接 / core+CLI / web 配置整套新功能，未合入，不属本轮 bugfix 范围。 |
+| #2998 / #2935 | open，12-16 | foreign-network relay 流量统计限额 / 可插拔外部 transport seam | 仅观察。大型功能新增（+2835/-26、+1179/-37），均未合入；仅在产品有对应需求时再评估。 |
+
+> 说明：更早日期的开放 PR（#2976/#2977/#2978/#2979、#2981/#2985/#2986/#2988/#2989、#2898 等）本轮未逐条重评；
+> 其中 #2976/#2979 与已合入的安全模式提交（`f16ab65`/`db03ec3`）主题重叠，后续需确认是否已被覆盖。
+
 ---
 
 ## 4. 建议的移植顺序（仅建议，尚未执行）
@@ -264,6 +283,23 @@
     推送后 GitHub `ci` 运行 `49677744649`（`d0dbf98`）：`gate / msrv`、`gate / linux`（含
     `Test kernel`、`Format`、`Clippy`）、`gate / windows` **全部 success**。文档补记提交 `82c6074`
     的运行 `49679162889` 同样全绿。
+- **2026-12-17（开放 PR 移植）**：按 §3.2 将 `#3008`（`4205cc5`+`9ae93a1`）、`#3007`（`6d75ec1`）、
+  `#3001`（`a37ce1c`）移植到本仓（上游仍为 open 未合入 main，按 PR head 对齐；改动仅限 4 个核心文件与测试，
+  未动 proto/依赖）。本地适配点见 §3.2 各行：`#3008` 测试缺 `commit_session` 改为挂起准入/单次通告 +
+  close listener 退出用例；`#3007` portable 夹具显式置 `enable_ipv6=true` 对齐生产 TOML 默认值并加强禁用
+  分支断言；`#3001` 适配 rand 0.10 API（`RngExt::random_range`）。
+  验证：`cargo fmt --all -- --check` 通过；`cargo clippy -p talen-core --lib --features proxy-packet --tests
+  -- -D correctness -D suspicious` 无新增告警（仅既有测试死代码/chunks_exact 提示）；
+  `cargo test -p talen-core --lib`（默认 feature，`--test-threads=256`）**1039 passed / 0 failed / 1 ignored**；
+  `cargo test -p talen-core --lib --features proxy-packet` **1130 passed / 0 failed / 1 ignored**；
+  受影响 4 组测试（peer_map/peer/ipv6/offline_connector）`--test-threads=256` 循环 30 轮 **0 失败**；
+  `cargo build --release -p talen` 成功且零 warning。CI 未触发（尚未推送）。
+- **2026-12-17（复查，未改代码）**：核对上游 `main` 仍为 `f7d6fc8`（2026-12-15T16:40Z，`perf(tunnel): grow framed read buffers on demand (#2990)`），
+  12-16～12-17 没有新的已合入提交，水位与 §2/§3 结论不变；12-16～12-17 的活动均为未合入的开放 PR，
+  新增 §3.2 观察清单：确认本地与上游旧形态同源、值得优先跟的有 `#3008`（PeerMap 并发准入竞争 +
+  `close_peer_conn` shutdown panic）、`#3007`（IPv6 广播范围与 `enable_ipv6` 开关）、`#3001`（离线手动 peer
+  重试抖动）；`#3000` 仅 quic feature、`#3006` 产品 compact 路径已满足，属可选/低优先；`#2987` 依赖未合入的
+  #2986 系列，DERP 四连 PR 与 #2998/#2935 为大型新功能，仅观察。
 - **2026-12-16（同步策略优化）**：将 §1 重构为可执行的上游同步策略：新增 §1.1 本仓差异台账
   （crate 改名、有序容器语义差异、依赖/模块裁剪、feature 门控、安全模式 API 代差）、§1.2 五阶段
   流程（Scan/Assess/Port/Verify/Land）、§1.3 风险分级验证门禁与提交前检查清单、§1.4 快速路径；
