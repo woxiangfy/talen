@@ -158,8 +158,8 @@ const INSTANCE_FORBIDDEN_KEYS: [&str; 3] = ["instance", "console_logger", "file_
 
 /// Parses the entry text, deciding the mode from the presence of `instance`.
 pub fn parse_entry(text: &str, source: &str) -> anyhow::Result<EntryConfig> {
-    let table: toml::Table = toml::from_str(text)
-        .with_context(|| format!("{source}: config is not valid TOML"))?;
+    let table: toml::Table =
+        toml::from_str(text).with_context(|| format!("{source}: config is not valid TOML"))?;
     if table.contains_key("instance") {
         parse_manifest(text, &table, source)
     } else {
@@ -167,11 +167,7 @@ pub fn parse_entry(text: &str, source: &str) -> anyhow::Result<EntryConfig> {
     }
 }
 
-fn parse_manifest(
-    text: &str,
-    table: &toml::Table,
-    source: &str,
-) -> anyhow::Result<EntryConfig> {
+fn parse_manifest(text: &str, table: &toml::Table, source: &str) -> anyhow::Result<EntryConfig> {
     let unexpected: Vec<&str> = table
         .keys()
         .map(String::as_str)
@@ -396,11 +392,8 @@ pub fn expand_instances(
                 let resolved_display = resolved.display().to_string();
                 let loader = TomlConfigLoader::new_from_str_with_source(&resolved_display, &text)
                     .with_context(|| {
-                        format!(
-                            "{}: network configuration is invalid",
-                            entry_context()
-                        )
-                    })?;
+                    format!("{}: network configuration is invalid", entry_context())
+                })?;
                 // Relative paths inside an instance file belong to that file's
                 // own directory, not to the process working directory.
                 if let Some(credential_file) = loader.get_credential_file()
@@ -492,9 +485,7 @@ pub fn resolve_log_options(
         .or(file_section.and_then(|section| section.size_mb))
         .unwrap_or(DEFAULT_LOG_SIZE_MB);
     if size_mb == 0 {
-        anyhow::bail!(
-            "{source}: `[file_logger].size_mb` / `--log-size-mb` must be at least 1"
-        );
+        anyhow::bail!("{source}: `[file_logger].size_mb` / `--log-size-mb` must be at least 1");
     }
     let count = overrides
         .count
@@ -638,8 +629,9 @@ count = 3
 
     #[test]
     fn manifest_mode_is_strict_about_top_level_keys() {
-        let entry = parse("instance = [\"a.toml\", \"b.toml\"]\n[console_logger]\nlevel = \"off\"\n")
-            .unwrap();
+        let entry =
+            parse("instance = [\"a.toml\", \"b.toml\"]\n[console_logger]\nlevel = \"off\"\n")
+                .unwrap();
         assert_eq!(entry.mode(), EntryMode::Manifest);
         assert_eq!(entry.manifest_instances().unwrap(), ["a.toml", "b.toml"]);
 
@@ -680,13 +672,9 @@ count = 3
             size_mb: Some(16),
             count: None,
         };
-        let resolved = resolve_log_options(
-            &entry,
-            Path::new("dir/config.toml"),
-            "node-a",
-            &overrides,
-        )
-        .unwrap();
+        let resolved =
+            resolve_log_options(&entry, Path::new("dir/config.toml"), "node-a", &overrides)
+                .unwrap();
         // Untouched fields still come from the file.
         assert_eq!(resolved.console, Some(LevelFilter::Warn));
         assert_eq!(resolved.dir, PathBuf::from("dir").join("logs"));
@@ -704,13 +692,9 @@ count = 3
             dir: Some(PathBuf::from("relative-cli")),
             ..Default::default()
         };
-        let resolved = resolve_log_options(
-            &entry,
-            Path::new("dir/config.toml"),
-            "node-a",
-            &overrides,
-        )
-        .unwrap();
+        let resolved =
+            resolve_log_options(&entry, Path::new("dir/config.toml"), "node-a", &overrides)
+                .unwrap();
         // CLI --log-dir is passed through as-is (relative to cwd).
         assert_eq!(resolved.dir, PathBuf::from("relative-cli"));
         // Default file name follows the pipe.
@@ -725,14 +709,16 @@ count = 3
             ..Default::default()
         };
         assert!(
-            resolve_log_options(&entry, Path::new("config.toml"), DEFAULT_PIPE, &overrides).is_err()
+            resolve_log_options(&entry, Path::new("config.toml"), DEFAULT_PIPE, &overrides)
+                .is_err()
         );
         let overrides = LogOverrides {
             count: Some(0),
             ..Default::default()
         };
         assert!(
-            resolve_log_options(&entry, Path::new("config.toml"), DEFAULT_PIPE, &overrides).is_err()
+            resolve_log_options(&entry, Path::new("config.toml"), DEFAULT_PIPE, &overrides)
+                .is_err()
         );
     }
 
@@ -828,15 +814,14 @@ count = 3
     #[test]
     fn manifest_rejects_self_reference_and_missing_files() {
         let (dir, config_path) = manifest_fixture(&[("a.toml", &instance_file("node-a", ""))]);
-        std::fs::write(
-            &config_path,
-            "instance = [\"a.toml\", \"config.toml\"]\n",
-        )
-        .unwrap();
+        std::fs::write(&config_path, "instance = [\"a.toml\", \"config.toml\"]\n").unwrap();
         let text = std::fs::read_to_string(&config_path).unwrap();
         let entry = parse_entry(&text, &config_path.display().to_string()).unwrap();
         let error = expand_instances(&entry, &config_path).unwrap_err();
-        assert!(error.to_string().contains("entry config.toml itself"), "{error:#}");
+        assert!(
+            error.to_string().contains("entry config.toml itself"),
+            "{error:#}"
+        );
 
         std::fs::write(&config_path, "instance = [\"missing.toml\"]\n").unwrap();
         let text = std::fs::read_to_string(&config_path).unwrap();
@@ -845,7 +830,10 @@ count = 3
         let message = format!("{error:#}");
         assert!(message.contains("instance[0]"), "{message}");
         assert!(message.contains("missing.toml"), "{message}");
-        assert!(message.contains(&dir.path().join("missing.toml").display().to_string()), "{message}");
+        assert!(
+            message.contains(&dir.path().join("missing.toml").display().to_string()),
+            "{message}"
+        );
     }
 
     #[test]
@@ -901,7 +889,10 @@ count = 3
         let entry = parse_entry(text, &config_path.display().to_string()).unwrap();
         let error = expand_instances(&entry, &config_path).unwrap_err();
         let message = format!("{error:#}");
-        assert!(message.contains("network configuration is invalid"), "{message}");
+        assert!(
+            message.contains("network configuration is invalid"),
+            "{message}"
+        );
         assert!(message.contains("a.toml"), "{message}");
     }
 

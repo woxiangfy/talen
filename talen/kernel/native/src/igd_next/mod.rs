@@ -13,10 +13,6 @@ use std::{collections::HashMap, fmt, net::SocketAddr, time::Duration};
 use std::net::IpAddr;
 
 use bytes::Bytes;
-use talen_core::socket::{
-    tcp::TcpConnectOptions,
-    udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
-};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{
     Method, Request,
@@ -25,6 +21,10 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use rand::RngExt as _;
+use talen_core::socket::{
+    tcp::TcpConnectOptions,
+    udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
+};
 use tokio::time::timeout;
 
 pub(crate) use errors::AddAnyPortError;

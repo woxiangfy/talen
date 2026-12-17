@@ -6,6 +6,12 @@
 
 use crate::proto::common::TunnelInfo;
 use anyhow::Context;
+use quinn::{
+    AsyncUdpSocket, ClientConfig, Connecting, Connection, ConnectionError, Endpoint,
+    EndpointConfig, Incoming, ServerConfig, TransportConfig, congestion::BbrConfig,
+    default_runtime,
+};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use talen_core::{
     connectivity::{
         protocol::{ServerProtocolAdmission, ServerTunnelAcceptor},
@@ -18,12 +24,6 @@ use talen_core::{
         wrapper::TunnelWrapper,
     },
 };
-use quinn::{
-    AsyncUdpSocket, ClientConfig, Connecting, Connection, ConnectionError, Endpoint,
-    EndpointConfig, Incoming, ServerConfig, TransportConfig, congestion::BbrConfig,
-    default_runtime,
-};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     sync::{
         OwnedSemaphorePermit, Semaphore,
@@ -666,6 +666,7 @@ impl ServerTunnelAcceptor for QuicAcceptedSession {
 mod tests {
     use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+    use futures::{SinkExt, StreamExt};
     use talen_core::{
         connectivity::{
             protocol::ServerProtocolAdmissionController,
@@ -678,7 +679,6 @@ mod tests {
             UdpSessionSocket, VirtualUdpSocket,
         },
     };
-    use futures::{SinkExt, StreamExt};
 
     use crate::{
         common::netns::NetNS, host_runtime::native_host_runtime,

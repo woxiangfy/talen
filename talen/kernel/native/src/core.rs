@@ -22,7 +22,6 @@ use cidr::IpCidr;
 use clap::{
     Arg, ArgMatches, CommandFactory, FromArgMatches, Parser, builder::TypedValueParser as _,
 };
-use talen_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
 use guarden::defer;
 use prost_types::field_descriptor_proto::Type;
 use rust_i18n::t;
@@ -36,6 +35,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 use strum::VariantArray;
+use talen_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
 use tokio::io::AsyncReadExt;
 
 use crate::tunnel::IpScheme;
@@ -1863,8 +1863,7 @@ mod tests {
             let cli = Cli::try_parse_from(std::iter::once("talen").chain(args)).unwrap();
             cli.network_options.merge_into(&config).unwrap();
             assert_eq!(config.get_dhcp_config(), expected);
-            let normalized =
-                talen_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
+            let normalized = talen_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
             assert_eq!(
                 normalized.connectivity.runtime.dhcp_ipv4,
                 expected.enabled()
@@ -1891,8 +1890,7 @@ mod tests {
             cli.network_options.merge_into(&config).unwrap();
             assert_eq!(config.get_dhcpv6_config(), expected);
             assert!(config.get_dhcp());
-            let normalized =
-                talen_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
+            let normalized = talen_core::instance::CoreInstanceConfig::from_toml(&config).unwrap();
             assert_eq!(
                 normalized.connectivity.runtime.dhcp_ipv6,
                 expected.enabled()
@@ -2099,8 +2097,7 @@ enabled = true
                 .to_string()
                 .contains("tld-dns-zone")
         );
-        let legacy_cli =
-            Cli::try_parse_from(["talen", "--tld-dns-zone", "custom.local."]).unwrap();
+        let legacy_cli = Cli::try_parse_from(["talen", "--tld-dns-zone", "custom.local."]).unwrap();
         let cfg = TomlConfigLoader::default();
         legacy_cli.network_options.merge_into(&cfg).unwrap();
         #[allow(deprecated)]

@@ -78,15 +78,15 @@ pub(crate) async fn protect_native_socket(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use talen_core::socket::{
-        SocketListener,
-        tcp::{TcpBindOptions, TcpConnectOptions, TcpListenOptions, VirtualTcpListener},
-        udp::UdpBindOptions,
-    };
     use std::{
         os::fd::BorrowedFd,
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
+    };
+    use talen_core::socket::{
+        SocketListener,
+        tcp::{TcpBindOptions, TcpConnectOptions, TcpListenOptions, VirtualTcpListener},
+        udp::UdpBindOptions,
     };
     use tokio::sync::Semaphore;
 

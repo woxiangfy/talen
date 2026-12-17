@@ -306,12 +306,12 @@ pub(crate) fn runtime_one_shot_manual_connector(
 mod tests {
     use std::sync::Arc;
 
+    use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
     #[cfg(feature = "kcp")]
     use talen_core::gateway::proxy::wrapped_transport::{
         WrappedTransportConnect, WrappedTransportEngine,
     };
     use talen_core::listener::plan::ListenerRuntimeConfig;
-    use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
     #[cfg(feature = "kcp")]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

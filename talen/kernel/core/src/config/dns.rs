@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, bail, ensure};
-use talen_proto::core_config::{DnsConfigRaw, DnsRecordRaw, DnsRecordType, DnsZoneConfigRaw};
 use hickory_proto::{
     rr::{
         LowerName, Name, RData, Record, RecordSet, RecordType, RrKey,
@@ -14,6 +13,7 @@ use hickory_proto::{
         txt::RDataParser,
     },
 };
+use talen_proto::core_config::{DnsConfigRaw, DnsRecordRaw, DnsRecordType, DnsZoneConfigRaw};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsZone {

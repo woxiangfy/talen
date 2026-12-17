@@ -1,12 +1,12 @@
 //! Narrow mutation transport; it shares the application's existing RPC manager.
 use crate::rpc::bidirect::BidirectRpcManager;
 use async_trait::async_trait;
+use std::sync::Arc;
 use talen_proto::api::manage::{
     DeleteNetworkInstanceRequest, ListNetworkInstanceRequest, RunNetworkInstanceRequest,
     WebClientServiceClientFactory,
 };
 use talen_proto::rpc_types::controller::BaseController;
-use std::sync::Arc;
 use uuid::Uuid;
 
 #[async_trait]

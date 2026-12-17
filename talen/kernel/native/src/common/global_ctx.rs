@@ -501,8 +501,7 @@ pub mod tests {
         ]));
         let host = crate::instance::config::compact_runtime_core_host_config();
         let normalized =
-            talen_core::instance::CoreInstanceConfig::from_toml_with_host(&config, &host)
-                .unwrap();
+            talen_core::instance::CoreInstanceConfig::from_toml_with_host(&config, &host).unwrap();
 
         let global_ctx = GlobalCtx::new_with_runtime_config(config.clone(), &normalized, &host);
 

@@ -25,6 +25,8 @@ use boringtun::{
 use bytes::BytesMut;
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
+use futures::{SinkExt, StreamExt};
+use rand::Rng;
 use talen_core::tunnel::ring::create_ring_tunnel_pair;
 use talen_core::tunnel::{IpVersion, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream};
 use talen_core::{
@@ -36,8 +38,6 @@ use talen_core::{
     },
     tunnel::wrapper::TunnelWrapper,
 };
-use futures::{SinkExt, StreamExt};
-use rand::Rng;
 use tokio::{
     sync::{Mutex, mpsc::unbounded_channel},
     task::JoinSet,

@@ -10,16 +10,16 @@ use talen_core::gateway::udp_broadcast::{
 use {
     crate::common::global_ctx::{ArcGlobalCtx, GlobalCtxEvent},
     anyhow::Context,
-    talen_core::{
-        gateway::udp_broadcast::UdpBroadcastRelayStats, host::packet::HostPacket,
-        instance::CorePacketPlane,
-    },
     network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig},
     socket2::{Domain, Protocol, SockAddr, Socket, Type},
     std::{
         io,
         net::{SocketAddrV4, UdpSocket as StdUdpSocket},
         sync::Arc,
+    },
+    talen_core::{
+        gateway::udp_broadcast::UdpBroadcastRelayStats, host::packet::HostPacket,
+        instance::CorePacketPlane,
     },
     tokio_util::task::AbortOnDropHandle,
 };

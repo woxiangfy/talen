@@ -4,8 +4,6 @@ use std::{future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use async_trait::async_trait;
-use talen_core::host::dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord};
-use talen_core::socket::SocketContext;
 #[cfg(feature = "dns-resolver")]
 use hickory_proto::runtime::{RuntimeProvider, TokioRuntimeProvider, iocompat::AsyncIoTokioAsStd};
 #[cfg(feature = "dns-resolver")]
@@ -20,6 +18,8 @@ use hickory_resolver::system_conf::read_system_conf;
 use hickory_resolver::{Resolver, TokioResolver};
 #[cfg(feature = "dns-resolver")]
 use once_cell::sync::Lazy;
+use talen_core::host::dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord};
+use talen_core::socket::SocketContext;
 use tokio::net::lookup_host;
 #[cfg(feature = "dns-resolver")]
 use tokio::net::{TcpStream, UdpSocket};

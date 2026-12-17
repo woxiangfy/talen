@@ -773,7 +773,9 @@ impl ZCPacket {
             .get_packet_offsets()
             .tcp_tunnel_header_offset;
         let bytes = self.mut_bytes_from_offset(offset)?;
-        TCPTunnelHeader::mut_from_prefix(bytes).ok().map(|(hdr, _)| hdr)
+        TCPTunnelHeader::mut_from_prefix(bytes)
+            .ok()
+            .map(|(hdr, _)| hdr)
     }
 
     pub fn mut_udp_tunnel_header(&mut self) -> Option<&mut UDPTunnelHeader> {
@@ -782,7 +784,9 @@ impl ZCPacket {
             .get_packet_offsets()
             .udp_tunnel_header_offset;
         let bytes = self.mut_bytes_from_offset(offset)?;
-        UDPTunnelHeader::mut_from_prefix(bytes).ok().map(|(hdr, _)| hdr)
+        UDPTunnelHeader::mut_from_prefix(bytes)
+            .ok()
+            .map(|(hdr, _)| hdr)
     }
 
     pub fn mut_wg_tunnel_header(&mut self) -> Option<&mut WGTunnelHeader> {
@@ -791,7 +795,9 @@ impl ZCPacket {
             .get_packet_offsets()
             .wg_tunnel_header_offset;
         let bytes = self.mut_bytes_from_offset(offset)?;
-        WGTunnelHeader::mut_from_prefix(bytes).ok().map(|(hdr, _)| hdr)
+        WGTunnelHeader::mut_from_prefix(bytes)
+            .ok()
+            .map(|(hdr, _)| hdr)
     }
 
     // ref versions
@@ -821,7 +827,9 @@ impl ZCPacket {
             .get_packet_offsets()
             .udp_tunnel_header_offset;
         let bytes = self.bytes_from_offset(offset)?;
-        UDPTunnelHeader::ref_from_prefix(bytes).ok().map(|(hdr, _)| hdr)
+        UDPTunnelHeader::ref_from_prefix(bytes)
+            .ok()
+            .map(|(hdr, _)| hdr)
     }
 
     pub fn udp_payload(&self) -> &[u8] {
@@ -964,7 +972,9 @@ impl ZCPacket {
     pub fn foreign_network_hdr(&self) -> Option<&ForeignNetworkPacketHeader> {
         if self.peer_manager_header().unwrap().packet_type == PacketType::ForeignNetworkPacket as u8
         {
-            ForeignNetworkPacketHeader::ref_from_prefix(self.payload()).ok().map(|(hdr, _)| hdr)
+            ForeignNetworkPacketHeader::ref_from_prefix(self.payload())
+                .ok()
+                .map(|(hdr, _)| hdr)
         } else {
             None
         }
@@ -983,8 +993,9 @@ impl ZCPacket {
         let payload = self.payload();
         let hdr = ForeignNetworkPacketHeader::ref_from_prefix(payload).ok()?.0;
         let inner_packet = payload.get(hdr.get_header_len()..)?;
-        let peer_manager_header =
-            PeerManagerHeader::ref_from_prefix(inner_packet).ok().map(|(hdr, _)| hdr)?;
+        let peer_manager_header = PeerManagerHeader::ref_from_prefix(inner_packet)
+            .ok()
+            .map(|(hdr, _)| hdr)?;
         let payload_len = inner_packet.len() - PEER_MANAGER_HEADER_SIZE;
         Some((peer_manager_header, payload_len))
     }
@@ -1044,7 +1055,9 @@ mod tests {
                 .get_packet_offsets()
                 .tcp_tunnel_header_offset;
             let bytes = self.bytes_from_offset(offset)?;
-            TCPTunnelHeader::ref_from_prefix(bytes).ok().map(|(hdr, _)| hdr)
+            TCPTunnelHeader::ref_from_prefix(bytes)
+                .ok()
+                .map(|(hdr, _)| hdr)
         }
     }
 

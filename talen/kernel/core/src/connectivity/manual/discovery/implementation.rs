@@ -5,7 +5,10 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Empty};
 use hyper::{Request, header};
 use hyper_util::rt::TokioIo;
-use rand::{RngExt as _, seq::{IndexedRandom, SliceRandom}};
+use rand::{
+    RngExt as _,
+    seq::{IndexedRandom, SliceRandom},
+};
 use rustls::pki_types::ServerName;
 #[cfg(feature = "system-certificates")]
 use rustls_platform_verifier::BuilderVerifierExt as _;
@@ -430,14 +433,11 @@ pub(crate) async fn resolve_txt_endpoint(
         .split(' ')
         .filter_map(|candidate| Url::parse(candidate).ok())
         .collect::<Vec<_>>();
-    candidates
-        .choose(&mut rand::rng())
-        .cloned()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no valid URL found in TXT data {txt_data:?}; expected a space-separated URL list"
-            )
-        })
+    candidates.choose(&mut rand::rng()).cloned().ok_or_else(|| {
+        anyhow::anyhow!(
+            "no valid URL found in TXT data {txt_data:?}; expected a space-separated URL list"
+        )
+    })
 }
 
 fn srv_record_url(protocol: &str, record: DnsSrvRecord) -> anyhow::Result<(Url, u64)> {

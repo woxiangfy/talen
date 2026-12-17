@@ -6,11 +6,11 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
+use natpmp::{Protocol as NatPmpProtocol, Response as NatPmpResponse, new_natpmp_async_with};
 use talen_core::connectivity::hole_punch::port_mapping::{
     ActiveUdpPortMapping as CoreActiveUdpPortMapping, UdpPortMappingAttemptError,
     UdpPortMappingBackend, UdpPortMappingLifecycle,
 };
-use natpmp::{Protocol as NatPmpProtocol, Response as NatPmpResponse, new_natpmp_async_with};
 use tokio::net::UdpSocket;
 
 use crate::igd_next::{

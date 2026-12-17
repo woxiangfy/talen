@@ -19,13 +19,13 @@ use base64::prelude::BASE64_STANDARD;
 use cidr::Ipv4Inet;
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, builder::BoolishValueParser};
 use dashmap::DashMap;
-use talen_native::ShellType;
-use talen_core::connectivity::stun::StunInfoProvider as _;
 use humansize::format_size;
 use rust_i18n::t;
 use service_manager::*;
 use sha2::{Digest as _, Sha256};
 use tabled::settings::{Modify, Remove, Style, Width, location::ByColumnName, object::Columns};
+use talen_core::connectivity::stun::StunInfoProvider as _;
+use talen_native::ShellType;
 use terminal_size::{Width as TerminalWidth, terminal_size};
 use unicode_width::UnicodeWidthStr;
 
@@ -2065,7 +2065,9 @@ impl<'a> CommandHandler<'a> {
                     cidr: route.ipv4_addr.map(|ip| ip.to_string()).unwrap_or_default(),
                     ipv4: route
                         .ipv4_addr
-                        .map(|ip: talen_native::proto::common::Ipv4Inet| ip.address.unwrap_or_default())
+                        .map(|ip: talen_native::proto::common::Ipv4Inet| {
+                            ip.address.unwrap_or_default()
+                        })
                         .map(|ip| ip.to_string())
                         .unwrap_or_default(),
                     hostname: route.hostname.clone(),
@@ -2128,12 +2130,12 @@ impl<'a> CommandHandler<'a> {
                     };
                 }
 
-                let a_is_public = a.hostname.starts_with(
-                    talen_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX,
-                );
-                let b_is_public = b.hostname.starts_with(
-                    talen_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX,
-                );
+                let a_is_public = a
+                    .hostname
+                    .starts_with(talen_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX);
+                let b_is_public = b
+                    .hostname
+                    .starts_with(talen_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX);
                 if a_is_public != b_is_public {
                     return if a_is_public {
                         std::cmp::Ordering::Less

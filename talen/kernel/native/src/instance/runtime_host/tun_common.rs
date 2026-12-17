@@ -1,10 +1,10 @@
 use std::sync::{Arc, OnceLock};
 
 #[cfg(not(mobile))]
+use futures::FutureExt as _;
+#[cfg(not(mobile))]
 use talen_core::instance::CorePacketPlane;
 use talen_core::{gateway::dhcp::DhcpAddresses, host::packet::HostPacketReceiver};
-#[cfg(not(mobile))]
-use futures::FutureExt as _;
 #[cfg(not(mobile))]
 use tokio::sync::Notify;
 use tokio::{sync::Mutex, task::JoinSet};

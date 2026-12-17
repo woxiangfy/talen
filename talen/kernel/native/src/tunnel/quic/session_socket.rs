@@ -7,13 +7,13 @@ use std::{
     task::{Context, Poll},
 };
 
-use talen_core::{
-    connectivity::transport::ConnectedUdpSession,
-    socket::udp::{UdpSession, UdpSessionSocket},
-};
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
+};
+use talen_core::{
+    connectivity::transport::ConnectedUdpSession,
+    socket::udp::{UdpSession, UdpSessionSocket},
 };
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 use tokio_util::task::AbortOnDropHandle;

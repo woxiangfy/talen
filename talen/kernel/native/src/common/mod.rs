@@ -1,9 +1,9 @@
 pub mod config;
 pub mod constants;
-pub mod entry;
 #[cfg(feature = "management-rpc")]
 pub mod credential_manager;
 pub mod dns;
+pub mod entry;
 #[cfg(feature = "management")]
 pub mod env_parser;
 pub mod error;

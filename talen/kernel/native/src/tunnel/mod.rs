@@ -4,9 +4,9 @@ use std::{collections::hash_map::DefaultHasher, hash::Hasher, net::SocketAddr};
 use crate::common::dns::socket_addrs;
 use crate::common::error::Error;
 use derive_more::{From, TryInto};
+use strum::{Display, EnumString, IntoStaticStr, VariantArray};
 #[cfg(any(feature = "faketcp", feature = "websocket", feature = "wireguard"))]
 use talen_core::tunnel::{IpVersion, TunnelError};
-use strum::{Display, EnumString, IntoStaticStr, VariantArray};
 
 pub mod common;
 pub(crate) mod protocol;

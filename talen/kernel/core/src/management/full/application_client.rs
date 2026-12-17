@@ -8,12 +8,12 @@ use crate::management::remote_client::{ListNetworkProps, RemoteClientManager, St
 use crate::rpc::bidirect::BidirectRpcManager;
 use async_trait::async_trait;
 use dashmap::{DashMap, DashSet};
+use std::sync::Arc;
 use talen_proto::api::config::{ConfigRpc, ConfigRpcClientFactory, VpnPortalClientPatch};
 use talen_proto::api::logger::{LoggerRpc, LoggerRpcClientFactory, SetLoggerConfigRequest};
 use talen_proto::api::manage::RunNetworkInstanceRequest;
 use talen_proto::api::manage::{WebClientService, WebClientServiceClientFactory};
 use talen_proto::rpc_types::controller::BaseController;
-use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone, Default, Debug, serde::Serialize)]
@@ -866,8 +866,8 @@ impl<H: ManagementHost> RemoteClientManager<H, ApplicationConfig, anyhow::Error>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use talen_proto::api::manage::NetworkConfig;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use talen_proto::api::manage::NetworkConfig;
 
     #[derive(Default)]
     struct FaultRepository {

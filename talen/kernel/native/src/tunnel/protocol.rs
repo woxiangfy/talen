@@ -230,8 +230,8 @@ mod tests {
     #[case("wss")]
     #[tokio::test]
     async fn runtime_websocket_upgraders_share_one_native_engine(#[case] scheme: &str) {
-        use talen_core::packet::ZCPacket;
         use futures::{SinkExt, StreamExt};
+        use talen_core::packet::ZCPacket;
 
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -329,6 +329,7 @@ mod tests {
             common::netns::NetNS, host_runtime::native_host_runtime,
             socket::udp::new_runtime_udp_session_listener,
         };
+        use futures::{SinkExt, StreamExt};
         use talen_core::{
             connectivity::transport::{UdpSessionMode, connect_udp},
             packet::ZCPacket,
@@ -338,7 +339,6 @@ mod tests {
                 VirtualUdpSocket,
             },
         };
-        use futures::{SinkExt, StreamExt};
 
         let bind_addr = bind_addr.parse().unwrap();
         let mut listener = new_runtime_udp_session_listener(
@@ -405,6 +405,7 @@ mod tests {
             common::netns::NetNS, host_runtime::native_host_runtime,
             socket::udp::new_runtime_udp_session_listener,
         };
+        use futures::{SinkExt, StreamExt};
         use talen_core::{
             connectivity::{
                 protocol::ServerProtocolAdmissionController,
@@ -417,7 +418,6 @@ mod tests {
                 VirtualUdpSocket,
             },
         };
-        use futures::{SinkExt, StreamExt};
 
         let bind_addr = bind_addr.parse().unwrap();
         let mut listener = new_runtime_udp_session_listener(

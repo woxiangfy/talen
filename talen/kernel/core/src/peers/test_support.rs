@@ -6,9 +6,9 @@
 use std::net::IpAddr;
 
 use cidr::{Ipv4Inet, Ipv6Inet};
-use talen_proto::common::{Flags, SecureModeConfig};
 use hmac::Hmac;
 use sha2::Sha256;
+use talen_proto::common::{Flags, SecureModeConfig};
 
 use crate::{
     config::peers::PeerRuntimeConfig,

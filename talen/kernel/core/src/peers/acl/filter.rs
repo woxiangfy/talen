@@ -7,8 +7,8 @@ use std::{
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use talen_proto::acl::{Acl, AclStats, Action, ChainType, Protocol};
 use quanta::Instant;
+use talen_proto::acl::{Acl, AclStats, Action, ChainType, Protocol};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{

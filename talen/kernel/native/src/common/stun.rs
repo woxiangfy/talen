@@ -120,14 +120,14 @@ mod tests {
     use std::time::Duration;
 
     use bytecodec::{DecodeExt as _, EncodeExt as _};
+    use stun_codec::rfc5389::{attributes::XorMappedAddress, methods::BINDING};
+    use stun_codec::{Message, MessageClass, MessageDecoder, MessageEncoder};
     use talen_core::{
         connectivity::stun::{TcpNatTypeDetector, UdpNatTypeDetector},
         packet::stun::Attribute,
         socket::SocketListener,
         socket::{NetNamespace, udp::VirtualUdpSocketFactory},
     };
-    use stun_codec::rfc5389::{attributes::XorMappedAddress, methods::BINDING};
-    use stun_codec::{Message, MessageClass, MessageDecoder, MessageEncoder};
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         task::JoinSet,

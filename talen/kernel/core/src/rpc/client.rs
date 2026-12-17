@@ -198,11 +198,11 @@ impl Client {
                 };
 
                 let Some(mut inflight_request) = inflight_requests.get_mut(&key) else {
-                    tracing::warn!(
-                        ?key,
-                        ?inflight_requests,
-                        "No inflight request found for key"
-                    );
+                    // A response arriving after its request timed out (or was
+                    // cancelled) is an expected late delivery, not an anomaly.
+                    // Skip dumping the whole inflight table: it is large and
+                    // noisy, and the key alone identifies the late response.
+                    tracing::debug!(?key, "late RPC response with no inflight request");
                     continue;
                 };
 
@@ -212,7 +212,7 @@ impl Client {
                 match ret {
                     Ok(Some(rpc_packet)) => {
                         if let Err(err) = inflight_request.sender.send(rpc_packet) {
-                            tracing::warn!(
+                            tracing::debug!(
                                 ?err,
                                 ?key,
                                 "RPC response receiver is gone, removing inflight request"

@@ -37,12 +37,6 @@ use crate::{
 };
 use anyhow::Context;
 use cidr::Ipv4Inet;
-use talen_core::config::toml::ConfigLoader as _;
-use talen_core::gateway::magic_dns::{
-    MagicDnsQuery, MagicDnsQueryResolver, MagicDnsQueryResult, MagicDnsRecordSnapshot,
-    MagicDnsRecordStore, MagicDnsResolverRegistration, MagicDnsRoute,
-};
-use talen_core::instance::CorePacketPlane;
 use hickory_proto::op::{Edns, Header, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::LowerName;
 use hickory_proto::serialize::binary::{BinDecodable, BinEncoder};
@@ -58,6 +52,12 @@ use std::{
     net::Ipv4Addr,
     sync::Arc,
 };
+use talen_core::config::toml::ConfigLoader as _;
+use talen_core::gateway::magic_dns::{
+    MagicDnsQuery, MagicDnsQueryResolver, MagicDnsQueryResult, MagicDnsRecordSnapshot,
+    MagicDnsRecordStore, MagicDnsResolverRegistration, MagicDnsRoute,
+};
+use talen_core::instance::CorePacketPlane;
 
 pub(super) struct MagicDnsServerInstanceData {
     pub(super) dns_server: Server,
@@ -913,14 +913,14 @@ impl MagicDnsServerInstance {
 mod tests {
     use super::*;
     use crate::proto::api::instance::Route;
-    use talen_core::config::toml::{DnsConfig, DnsZoneConfig};
-    use talen_proto::core_config::{DnsRecordRaw, DnsRecordType};
     use hickory_proto::{
         op::{Message, Query},
         rr::{RData, RecordType},
     };
     use std::str::FromStr;
     use std::time::Duration;
+    use talen_core::config::toml::{DnsConfig, DnsZoneConfig};
+    use talen_proto::core_config::{DnsRecordRaw, DnsRecordType};
 
     type DomainConfigRecord = (Vec<String>, Vec<String>);
     type DomainConfigSpyCalls = Arc<Mutex<Vec<DomainConfigRecord>>>;

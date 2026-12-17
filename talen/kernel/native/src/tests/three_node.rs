@@ -9,6 +9,7 @@ use std::{
 
 #[cfg(feature = "wireguard")]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use rand::RngExt;
 use talen_core::{
     connectivity::protocol::raw::TunnelDialer,
     foundation::stats::{LabelSet, LabelType, MetricName, MetricSnapshot},
@@ -16,7 +17,6 @@ use talen_core::{
     socket::SocketListener,
     tunnel::Tunnel,
 };
-use rand::RngExt;
 use tokio::{net::UdpSocket, task::JoinSet};
 use x25519_dalek::StaticSecret;
 

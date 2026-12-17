@@ -1529,10 +1529,8 @@ mod tests {
 
     use super::SharedVirtualNicFlowAddr as FlowAddr;
     use super::*;
-    use talen_core::tunnel::{
-        TunnelError, ring::create_ring_tunnel_pair, wrapper::TunnelWrapper,
-    };
     use futures::FutureExt;
+    use talen_core::tunnel::{TunnelError, ring::create_ring_tunnel_pair, wrapper::TunnelWrapper};
     const IPV4_HEADER_MIN_LEN: usize = 20;
     const IPV6_HEADER_LEN: usize = 40;
     const TCP_HEADER_MIN_LEN: usize = 20;

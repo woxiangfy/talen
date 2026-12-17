@@ -30,7 +30,7 @@ use crate::foundation::time::{Duration, timeout};
 use super::{
     fec::{PeerConnFec, PeerConnFecIo},
     peer_conn_liveness::{FEATURE as LIVENESS_ECHO_FEATURE, PeerConnLiveness},
-    peer_conn_ping::PeerConnPinger,
+    peer_conn_ping::{PeerConnPinger, PingpongExit},
     peer_session::{PeerSession, PeerSessionAction},
 };
 use crate::peers::{
@@ -1437,8 +1437,12 @@ impl PeerConn {
                         }
                     } else if peer_mgr_hdr.packet_type == PacketType::Pong as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
-                        if let Err(e) = ctrl_sender.send(zc_packet) {
-                            tracing::error!(?e, "peer conn send ctrl resp error");
+                        // No subscriber means the ping task already timed out
+                        // or exited; the late Pong is harmless, not an error.
+                        if ctrl_sender.receiver_count() > 0
+                            && let Err(e) = ctrl_sender.send(zc_packet)
+                        {
+                            tracing::debug!(?e, "peer conn pong receiver gone before delivery");
                         }
                     } else if send_peer_packet_to_chan(&sender, zc_packet, ingress)
                         .await
@@ -1482,9 +1486,30 @@ impl PeerConn {
 
         self.tasks.spawn(
             async move {
-                pingpong.pingpong().await;
-
-                tracing::warn!(?pingpong, "pingpong task exit");
+                let exit = pingpong.pingpong().await;
+                match &exit {
+                    PingpongExit::ConsecutiveFailures {
+                        consecutive,
+                        failed_for,
+                    } => {
+                        tracing::warn!(
+                            ?pingpong,
+                            consecutive,
+                            failed_ms = failed_for.as_millis() as u64,
+                            "closing peer connection after consecutive pingpong timeouts"
+                        );
+                    }
+                    PingpongExit::TransportClosed { error } => {
+                        tracing::info!(
+                            ?pingpong,
+                            error = %error,
+                            "pingpong stopped because peer connection transport closed"
+                        );
+                    }
+                    PingpongExit::ControlLoopClosed => {
+                        tracing::debug!(?pingpong, "pingpong control loop closed");
+                    }
+                }
 
                 close_event_notifier.notify_close();
 

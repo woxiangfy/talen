@@ -183,9 +183,9 @@ impl RelayPeerMap {
                 "invalid relay peer or static pubkey".to_string(),
             )));
         }
-        let pubkey = info.noise_static_pubkey.ok_or_else(|| {
-            Error::RouteError(Some("remote static pubkey not found".to_string()))
-        })?;
+        let pubkey = info
+            .noise_static_pubkey
+            .ok_or_else(|| Error::RouteError(Some("remote static pubkey not found".to_string())))?;
         Ok(pubkey.to_vec())
     }
 

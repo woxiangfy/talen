@@ -5,12 +5,12 @@ use std::net::SocketAddr;
 use anyhow::Context;
 use talen_proto::{api::manage, common::FlagsPatch};
 
+use optionize::{Optionizable, Optionized};
 #[cfg(all(
     feature = "browser-config",
     any(test, all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 use talen_proto::common::Flags;
-use optionize::{Optionizable, Optionized};
 
 use crate::config::{
     MappedListenerPolicy, normalize_secure_mode_config,

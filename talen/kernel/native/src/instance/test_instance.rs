@@ -75,9 +75,7 @@ impl TestInstance {
         process_runtime: Arc<CoreProcessRuntime>,
         #[cfg(feature = "tun")] shared_virtual_nic_registry: ArcSharedVirtualNicRegistry,
         customize: impl FnOnce(
-            &mut talen_core::instance::CoreHostAdapters<
-                crate::instance::host::NativeInstanceHost,
-            >,
+            &mut talen_core::instance::CoreHostAdapters<crate::instance::host::NativeInstanceHost>,
         ),
     ) -> Self {
         let global_ctx = Arc::new(GlobalCtx::new(config.clone()));

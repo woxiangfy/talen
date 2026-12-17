@@ -1254,7 +1254,7 @@ impl SyncedRouteInfo {
         }
 
         for peer_id in &peer_ids {
-            tracing::warn!(?peer_id, "remove_peer from synced_route_info");
+            tracing::info!(?peer_id, "removed peer from synced_route_info");
         }
 
         {
@@ -2004,6 +2004,12 @@ impl VersionAndTouchTime {
 // restarted) without telling us.
 const INITIATOR_SESSION_LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 
+// A single failed route sync is usually a brief link hiccup; log it once on
+// entry, stay quiet during short retries, and escalate to ERROR only when the
+// peer stays unreachable long enough to matter.
+const SYNC_FAILURE_ERROR_AFTER: Duration = Duration::from_secs(30);
+const SYNC_FAILURE_ERROR_INTERVAL: Duration = Duration::from_secs(30);
+
 // if we need to sync route info with one peer, we create a SyncRouteSession with that peer.
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -2042,6 +2048,12 @@ struct SyncRouteSession {
 
     need_sync_initiator_info: AtomicBool,
 
+    // Track uninterrupted sync failure streaks so logs show one warning when
+    // the failure starts, periodic ERROR only if it persists, and a recovery
+    // line when it ends.
+    sync_failure_since: AtomicCell<Option<Instant>>,
+    sync_failure_last_error_log: AtomicCell<Option<Instant>>,
+
     rpc_tx_count: AtomicU32,
     rpc_rx_count: AtomicU32,
 
@@ -2076,6 +2088,9 @@ impl SyncRouteSession {
             state_revision: AtomicU64::new(0),
 
             need_sync_initiator_info: AtomicBool::new(false),
+
+            sync_failure_since: AtomicCell::new(None),
+            sync_failure_last_error_log: AtomicCell::new(None),
 
             rpc_tx_count: AtomicU32::new(0),
             rpc_rx_count: AtomicU32::new(0),
@@ -2220,13 +2235,67 @@ impl SyncRouteSession {
         self.need_sync_initiator_info.store(true, Ordering::Relaxed);
     }
 
+    // Must be called with the session lock held. Returns (entered_failure,
+    // should_log_escalated_error, failed_for).
+    fn record_sync_failure(&self) -> (bool, bool, Duration) {
+        let now = Instant::now();
+        let Some(since) = self.sync_failure_since.load() else {
+            self.sync_failure_since.store(Some(now));
+            self.sync_failure_last_error_log.store(None);
+            return (true, false, Duration::ZERO);
+        };
+        let failed_for = now.duration_since(since);
+        if failed_for >= SYNC_FAILURE_ERROR_AFTER {
+            let should_log = self
+                .sync_failure_last_error_log
+                .load()
+                .is_none_or(|last| now.duration_since(last) >= SYNC_FAILURE_ERROR_INTERVAL);
+            if should_log {
+                self.sync_failure_last_error_log.store(Some(now));
+                return (false, true, failed_for);
+            }
+        }
+        (false, false, failed_for)
+    }
+
+    // Must be called with the session lock held. Returns how long the failure
+    // streak lasted if this call ended one.
+    fn record_sync_success(&self) -> Option<Duration> {
+        let since = self.sync_failure_since.load()?;
+        self.sync_failure_since.store(None);
+        self.sync_failure_last_error_log.store(None);
+        Some(Instant::now().duration_since(since))
+    }
+
     // Must be called with the session lock held.
     fn update_remote_state_locked(&self, session_id: SessionId, is_initiator: bool) {
         let session_id_changed = session_id != self.dst_session_id.load(Ordering::Relaxed);
         let initiator_changed = is_initiator != self.dst_is_initiator.load(Ordering::Relaxed);
 
         if session_id_changed {
-            tracing::warn!(?self, ?session_id, "session id mismatch, clear saved info.");
+            let previous_session_id = self.dst_session_id.load(Ordering::Relaxed);
+            if previous_session_id == 0 {
+                // The first response after connecting records the peer's
+                // session id; this is the normal handshake, not a mismatch.
+                tracing::debug!(
+                    my_peer_id = self.my_peer_id,
+                    dst_peer_id = self.dst_peer_id,
+                    new_session_id = session_id,
+                    "remote route session initialized"
+                );
+            } else {
+                let saved_entries = self.dst_saved_conn_info_version.len()
+                    + self.dst_saved_peer_info_versions.len()
+                    + self.dst_saved_foreign_network_versions.len();
+                tracing::info!(
+                    my_peer_id = self.my_peer_id,
+                    dst_peer_id = self.dst_peer_id,
+                    previous_session_id,
+                    new_session_id = session_id,
+                    saved_entries,
+                    "remote route session replaced, clearing saved sync state"
+                );
+            }
             self.dst_session_id.store(session_id, Ordering::Relaxed);
             self.dst_saved_conn_info_version.clear();
             self.dst_saved_peer_info_versions.clear();
@@ -3589,13 +3658,34 @@ impl PeerRouteServiceImpl {
 
         match ret.as_ref() {
             Err(e) => {
-                tracing::error!(
-                    ?ret,
-                    ?my_peer_id,
-                    ?dst_peer_id,
-                    ?e,
-                    "sync_route_info failed"
-                );
+                let (entered, escalated, failed_for) = session.record_sync_failure();
+                if entered {
+                    tracing::warn!(
+                        ?ret,
+                        ?my_peer_id,
+                        ?dst_peer_id,
+                        ?e,
+                        "sync_route_info failed, entering retry state"
+                    );
+                } else if escalated {
+                    tracing::error!(
+                        ?ret,
+                        ?my_peer_id,
+                        ?dst_peer_id,
+                        ?e,
+                        failed_for_secs = failed_for.as_secs(),
+                        "sync_route_info still failing"
+                    );
+                } else {
+                    tracing::debug!(
+                        ?ret,
+                        ?my_peer_id,
+                        ?dst_peer_id,
+                        ?e,
+                        failed_for_secs = failed_for.as_secs(),
+                        "sync_route_info failed, retrying"
+                    );
+                }
                 session
                     .need_sync_initiator_info
                     .store(true, Ordering::Relaxed);
@@ -3617,7 +3707,34 @@ impl PeerRouteServiceImpl {
                             panic!("duplicate peer id");
                         }
                     } else {
-                        tracing::error!(?ret, ?my_peer_id, ?dst_peer_id, "sync_route_info failed");
+                        let (entered, escalated, failed_for) = session.record_sync_failure();
+                        if entered {
+                            tracing::warn!(
+                                ?ret,
+                                ?my_peer_id,
+                                ?dst_peer_id,
+                                error_code = err,
+                                "sync_route_info rejected by peer, entering retry state"
+                            );
+                        } else if escalated {
+                            tracing::error!(
+                                ?ret,
+                                ?my_peer_id,
+                                ?dst_peer_id,
+                                error_code = err,
+                                failed_for_secs = failed_for.as_secs(),
+                                "sync_route_info still rejected by peer"
+                            );
+                        } else {
+                            tracing::debug!(
+                                ?ret,
+                                ?my_peer_id,
+                                ?dst_peer_id,
+                                error_code = err,
+                                failed_for_secs = failed_for.as_secs(),
+                                "sync_route_info rejected by peer, retrying"
+                            );
+                        }
                         session
                             .need_sync_initiator_info
                             .store(true, Ordering::Relaxed);
@@ -3642,6 +3759,14 @@ impl PeerRouteServiceImpl {
                     }
                     session.update_last_sync_succ_timestamp(next_last_sync_succ_timestamp);
                     self.request_missing_peer_infos(&session, resp);
+                    if let Some(failed_for) = session.record_sync_success() {
+                        tracing::info!(
+                            ?my_peer_id,
+                            ?dst_peer_id,
+                            failed_for_ms = failed_for.as_millis() as u64,
+                            "sync_route_info recovered"
+                        );
+                    }
                 }
             }
         }
@@ -5976,12 +6101,7 @@ mod tests {
                 .update_my_conn_info(1, BTreeSet::from([2, 3]))
         );
         assert_eq!(
-            service
-                .synced_route_info
-                .conn_map
-                .read()
-                .keys()
-                .next_back(),
+            service.synced_route_info.conn_map.read().keys().next_back(),
             Some(&1)
         );
 

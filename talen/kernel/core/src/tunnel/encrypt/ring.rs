@@ -88,7 +88,9 @@ impl Encryptor for RingCipher {
         }
 
         let text_and_tag_len = payload_len - StandardAeadTail::SIZE + StandardAeadTail::TAG_SIZE;
-        let tail = StandardAeadTail::ref_from_suffix(packet.payload()).unwrap().1;
+        let tail = StandardAeadTail::ref_from_suffix(packet.payload())
+            .unwrap()
+            .1;
         let nonce = aead::Nonce::assume_unique_for_key(tail.nonce);
 
         self.cipher

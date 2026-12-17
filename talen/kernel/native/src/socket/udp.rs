@@ -4,6 +4,10 @@ use std::{
 };
 
 use async_trait::async_trait;
+#[cfg(unix)]
+use talen_core::socket::udp::{
+    MAX_UDP_DATAGRAM_SIZE, MAX_UDP_SESSION_DATAGRAM_SIZE, UdpSocketDatagram,
+};
 #[cfg(any(feature = "wireguard", test))]
 use talen_core::socket::{
     NetNamespace,
@@ -15,10 +19,6 @@ use talen_core::socket::{
         UdpBindOptions, UdpSocketPurpose, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
         VirtualUdpSocketFactory,
     },
-};
-#[cfg(unix)]
-use talen_core::socket::udp::{
-    MAX_UDP_DATAGRAM_SIZE, MAX_UDP_SESSION_DATAGRAM_SIZE, UdpSocketDatagram,
 };
 use tokio::net::UdpSocket;
 

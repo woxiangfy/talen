@@ -3003,9 +3003,7 @@ virtual_ip = "10.82.0.2/24"
     #[cfg(all(feature = "management", feature = "proxy-smoltcp-stack"))]
     mod port_forward_reload {
         use super::*;
-        use talen_proto::api::config::{
-            ConfigPatchAction, InstanceConfigPatch, PortForwardPatch,
-        };
+        use talen_proto::api::config::{ConfigPatchAction, InstanceConfigPatch, PortForwardPatch};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::sync::mpsc::UnboundedReceiver;
 

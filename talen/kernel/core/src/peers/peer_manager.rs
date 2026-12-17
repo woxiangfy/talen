@@ -2516,6 +2516,15 @@ struct PeerOutboundPacketRouterCounters {
     compress_tx_bytes_after: CounterHandle,
 }
 
+const SEND_CONGESTION_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct SendCongestionLog {
+    last_warn: Option<Instant>,
+    dropped_since_warn: u64,
+    dropped_total: u64,
+}
+
 pub(crate) struct PeerOutboundPacketRouter {
     my_peer_id: PeerId,
     context: ArcPeerContext,
@@ -2533,6 +2542,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     acl_filter: Arc<AclFilter>,
     is_secure_mode_enabled: bool,
     counters: PeerOutboundPacketRouterCounters,
+    send_congestion_log: std::sync::Mutex<SendCongestionLog>,
 }
 
 impl PeerOutboundPacketRouter {
@@ -2580,6 +2590,7 @@ impl PeerOutboundPacketRouter {
                 compress_tx_bytes_before,
                 compress_tx_bytes_after,
             },
+            send_congestion_log: std::sync::Mutex::new(SendCongestionLog::default()),
         }
     }
 
@@ -2931,7 +2942,7 @@ impl PeerOutboundPacketRouter {
             .set_latency_first(packet_policy.latency_first)
             .set_exit_node(is_exit_node);
 
-        let mut errs: Vec<Error> = vec![];
+        let mut errs: Vec<(PeerId, Error)> = vec![];
         let mut msg = Some(msg);
         let total_dst_peers = dst_peers.len();
         let should_mark_recent_traffic = should_mark_recent_traffic_for_fanout(total_dst_peers);
@@ -2940,7 +2951,7 @@ impl PeerOutboundPacketRouter {
                 self.mark_recent_traffic_with_policy(*peer_id, packet_policy);
             }
             if let Err(e) = self.check_p2p_only_before_send(*peer_id, packet_policy) {
-                errs.push(e);
+                errs.push((*peer_id, e));
                 continue;
             }
 
@@ -2978,7 +2989,7 @@ impl PeerOutboundPacketRouter {
             )
             .await
             {
-                errs.push(e);
+                errs.push((*peer_id, e));
             }
         }
 
@@ -2986,19 +2997,59 @@ impl PeerOutboundPacketRouter {
 
         if errs.is_empty() {
             Ok(())
+        } else if errs
+            .iter()
+            .all(|(_, error)| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
+        {
+            // Queue full is backpressure, not a fault. Per-peer drops are
+            // already counted by `peer_send_queue_full`; aggregate them here
+            // into one rate-limited warning that identifies the congested
+            // destination(s) without one ERROR line per dropped packet.
+            let congested_peers: Vec<PeerId> = errs.iter().map(|(peer_id, _)| *peer_id).collect();
+            self.note_send_congestion(ip_addr, total_dst_peers, &congested_peers);
+            Err(TunnelError::BufferFull.into())
         } else {
-            tracing::error!(?errs, "send_msg has error");
-            if errs
-                .iter()
-                .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
-            {
-                // Keep congestion distinguishable from fatal send failures,
-                // including when a fanout packet encounters multiple full queues.
-                Err(TunnelError::BufferFull.into())
-            } else {
-                Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
-            }
+            let failed_peers: Vec<PeerId> = errs.iter().map(|(peer_id, _)| *peer_id).collect();
+            tracing::error!(
+                ?errs,
+                ?failed_peers,
+                ?ip_addr,
+                dst_peer_count = total_dst_peers,
+                "send_msg has error"
+            );
+            Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
         }
+    }
+
+    fn note_send_congestion(
+        &self,
+        ip_addr: IpAddr,
+        dst_peer_count: usize,
+        congested_peers: &[PeerId],
+    ) {
+        let now = Instant::now();
+        let mut log = self.send_congestion_log.lock().unwrap();
+        log.dropped_since_warn += 1;
+        log.dropped_total += 1;
+        let should_warn = log
+            .last_warn
+            .is_none_or(|last| now.duration_since(last) >= SEND_CONGESTION_LOG_INTERVAL);
+        if !should_warn {
+            return;
+        }
+        let dropped_in_window = log.dropped_since_warn;
+        let total_dropped = log.dropped_total;
+        log.last_warn = Some(now);
+        log.dropped_since_warn = 0;
+        drop(log);
+        tracing::warn!(
+            ?ip_addr,
+            dst_peer_count,
+            ?congested_peers,
+            dropped_in_window,
+            total_dropped,
+            "outbound packet dropped because peer send queue is full (backpressure)"
+        );
     }
 }
 

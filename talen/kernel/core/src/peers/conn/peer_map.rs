@@ -588,9 +588,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            peers
-                .add_route(Arc::new(TestRelayRoute(Some(info))))
-                .await;
+            peers.add_route(Arc::new(TestRelayRoute(Some(info)))).await;
         }
         peers.add_route(Arc::new(TestRelayRoute(None))).await;
 

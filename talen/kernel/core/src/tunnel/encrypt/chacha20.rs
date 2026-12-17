@@ -146,7 +146,9 @@ mod tests {
 
         assert_eq!(packet1.payload(), packet2.payload());
 
-        let tail = StandardAeadTail::ref_from_suffix(packet1.payload()).unwrap().1;
+        let tail = StandardAeadTail::ref_from_suffix(packet1.payload())
+            .unwrap()
+            .1;
         assert_eq!(tail.nonce, nonce);
 
         cipher.decrypt(&mut packet1).unwrap();

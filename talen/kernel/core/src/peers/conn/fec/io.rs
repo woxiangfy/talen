@@ -11,7 +11,7 @@ use crate::{
     foundation::time::{Duration, Instant, sleep_until, timeout},
     packet::ZCPacket,
     tunnel::{
-        StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream, PacketDropLog,
+        PacketDropLog, StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
         filter::TunnelFilter,
         mpsc::{MpscTunnelReceiver, MpscTunnelSender},
     },

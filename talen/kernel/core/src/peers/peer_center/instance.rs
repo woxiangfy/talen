@@ -234,16 +234,23 @@ impl PeerCenterInstance {
     }
 
     async fn init_get_global_info_job(&self) {
+        const CENTER_FAILURE_ERROR_AFTER: Duration = Duration::from_secs(60);
+        const CENTER_FAILURE_ERROR_INTERVAL: Duration = Duration::from_secs(60);
+
         struct Ctx {
             global_peer_map: Arc<RwLock<GlobalPeerMap>>,
             global_peer_map_digest: Arc<AtomicCell<Digest>>,
             global_peer_map_update_time: Arc<AtomicCell<Instant>>,
+            center_failure_since: std::sync::Mutex<Option<Instant>>,
+            center_last_error_log: std::sync::Mutex<Option<Instant>>,
         }
 
         let ctx = Arc::new(Ctx {
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_digest: self.global_peer_map_digest.clone(),
             global_peer_map_update_time: self.global_peer_map_update_time.clone(),
+            center_failure_since: std::sync::Mutex::new(None),
+            center_last_error_log: std::sync::Mutex::new(None),
         });
 
         self.client
@@ -268,13 +275,61 @@ impl PeerCenterInstance {
                     )
                     .await;
 
-                let Ok(resp) = ret else {
-                    tracing::error!(
-                        "get global info from center server got error result: {:?}",
-                        ret
-                    );
-                    return Ok(10000);
+                let resp = match ret {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        let now = Instant::now();
+                        let mut failure_since = ctx.job_ctx.center_failure_since.lock().unwrap();
+                        let entered = failure_since.is_none();
+                        let since = *failure_since.get_or_insert(now);
+                        let failed_for = now.duration_since(since);
+                        drop(failure_since);
+
+                        if entered {
+                            tracing::warn!(
+                                ?err,
+                                "get global info from center server failed, entering retry state"
+                            );
+                        } else if failed_for >= CENTER_FAILURE_ERROR_AFTER {
+                            let should_log = {
+                                let mut last_log =
+                                    ctx.job_ctx.center_last_error_log.lock().unwrap();
+                                let should_log = last_log.is_none_or(|last| {
+                                    now.duration_since(last) >= CENTER_FAILURE_ERROR_INTERVAL
+                                });
+                                if should_log {
+                                    *last_log = Some(now);
+                                }
+                                should_log
+                            };
+                            if should_log {
+                                tracing::error!(
+                                    ?err,
+                                    failed_for_secs = failed_for.as_secs(),
+                                    "get global info from center server still failing"
+                                );
+                            }
+                        } else {
+                            tracing::debug!(
+                                ?err,
+                                failed_for_secs = failed_for.as_secs(),
+                                "get global info from center server failed, retrying"
+                            );
+                        }
+                        return Ok(10000);
+                    }
                 };
+
+                {
+                    let previous = ctx.job_ctx.center_failure_since.lock().unwrap().take();
+                    if let Some(since) = previous {
+                        *ctx.job_ctx.center_last_error_log.lock().unwrap() = None;
+                        tracing::info!(
+                            failed_for_secs = since.elapsed().as_secs(),
+                            "center server reachable again"
+                        );
+                    }
+                }
 
                 if resp == GetGlobalPeerMapResponse::default() {
                     // digest match, no need to update

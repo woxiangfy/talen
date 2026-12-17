@@ -17,6 +17,8 @@ use std::{
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use boringtun::x25519::{PublicKey, StaticSecret};
+use hkdf::Hkdf;
+use sha2::Sha256;
 use talen_core::{
     config::toml::VpnPortalConfig,
     gateway::vpn_portal::{
@@ -27,8 +29,6 @@ use talen_core::{
         udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
     },
 };
-use hkdf::Hkdf;
-use sha2::Sha256;
 use tokio::{sync::mpsc, task::JoinSet};
 
 use crate::{

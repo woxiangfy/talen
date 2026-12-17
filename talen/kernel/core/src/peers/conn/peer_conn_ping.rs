@@ -9,7 +9,7 @@ use std::{
 
 use rand::{RngExt as _, rng};
 use tokio::{
-    sync::{broadcast, mpsc::error::TrySendError},
+    sync::{broadcast, broadcast::error::RecvError, mpsc::error::TrySendError},
     task::JoinSet,
 };
 
@@ -28,6 +28,46 @@ use crate::{
 enum PingResponse {
     Pong(u128),
     LivenessEcho,
+}
+
+#[derive(Debug)]
+enum PingAttemptError {
+    Timeout,
+    ControlClosed,
+    Transport(Error),
+}
+
+impl std::fmt::Display for PingAttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "wait ping response timeout"),
+            Self::ControlClosed => write!(f, "pong control channel closed"),
+            Self::Transport(error) => write!(f, "send ping failed: {error}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum PingpongExit {
+    ConsecutiveFailures {
+        consecutive: u32,
+        failed_for: Duration,
+    },
+    TransportClosed {
+        error: String,
+    },
+    ControlLoopClosed,
+}
+
+const PINGPONG_MAX_CONSECUTIVE_FAILURES: u32 = 5;
+const PINGPONG_FAILURE_WINDOW: Duration = Duration::from_secs(30);
+
+fn should_close_for_pingpong_failure(
+    consecutive: u32,
+    failed_for: Duration,
+    failure_window: Duration,
+) -> bool {
+    consecutive >= PINGPONG_MAX_CONSECUTIVE_FAILURES && failed_for >= failure_window
 }
 
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -177,6 +217,7 @@ pub struct PeerConnPinger {
     network_name: String,
     liveness: PeerConnLiveness,
     max_interval: Duration,
+    failure_window: Duration,
 }
 
 impl std::fmt::Debug for PeerConnPinger {
@@ -216,6 +257,7 @@ impl PeerConnPinger {
             network_name,
             liveness,
             max_interval,
+            failure_window: PINGPONG_FAILURE_WINDOW,
         }
     }
 
@@ -230,12 +272,15 @@ impl PeerConnPinger {
         receiver: &mut broadcast::Receiver<ZCPacket>,
         seq: u32,
         liveness_token: Option<u8>,
-    ) -> Result<PingResponse, Error> {
+    ) -> Result<PingResponse, PingAttemptError> {
         let now = Instant::now();
         // should add seq here. so latency can be calculated more accurately
         let req = Self::new_ping_packet(self.my_peer_id, self.peer_id, seq);
         let req_len = req.buf_len() as u64;
-        self.sink.send(req).await?;
+        self.sink
+            .send(req)
+            .await
+            .map_err(|error| PingAttemptError::Transport(error.into()))?;
         self.context.record_control_tx(&self.network_name, req_len);
 
         let wait_for_pong = async {
@@ -252,11 +297,19 @@ impl PeerConnPinger {
                             break;
                         }
                     }
-                    Err(e) => {
-                        return Err(Error::WaitRespError(format!(
-                            "wait ping response error: {:?}",
-                            e
-                        )));
+                    Err(RecvError::Lagged(skipped)) => {
+                        // The control channel overflowed and dropped some pongs;
+                        // keep waiting for the matching seq until the deadline.
+                        tracing::debug!(
+                            skipped,
+                            seq,
+                            "pingpong control receiver lagged, still waiting for pong"
+                        );
+                        continue;
+                    }
+                    Err(RecvError::Closed) => {
+                        tracing::debug!("pingpong control receiver closed");
+                        return Err(PingAttemptError::ControlClosed);
                     }
                 }
             }
@@ -279,20 +332,19 @@ impl PeerConnPinger {
         tracing::trace!(?resp, "wait ping response done");
 
         if resp.is_err() {
-            return Err(Error::WaitRespError(
-                "wait ping response timeout".to_owned(),
-            ));
+            return Err(PingAttemptError::Timeout);
         }
 
         resp.unwrap()
     }
 
-    pub async fn pingpong(&mut self) {
+    pub(super) async fn pingpong(&mut self) -> PingpongExit {
         let my_node_id = self.my_peer_id;
 
         // one with 1% precision
         let loss_rate_stats_1 = WindowLatency::new(100);
-        // disconnect the connection if lost 5 pingpong consecutively
+        // disconnect the connection if probes keep failing for enough
+        // consecutive attempts over a sustained failure window
         let loss_counter = Arc::new(AtomicU32::new(0));
 
         let (trigger_sender, mut trigger_receiver) = tokio::sync::mpsc::channel(1);
@@ -323,6 +375,7 @@ impl PeerConnPinger {
 
         let mut req_seq = 0u32;
         let mut queue_delay_estimate = QueueDelayEstimate::default();
+        let mut failure_since: Option<Instant> = None;
         while trigger_receiver.recv().await.is_some() {
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
@@ -339,23 +392,50 @@ impl PeerConnPinger {
                 .await;
             req_seq = req_seq.wrapping_add(1);
 
-            if let Ok(response) = &ret {
-                // A liveness echo proves reachability, not prompt delivery of a
-                // queued packet. Only a matching Pong supplies an RTT sample.
-                if let PingResponse::Pong(lat) = response {
-                    let rtt_us = *lat as u32;
-                    self.latency_stats.record_latency(rtt_us);
-                    let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
-                    self.sink.set_max_queue_delay_us(max_delay_us);
+            match &ret {
+                Ok(response) => {
+                    // A liveness echo proves reachability, not prompt delivery of a
+                    // queued packet. Only a matching Pong supplies an RTT sample.
+                    if let PingResponse::Pong(lat) = response {
+                        let rtt_us = *lat as u32;
+                        self.latency_stats.record_latency(rtt_us);
+                        let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
+                        self.sink.set_max_queue_delay_us(max_delay_us);
+                    }
+                    if let Some(token) = liveness_token {
+                        self.liveness.finish_probe(token);
+                    }
+                    loss_rate_stats_1.record_latency(0);
+                    loss_counter.store(0, Ordering::Relaxed);
+                    failure_since = None;
                 }
-                if let Some(token) = liveness_token {
-                    self.liveness.finish_probe(token);
+                Err(PingAttemptError::Timeout) => {
+                    loss_rate_stats_1.record_latency(1);
+                    loss_counter.fetch_add(1, Ordering::Relaxed);
+                    let now = Instant::now();
+                    let since = *failure_since.get_or_insert(now);
+                    let failed_for = now.duration_since(since);
+                    let consecutive = loss_counter.load(Ordering::Relaxed);
+                    if should_close_for_pingpong_failure(
+                        consecutive,
+                        failed_for,
+                        self.failure_window,
+                    ) {
+                        return PingpongExit::ConsecutiveFailures {
+                            consecutive,
+                            failed_for,
+                        };
+                    }
                 }
-                loss_rate_stats_1.record_latency(0);
-                loss_counter.store(0, Ordering::Relaxed);
-            } else {
-                loss_rate_stats_1.record_latency(1);
-                loss_counter.fetch_add(1, Ordering::Relaxed);
+                Err(err) => {
+                    // A send failure or closed control channel means the
+                    // connection transport is going away; it is not a ping
+                    // latency timeout, so stop immediately with that cause.
+                    loss_rate_stats_1.record_latency(1);
+                    return PingpongExit::TransportClosed {
+                        error: err.to_string(),
+                    };
+                }
             }
 
             let loss_rate_1: f64 = loss_rate_stats_1.get_latency_us();
@@ -374,20 +454,11 @@ impl PeerConnPinger {
                 my_node_id
             );
 
-            if loss_counter.load(Ordering::Relaxed) >= 5 {
-                tracing::warn!(
-                    ?ret,
-                    ?self,
-                    ?loss_rate_1,
-                    ?loss_counter,
-                    "too many consecutive pingpong failures, closing the connection",
-                );
-                break;
-            }
-
             self.loss_rate_stats
                 .store((loss_rate_1 * 100.0) as u32, Ordering::Relaxed);
         }
+
+        PingpongExit::ControlLoopClosed
     }
 }
 
@@ -404,6 +475,26 @@ mod tests {
             Tunnel, filter::TunnelWithFilter, mpsc::MpscTunnel, ring::create_ring_tunnel_pair,
         },
     };
+
+    #[test]
+    fn pingpong_close_requires_both_consecutive_failures_and_window() {
+        let window = Duration::from_secs(30);
+        assert!(!should_close_for_pingpong_failure(
+            4,
+            Duration::from_secs(60),
+            window
+        ));
+        assert!(!should_close_for_pingpong_failure(
+            5,
+            Duration::from_secs(29),
+            window
+        ));
+        assert!(should_close_for_pingpong_failure(
+            5,
+            Duration::from_secs(30),
+            window
+        ));
+    }
 
     #[test]
     fn queue_delay_uses_recent_minimum_and_adapts_upward_gradually() {
@@ -479,9 +570,9 @@ mod tests {
             panic!("queued Ping was not delivered");
         });
         // 30s, not less: under loaded CI runners the queued Ping can sit behind a
-    // congested send queue for multiple seconds even though the mechanism under
-    // test (queue wait included in RTT) works fine; 5s was observed to expire.
-    let PingResponse::Pong(rtt) = timeout(Duration::from_secs(30), probe)
+        // congested send queue for multiple seconds even though the mechanism under
+        // test (queue wait included in RTT) works fine; 5s was observed to expire.
+        let PingResponse::Pong(rtt) = timeout(Duration::from_secs(30), probe)
             .await
             .unwrap()
             .unwrap()
@@ -569,6 +660,7 @@ mod tests {
             PeerConnLiveness::new(),
             Duration::from_secs(32),
         );
+        pinger.failure_window = Duration::from_secs(1);
 
         let ingress = tokio::spawn(async move {
             loop {

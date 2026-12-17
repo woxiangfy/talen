@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
+use strum::VariantArray as _;
 use talen_core::{
     config::peers::HostRoutingPolicy,
     instance::{CoreConnectivityMode, CoreInstanceHostConfig},
     peers::credential_manager::CredentialStorage,
 };
-use strum::VariantArray as _;
 
 #[cfg(feature = "management-rpc")]
 use crate::common::credential_manager::runtime_credential_storage;
@@ -161,11 +161,9 @@ mod tests {
         let cleared = TomlConfig::new_from_str("hostname = \"\"").unwrap();
 
         let initial =
-            talen_core::instance::CoreInstanceConfig::from_toml_with_host(&initial, &host)
-                .unwrap();
+            talen_core::instance::CoreInstanceConfig::from_toml_with_host(&initial, &host).unwrap();
         let cleared =
-            talen_core::instance::CoreInstanceConfig::from_toml_with_host(&cleared, &host)
-                .unwrap();
+            talen_core::instance::CoreInstanceConfig::from_toml_with_host(&cleared, &host).unwrap();
 
         assert_eq!(
             initial.peer.snapshot.runtime.core.node.hostname.as_deref(),
@@ -226,10 +224,8 @@ mod tests {
         use talen_core::config::toml::ConfigLoader as _;
 
         let global_ctx = get_mock_global_ctx();
-        let path = std::env::temp_dir().join(format!(
-            "easytier-e1-cred-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("easytier-e1-cred-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         global_ctx.config.set_credential_file(Some(path.clone()));
 

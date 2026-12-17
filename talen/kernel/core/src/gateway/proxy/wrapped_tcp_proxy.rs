@@ -4,8 +4,8 @@ use std::{
     sync::Arc,
 };
 
-use talen_proto::acl::{ChainType, Protocol};
 use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
+use talen_proto::acl::{ChainType, Protocol};
 
 use crate::{
     gateway::proxy::{

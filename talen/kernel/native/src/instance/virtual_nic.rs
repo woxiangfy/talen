@@ -1900,12 +1900,12 @@ mod tests {
     async fn mobile_configuration_registers_ipv6_and_tracks_public_updates() {
         use std::{net::UdpSocket, process::Command, sync::Arc, time::Duration};
 
+        use futures::{FutureExt, StreamExt};
+        use smoltcp::wire::{IpProtocol, Ipv6Packet};
         use talen_core::{
             host::packet::{HostPacket, HostPacketChannelSink, HostPacketReceiver},
             process_runtime::CoreProcessRuntime,
         };
-        use futures::{FutureExt, StreamExt};
-        use smoltcp::wire::{IpProtocol, Ipv6Packet};
         use tokio::sync::{Mutex, Notify, mpsc};
 
         use super::{IfConfiger, NicBackend, VirtualNicConfig};

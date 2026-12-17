@@ -1,5 +1,5 @@
-use talen_core::socket::SocketContext;
 use futures::Future;
+use talen_core::socket::SocketContext;
 
 #[cfg(target_os = "linux")]
 use nix::sched::{CloneFlags, setns};

@@ -32,8 +32,7 @@ pub use mobile_tun::{attach_mobile_tun_fd, get_mobile_tun_config};
 #[cfg(feature = "management-rpc")]
 pub type NativeInstanceManager = InstanceManager<NativeInstanceFactory>;
 #[cfg(feature = "management")]
-pub type NativeProcessManagement =
-    talen_core::management::ProcessManagement<NativeInstanceFactory>;
+pub type NativeProcessManagement = talen_core::management::ProcessManagement<NativeInstanceFactory>;
 
 #[cfg(feature = "management-rpc")]
 pub fn native_instance_manager() -> NativeInstanceManager {
@@ -444,9 +443,7 @@ mod tests {
             config::{gateway::PortForwardConfig, runtime::CoreInstanceRuntimeConfig},
             instance::CoreInstanceConfig,
         };
-        use talen_proto::api::config::{
-            ConfigPatchAction, InstanceConfigPatch, PortForwardPatch,
-        };
+        use talen_proto::api::config::{ConfigPatchAction, InstanceConfigPatch, PortForwardPatch};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         for multi_thread in [false, true] {

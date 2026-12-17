@@ -3,11 +3,11 @@ use std::{
     sync::Arc,
 };
 
+use socket2::Socket;
 use talen_core::{
     gateway::proxy::icmp_host::{IcmpProxyHost, IcmpProxySocket, ProxyRuntimeError},
     socket::SocketContext,
 };
-use socket2::Socket;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 

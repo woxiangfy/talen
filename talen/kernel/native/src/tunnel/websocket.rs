@@ -4,11 +4,6 @@ use crate::{proto::common::TunnelInfo, socket::tcp::RuntimeTcpSocket};
 use anyhow::Context as _;
 use bytes::BytesMut;
 use cidr::IpCidr;
-use talen_core::{
-    packet::{ZCPacket, ZCPacketType},
-    socket::tcp::VirtualTcpSocket,
-    tunnel::{IpVersion, Tunnel, TunnelError, wrapper::TunnelWrapper},
-};
 use forwarded_header_value::ForwardedHeaderValue;
 use futures::{Sink, StreamExt};
 use std::{
@@ -17,6 +12,11 @@ use std::{
     sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::Duration,
+};
+use talen_core::{
+    packet::{ZCPacket, ZCPacketType},
+    socket::tcp::VirtualTcpSocket,
+    tunnel::{IpVersion, Tunnel, TunnelError, wrapper::TunnelWrapper},
 };
 use tokio::{net::TcpListener, time::timeout};
 use tokio_rustls::TlsAcceptor;
@@ -412,9 +412,9 @@ where
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use talen_core::socket::SocketListener;
     use futures::SinkExt;
     use std::io;
+    use talen_core::socket::SocketListener;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpSocket,

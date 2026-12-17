@@ -1,12 +1,12 @@
 use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Context as _;
+use optionize::Optionized as _;
 use talen_proto::api::config::{
     self, AclPatch, ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, Patchable,
     PortForwardPatch, ProxyNetworkPatch, RoutePatch, UrlPatch, VpnPortalClientPatch,
 };
 use talen_proto::common::FlagsPatch;
-use optionize::Optionized as _;
 
 use crate::{
     config::{

@@ -1,19 +1,19 @@
-use talen_proto::core_config::{DnsRecordRaw, DnsRecordType};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::Duration;
+use talen_proto::core_config::{DnsRecordRaw, DnsRecordType};
 
 use cidr::Ipv4Inet;
+use hickory_client::client::{Client, ClientHandle as _};
+use hickory_proto::rr;
+use hickory_proto::runtime::TokioRuntimeProvider;
+use hickory_proto::udp::UdpClientStream;
 use talen_core::{
     config::toml::{DnsConfig, DnsZoneConfig},
     host::packet::{HostPacket, HostPacketChannelSink, HostPacketReceiver},
     process_runtime::CoreProcessRuntime,
 };
-use hickory_client::client::{Client, ClientHandle as _};
-use hickory_proto::rr;
-use hickory_proto::runtime::TokioRuntimeProvider;
-use hickory_proto::udp::UdpClientStream;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -407,8 +407,8 @@ async fn test_magic_dns_update_replaces_records_for_same_client() {
 
 #[cfg(target_os = "linux")]
 async fn dns_address(server: &MagicDnsServerInstance, name: &str) -> Option<Ipv4Addr> {
-    use talen_core::gateway::magic_dns::{MagicDnsQuery, MagicDnsQueryResolver};
     use hickory_proto::op::{Message, Query};
+    use talen_core::gateway::magic_dns::{MagicDnsQuery, MagicDnsQueryResolver};
 
     let mut message = Message::new();
     message.add_query(Query::query(name.parse().unwrap(), rr::RecordType::A));

@@ -6,8 +6,8 @@
 
 use anyhow::Context as _;
 use cidr::Ipv6Cidr;
-use talen_proto::common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo};
 use serde::{Deserialize, Serialize};
+use talen_proto::common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo};
 
 use crate::proto::acl::{Acl, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule};
 

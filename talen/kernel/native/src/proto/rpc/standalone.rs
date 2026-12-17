@@ -57,9 +57,7 @@ pub fn runtime_udp_tunnel_listener(
 
 #[cfg(test)]
 mod tests {
-    use talen_core::{
-        connectivity::protocol::raw::TunnelDialer as _, socket::SocketListener as _,
-    };
+    use talen_core::{connectivity::protocol::raw::TunnelDialer as _, socket::SocketListener as _};
 
     use crate::proto::rpc::standalone::{
         StandAloneServer, runtime_rpc_dialer, runtime_rpc_listener, runtime_udp_tunnel_dialer,

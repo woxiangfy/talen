@@ -1,7 +1,7 @@
 #![deny(warnings)]
 
-use chrono::prelude::*;
 use chrono::LocalResult;
+use chrono::prelude::*;
 use std::{
     convert::TryFrom,
     fs::{self, File, OpenOptions},

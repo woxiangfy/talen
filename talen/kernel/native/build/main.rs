@@ -65,10 +65,7 @@ fn check_locale() {
 }
 
 fn git_output(args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .output()
-        .ok()?;
+    let output = std::process::Command::new("git").args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -124,7 +121,11 @@ fn version_string() -> String {
     }
 
     let Some(hash) = git_output(&["rev-parse", "--short=8", "HEAD"]) else {
-        return if dirty { format!("{version}+dirty") } else { version };
+        return if dirty {
+            format!("{version}+dirty")
+        } else {
+            version
+        };
     };
     if dirty {
         format!("{version}+g{hash}.dirty")

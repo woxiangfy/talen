@@ -59,7 +59,9 @@ impl Encryptor for OpenSslCipher {
         }
 
         let (cipher, key) = self.cipher_and_key();
-        let tail = StandardAeadTail::ref_from_suffix(packet.payload()).unwrap().1;
+        let tail = StandardAeadTail::ref_from_suffix(packet.payload())
+            .unwrap()
+            .1;
         let mut decrypter = Crypter::new(cipher, Mode::Decrypt, key, Some(&tail.nonce))
             .map_err(|_| Error::DecryptionFailed)?;
         decrypter
