@@ -62,6 +62,7 @@ use super::{
         PeerPacketPolicy, PeerStunInfoSource,
     },
     credential_manager::{CredentialManager, CredentialStorage},
+    access_card_manager::{AccessCardManager, AccessCardStorage},
     error::Error,
     foreign_network::client::ForeignNetworkClient,
     foreign_network::{ForeignNetworkEntryInfo, ForeignNetworkManager, ForeignNetworkRpcRegistrar},
@@ -395,7 +396,8 @@ pub(crate) async fn add_new_peer_conn(
     peer_map: &PeerMap,
     local_identity: &NetworkIdentity,
     local_secure_mode: bool,
-    peer_conn: PeerConn,
+    access_card: Option<Arc<AccessCardManager>>,
+    mut peer_conn: PeerConn,
 ) -> Result<PeerId, Error> {
     let peer_identity = peer_conn.get_network_identity();
     let conn_info = peer_conn.get_conn_info();
@@ -430,9 +432,54 @@ pub(crate) async fn add_new_peer_conn(
             "network identity not match".to_string(),
         ));
     }
+
+    // Access-card admission (plan 5.1): after identity/secure-mode checks,
+    // before PeerMap registration. Attached-ring channels are exempt.
+    let card_exempt = peer_conn.is_attached();
+    let card_mgr = access_card.filter(|_| !card_exempt);
+    let verified_card_id = match card_mgr.as_ref() {
+        Some(manager) => peer_conn.run_card_auth().await?,
+        None => None,
+    };
+
     let peer_id = peer_conn.get_peer_id();
+    let conn_id = peer_conn.get_conn_id();
+    let close_waiter = peer_conn.close_notifier().get_waiter().await;
     peer_map.add_new_peer_conn(peer_conn).await?;
+
+    // Binding registration happens after PeerMap registration so that a
+    // concurrent revoke is serialized against this recheck by the manager
+    // lock: either the revoke snapshot contains this conn (and closes it) or
+    // the recheck below fails and we close it here (plan 6.3).
+    if let Some(manager) = card_mgr.as_ref() {
+        if let Some(card_id) = verified_card_id {
+            if !manager.register_binding(&card_id, peer_id, conn_id) {
+                if let Err(e) = peer_map.close_peer_conn(peer_id, &conn_id).await {
+                    tracing::warn!(?e, ?peer_id, ?conn_id, "failed to close conn whose card was revoked during admission");
+                }
+                return Err(Error::SecretKeyError(
+                    "access card was revoked or expired during admission".to_string(),
+                ));
+            }
+            let manager_for_cleanup = card_mgr.clone().unwrap();
+            tasks_spawn_binding_cleanup(manager_for_cleanup, close_waiter, peer_id, conn_id);
+        }
+    }
     Ok(peer_id)
+}
+
+fn tasks_spawn_binding_cleanup(
+    manager: Arc<AccessCardManager>,
+    close_waiter: Option<tokio::sync::broadcast::Receiver<()>>,
+    peer_id: PeerId,
+    conn_id: PeerConnId,
+) {
+    tokio::spawn(async move {
+        if let Some(mut waiter) = close_waiter {
+            let _ = waiter.recv().await;
+        }
+        manager.on_conn_closed(peer_id, conn_id);
+    });
 }
 
 pub(crate) async fn close_untrusted_credential_peers<F>(
@@ -839,6 +886,7 @@ impl PeerManagerCore {
         public_ipv6_runtime: Arc<CorePublicIpv6Runtime>,
         events: Arc<dyn CoreEventSink>,
         credential_storage: Option<Arc<dyn CredentialStorage>>,
+        access_card_storage: Option<Arc<dyn AccessCardStorage>>,
         foreign_rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
     ) -> anyhow::Result<Self> {
         let initial_acl = runtime_config.snapshot().services.acl.build()?;
@@ -942,6 +990,7 @@ impl PeerManagerCore {
                 stun_info_source: Some(stun_info_source),
                 events,
                 credential_storage,
+                access_card_storage,
             },
         ));
         context
@@ -1183,6 +1232,23 @@ impl PeerManagerCore {
 
     pub(crate) fn credential_manager(&self) -> Arc<CredentialManager> {
         self.context.credential_manager()
+    }
+
+    pub fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
+        self.context.access_card_manager()
+    }
+
+    /// Closes every `(peer_id, conn_id)` binding returned by an access-card
+    /// revoke/expiry operation, counting the connections that were actually
+    /// closed.
+    pub async fn close_peer_conns(&self, bindings: Vec<(PeerId, PeerConnId)>) -> usize {
+        let mut closed = 0;
+        for (peer_id, conn_id) in bindings {
+            if self.close_peer_conn(peer_id, &conn_id).await.is_ok() {
+                closed += 1;
+            }
+        }
+        closed
     }
 
     pub(crate) fn register_ephemeral_credential(
@@ -2114,10 +2180,12 @@ impl PeerConnectionAdmission {
                 .as_ref()
                 .map(|cfg| cfg.enabled)
                 .unwrap_or(false);
+            let access_card = self.context.access_card_manager();
             let peer_id = add_new_peer_conn(
                 self.peers.as_ref(),
                 &local_identity,
                 local_secure_mode,
+                access_card,
                 peer,
             )
             .await?;
@@ -2232,6 +2300,7 @@ impl PeerConnectionAdmission {
                 self.peers.as_ref(),
                 &local_identity,
                 local_secure_mode,
+                self.context.access_card_manager(),
                 conn,
             )
             .await
@@ -2407,7 +2476,40 @@ impl PeerMaintenanceTasks {
         self.spawn_recent_traffic_gc_routine(tasks).await;
         self.spawn_peer_session_gc_routine(tasks).await;
         self.spawn_credential_gc_routine(tasks).await;
+        self.spawn_access_card_gc_routine(tasks).await;
         self.spawn_traffic_metrics_gc_routine(tasks).await;
+    }
+
+    /// Fixates expired cards into the terminal state and closes all
+    /// connections bound to them (plan 6.4: 1s sweep as a safety net for the
+    /// real-time expiry checks on the verify path).
+    async fn spawn_access_card_gc_routine(&self, tasks: &Mutex<JoinSet<()>>) {
+        let context = self.context.clone();
+        let peer_map = self.peer_map.clone();
+        tasks.lock().await.spawn(async move {
+            loop {
+                if let Some(manager) = context.access_card_manager() {
+                    for (card_id, bindings) in manager.collect_expired() {
+                        tracing::info!(
+                            ?card_id,
+                            conns = bindings.len(),
+                            "closing connections bound to expired access card"
+                        );
+                        for (peer_id, conn_id) in bindings {
+                            if let Err(e) = peer_map.close_peer_conn(peer_id, &conn_id).await {
+                                tracing::debug!(
+                                    ?e,
+                                    ?peer_id,
+                                    ?conn_id,
+                                    "failed to close expired-card connection"
+                                );
+                            }
+                        }
+                    }
+                }
+                crate::foundation::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
     }
 
     async fn spawn_clean_peer_without_conn_routine(&self, tasks: &Mutex<JoinSet<()>>) {
@@ -3811,6 +3913,7 @@ mod tests {
                 public_ipv6_runtime,
                 Arc::new(()),
                 None,
+                None,
                 Arc::new(()),
             )
         }
@@ -4427,6 +4530,7 @@ mod tests {
             packet_tx,
             public_ipv6_runtime,
             events.clone(),
+            None,
             None,
             Arc::new(()),
         )

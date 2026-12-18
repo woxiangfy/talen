@@ -113,6 +113,10 @@ pub enum PacketType {
     NoiseHandshakeMsg3 = 15,
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
+    // Access-card authentication, see peers/access_card_manager.rs.
+    CardAuthChallenge = 22,
+    CardAuthResponse = 23,
+    CardAuthResult = 24,
 
     // used internally,
     DataWithKcpSrcModified = 18,

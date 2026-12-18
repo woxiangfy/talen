@@ -212,6 +212,7 @@ impl CoreInstanceConfig {
             _ => host.hostname_fallback.clone().unwrap_or_default(),
         };
         let acl = config.get_acl();
+        let access_control = config.get_access_control();
         let peers = config
             .get_peers()
             .into_iter()
@@ -278,7 +279,17 @@ impl CoreInstanceConfig {
                 max_direct_conns_per_peer_in_foreign_network:
                     MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK,
                 hmac_secret_digest: false,
+                access_control: access_control.clone(),
             });
+        if let Some(access_control) = &access_control {
+            let policy_enabled =
+                access_control.require_card || access_control.verify_card_on_outbound;
+            if policy_enabled && access_control.card_store_file.is_none() {
+                anyhow::bail!(
+                    "[access_control] card admission is enabled but card_store_file is not configured"
+                );
+            }
+        }
         let peer = PortablePeerManagerConfig {
             snapshot: peer_snapshot,
             route_algo: RouteAlgoType::Ospf,

@@ -288,6 +288,8 @@ impl InstanceRuntimeHost for () {
 /// Callers provide this bundle and one normalized [`CoreInstanceConfig`] to
 /// [`CoreInstance::new`]. Core constructs and owns every portable runtime
 /// Module behind that seam.
+use crate::peers::access_card_manager::AccessCardStorage;
+
 pub struct CoreHostAdapters<H>
 where
     H: CoreInstanceHost,
@@ -305,6 +307,7 @@ where
     pub instance_runtime: Arc<dyn InstanceRuntimeHost>,
     pub events: Arc<dyn CoreEventSink>,
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
+    pub access_card_storage: Option<Arc<dyn AccessCardStorage>>,
     #[cfg(feature = "wrapped-transport")]
     pub wrapped_transports: WrappedTransportEngines,
     pub protocol: Option<Arc<dyn ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket>>>,
@@ -366,6 +369,7 @@ where
             instance_runtime: Arc::new(()),
             events: Arc::new(()),
             credential_storage: None,
+            access_card_storage: None,
             #[cfg(feature = "wrapped-transport")]
             wrapped_transports: WrappedTransportEngines::default(),
             protocol: None,
@@ -555,6 +559,7 @@ where
             public_ipv6_runtime.clone(),
             events.clone(),
             adapters.credential_storage.take(),
+            adapters.access_card_storage.take(),
             foreign_rpc_registrar,
         )?);
         let config = config.connectivity;
@@ -578,6 +583,7 @@ where
             instance_runtime,
             events,
             credential_storage: _,
+            access_card_storage: _,
             #[cfg(feature = "wrapped-transport")]
             wrapped_transports,
             protocol,

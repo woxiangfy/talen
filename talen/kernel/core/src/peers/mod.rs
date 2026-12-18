@@ -1,4 +1,5 @@
 pub(crate) mod acl;
+pub mod access_card_manager;
 pub(crate) mod admission;
 pub(crate) mod attached;
 pub(crate) mod conn;

@@ -33,6 +33,7 @@ use crate::{
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
+        access_card_manager::{AccessCardManager, AccessCardStorage},
         conn::fec::PeerConnFecMetrics,
         credential_manager::{CredentialManager, CredentialStorage},
         util::shrink_dashmap,
@@ -84,6 +85,7 @@ pub struct PeerRuntimeSnapshotInput {
     pub ospf_update_my_foreign_network_interval_sec: u64,
     pub max_direct_conns_per_peer_in_foreign_network: usize,
     pub hmac_secret_digest: bool,
+    pub access_control: Option<crate::config::AccessControlConfig>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,6 +135,7 @@ impl PeerRuntimeSnapshot {
             ospf_update_my_foreign_network_interval_sec,
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
+            access_control,
         } = input;
         let feature_flags = PeerFeatureFlag {
             kcp_input: !flags.disable_kcp_input,
@@ -192,6 +195,7 @@ impl PeerRuntimeSnapshot {
             ospf_update_my_foreign_network_interval_sec,
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
+            access_control,
         }
     }
 
@@ -260,6 +264,7 @@ pub(crate) struct CorePeerContextAdapters {
     pub stun_info_source: Option<Arc<dyn PeerStunInfoSource>>,
     pub events: Arc<dyn CoreEventSink>,
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
+    pub access_card_storage: Option<Arc<dyn AccessCardStorage>>,
 }
 
 /// Peer context backed by one core-owned submitted snapshot and its instance
@@ -272,6 +277,7 @@ pub(crate) struct CorePeerContext {
     limiter_state: Mutex<CoreLimiterState>,
     stats_manager: Arc<StatsManager>,
     credentials: Arc<CredentialManager>,
+    access_cards: Option<Arc<AccessCardManager>>,
     trusted_keys: Arc<TrustedKeyMapManager>,
     send_queue_slots: Arc<Semaphore>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
@@ -317,6 +323,9 @@ impl CorePeerContext {
                 .credential_storage
                 .map_or_else(CredentialManager::new, CredentialManager::from_storage),
         );
+        let access_cards = adapters
+            .access_card_storage
+            .map(|storage| Arc::new(AccessCardManager::from_storage(storage)));
         Self {
             config,
             avoid_relay_data_preference,
@@ -325,6 +334,7 @@ impl CorePeerContext {
             limiter_state: Mutex::new(CoreLimiterState::default()),
             stats_manager,
             credentials,
+            access_cards,
             trusted_keys: Arc::new(TrustedKeyMapManager::new()),
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
@@ -347,6 +357,10 @@ impl CorePeerContext {
 
     pub fn credential_manager(&self) -> Arc<CredentialManager> {
         self.credentials.clone()
+    }
+
+    pub fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
+        self.access_cards.clone()
     }
 
     fn record_control_metric(
@@ -575,6 +589,16 @@ pub(crate) trait PeerContext: Send + Sync {
     }
 
     fn secure_mode(&self) -> Option<SecureModeConfig> {
+        None
+    }
+
+    /// Per-node access-card admission policy; `None` disables card auth.
+    fn access_control(&self) -> Option<crate::config::AccessControlConfig> {
+        None
+    }
+
+    /// Access-card manager when a card store is configured.
+    fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
         None
     }
 
@@ -816,6 +840,14 @@ impl PeerContext for CorePeerContext {
 
     fn secure_mode(&self) -> Option<SecureModeConfig> {
         self.snapshot().runtime.secure_mode.clone()
+    }
+
+    fn access_control(&self) -> Option<crate::config::AccessControlConfig> {
+        self.snapshot().access_control.clone()
+    }
+
+    fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
+        self.access_cards.clone()
     }
 
     fn stun_info(&self) -> StunInfo {
@@ -1162,6 +1194,7 @@ pub(crate) mod tests {
             stun_info_source: Some(Arc::new(())),
             events,
             credential_storage: None,
+            access_card_storage: None,
         }
     }
 
@@ -1189,6 +1222,7 @@ pub(crate) mod tests {
 
     fn host_snapshot_input(flags: Flags, acl: Option<Acl>) -> PeerRuntimeSnapshotInput {
         PeerRuntimeSnapshotInput {
+            access_control: None,
             node: NodeConfig {
                 peer_id: None,
                 instance_id: Some([7; 16]),
@@ -1742,6 +1776,7 @@ pub(crate) mod tests {
                 stun_info_source,
                 events: Arc::new(()),
                 credential_storage: None,
+                access_card_storage: None,
             },
         )
     }

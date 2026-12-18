@@ -25,7 +25,8 @@ use crate::{
     common::{config::TomlConfig, global_ctx::GlobalCtx},
     host_runtime::native_host_runtime,
     instance::config::{
-        compact_runtime_core_host_config, runtime_core_host_config, runtime_peer_credential_storage,
+        compact_runtime_core_host_config, runtime_access_card_storage,
+        runtime_core_host_config, runtime_peer_credential_storage,
     },
     instance::listeners::RuntimeExternalListenerFactory,
     instance::runtime_host::NativeInstanceRuntimeHost,
@@ -233,6 +234,9 @@ fn configure_runtime_core_host_adapters(
     adapters.config = host_config.clone();
     adapters.credential_storage = (!host_config.ignore_unsupported_config)
         .then(|| runtime_peer_credential_storage(&global_ctx))
+        .flatten();
+    adapters.access_card_storage = (!host_config.ignore_unsupported_config)
+        .then(|| runtime_access_card_storage(&global_ctx))
         .flatten();
     adapters.events = global_ctx.clone();
     #[cfg(feature = "wrapped-transport")]

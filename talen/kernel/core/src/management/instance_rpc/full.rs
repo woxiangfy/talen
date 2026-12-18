@@ -4,17 +4,23 @@ use talen_proto::{
     api::{
         config::ConfigRpc,
         instance::{
-            AclManageRpc, ConnectorManageRpc, CredentialInfo, CredentialManageRpc,
-            GenerateCredentialRequest, GenerateCredentialResponse, GetAclStatsRequest,
-            GetAclStatsResponse, GetPrometheusStatsRequest, GetPrometheusStatsResponse,
-            GetStatsRequest, GetStatsResponse, GetVpnPortalInfoRequest, GetVpnPortalInfoResponse,
-            GetWhitelistRequest, GetWhitelistResponse, ListCredentialsRequest,
-            ListCredentialsResponse, ListMappedListenerRequest, ListMappedListenerResponse,
-            ListPortForwardRequest, ListPortForwardResponse, MappedListener,
-            MappedListenerManageRpc, MetricSnapshot, PeerManageRpc, PortForwardManageRpc,
-            RevokeCredentialRequest, RevokeCredentialResponse, StatsRpc, UpsertCredentialRequest,
-            UpsertCredentialResponse, VpnPortalClientInfo, VpnPortalClientState, VpnPortalInfo,
-            VpnPortalRpc,
+            AccessCardManageRpc, AccessCardView, AclManageRpc, ConnectorManageRpc,
+            CredentialInfo, CredentialManageRpc, GenerateCredentialRequest,
+            GenerateCredentialResponse, GetAclStatsRequest, GetAclStatsResponse,
+            GetPrometheusStatsRequest, GetPrometheusStatsResponse, GetStatsRequest,
+            GetStatsResponse, GetVpnPortalInfoRequest, GetVpnPortalInfoResponse,
+            GetWhitelistRequest, GetWhitelistResponse, ImportOutboundAccessCardRequest,
+            ImportOutboundAccessCardResponse, IssueAccessCardRequest,
+            IssueAccessCardResponse, ListCredentialsRequest, ListCredentialsResponse,
+            ListIssuedAccessCardsRequest, ListIssuedAccessCardsResponse,
+            ListMappedListenerRequest, ListMappedListenerResponse, ListOutboundAccessCardsRequest,
+            ListOutboundAccessCardsResponse, ListPortForwardRequest, ListPortForwardResponse,
+            MappedListener, MappedListenerManageRpc, MetricSnapshot, OutboundAccessCardView,
+            PeerManageRpc, PortForwardManageRpc, RemoveOutboundAccessCardRequest,
+            RemoveOutboundAccessCardResponse, RevokeAccessCardRequest, RevokeAccessCardResponse,
+            RevokeCredentialRequest, RevokeCredentialResponse, StatsRpc, UpdateAccessCardRequest,
+            UpdateAccessCardResponse, UpsertCredentialRequest, UpsertCredentialResponse,
+            VpnPortalClientInfo, VpnPortalClientState, VpnPortalInfo, VpnPortalRpc,
         },
     },
     common::PortForwardConfigPb,
@@ -32,8 +38,11 @@ use crate::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, InstanceManager},
     },
-    peers::credential_manager::{
-        CredentialCreateOptions, CredentialInfo as CoreCredentialInfo, CredentialUpsertOptions,
+    peers::{
+        access_card_manager::CardState,
+        credential_manager::{
+            CredentialCreateOptions, CredentialInfo as CoreCredentialInfo, CredentialUpsertOptions,
+        },
     },
 };
 
@@ -90,6 +99,9 @@ where
         }
         "api.instance.CredentialManageRpcService" => {
             CredentialManageRpc::json_call_method(&rpc, ctrl, method_name, payload).await
+        }
+        "api.instance.AccessCardManageRpcService" => {
+            AccessCardManageRpc::json_call_method(&rpc, ctrl, method_name, payload).await
         }
         "api.config.ConfigRpcService" => {
             ConfigRpc::json_call_method(&rpc, ctrl, method_name, payload).await
@@ -388,6 +400,150 @@ where
                 .map(credential_info_to_api)
                 .collect(),
         })
+    }
+}
+
+fn access_card_state_str(state: CardState) -> &'static str {
+    match state {
+        CardState::Active => "active",
+        CardState::Revoked => "revoked",
+        CardState::Expired => "expired",
+    }
+}
+
+fn parse_uuid_argument(value: &str, argument: &str) -> rpc_types::error::Result<uuid::Uuid> {
+    uuid::Uuid::parse_str(value)
+        .map_err(|_| anyhow::anyhow!("invalid {argument}: {value}").into())
+}
+
+#[async_trait::async_trait]
+impl<F, H> AccessCardManageRpc for InstanceManagementRpc<F>
+where
+    F: InstanceFactory<Instance = CoreInstance<H>>,
+    H: CoreInstanceHost,
+{
+    type Controller = BaseController;
+
+    async fn issue_access_card(
+        &self,
+        _: BaseController,
+        request: IssueAccessCardRequest,
+    ) -> rpc_types::error::Result<IssueAccessCardResponse> {
+        let (issuer_id, card_id, token) = self
+            .instance(request.instance.as_ref())?
+            .issue_access_card(request.label, request.expires_at_unix)
+            .await?;
+        Ok(IssueAccessCardResponse {
+            issuer_id: issuer_id.to_string(),
+            card_id: card_id.to_string(),
+            token,
+        })
+    }
+
+    async fn list_issued_access_cards(
+        &self,
+        _: BaseController,
+        request: ListIssuedAccessCardsRequest,
+    ) -> rpc_types::error::Result<ListIssuedAccessCardsResponse> {
+        Ok(ListIssuedAccessCardsResponse {
+            cards: self
+                .instance(request.instance.as_ref())?
+                .list_issued_access_cards()
+                .into_iter()
+                .map(|card| AccessCardView {
+                    card_id: card.card_id.to_string(),
+                    label: card.label,
+                    expires_at_unix: card.expires_at,
+                    state: access_card_state_str(card.state).to_owned(),
+                    created_at_unix: card.created_at,
+                    revoked_at_unix: card.revoked_at,
+                    expired_at_unix: card.expired_at,
+                    last_used_at_unix: card.last_used_at,
+                    bound_conns: card.bound_conns as u32,
+                })
+                .collect(),
+        })
+    }
+
+    async fn revoke_access_card(
+        &self,
+        _: BaseController,
+        request: RevokeAccessCardRequest,
+    ) -> rpc_types::error::Result<RevokeAccessCardResponse> {
+        let card_id = parse_uuid_argument(&request.card_id, "card_id")?;
+        let (success, closed_conns) = self
+            .instance(request.instance.as_ref())?
+            .revoke_access_card(card_id)
+            .await?;
+        Ok(RevokeAccessCardResponse {
+            success,
+            closed_conns: closed_conns as u32,
+        })
+    }
+
+    async fn update_access_card(
+        &self,
+        _: BaseController,
+        request: UpdateAccessCardRequest,
+    ) -> rpc_types::error::Result<UpdateAccessCardResponse> {
+        let card_id = parse_uuid_argument(&request.card_id, "card_id")?;
+        let (success, closed_conns) = self
+            .instance(request.instance.as_ref())?
+            .update_access_card(card_id, request.label, request.expires_at_unix)
+            .await?;
+        Ok(UpdateAccessCardResponse {
+            success,
+            closed_conns: closed_conns as u32,
+        })
+    }
+
+    async fn list_outbound_access_cards(
+        &self,
+        _: BaseController,
+        request: ListOutboundAccessCardsRequest,
+    ) -> rpc_types::error::Result<ListOutboundAccessCardsResponse> {
+        Ok(ListOutboundAccessCardsResponse {
+            cards: self
+                .instance(request.instance.as_ref())?
+                .list_outbound_access_cards()
+                .into_iter()
+                .map(|card| OutboundAccessCardView {
+                    issuer_id: card.issuer_id.to_string(),
+                    card_id: card.card_id.to_string(),
+                    label: card.label,
+                    issuer_expires_at_unix: card.issuer_expires_at,
+                    imported_at_unix: card.imported_at,
+                })
+                .collect(),
+        })
+    }
+
+    async fn import_outbound_access_card(
+        &self,
+        _: BaseController,
+        request: ImportOutboundAccessCardRequest,
+    ) -> rpc_types::error::Result<ImportOutboundAccessCardResponse> {
+        let card_id = self
+            .instance(request.instance.as_ref())?
+            .import_outbound_access_card(request.token, request.label)
+            .await?;
+        Ok(ImportOutboundAccessCardResponse {
+            card_id: card_id.to_string(),
+        })
+    }
+
+    async fn remove_outbound_access_card(
+        &self,
+        _: BaseController,
+        request: RemoveOutboundAccessCardRequest,
+    ) -> rpc_types::error::Result<RemoveOutboundAccessCardResponse> {
+        let issuer_id = parse_uuid_argument(&request.issuer_id, "issuer_id")?;
+        let card_id = parse_uuid_argument(&request.card_id, "card_id")?;
+        let success = self
+            .instance(request.instance.as_ref())?
+            .remove_outbound_access_card(issuer_id, card_id)
+            .await?;
+        Ok(RemoveOutboundAccessCardResponse { success })
     }
 }
 

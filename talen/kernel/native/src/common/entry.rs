@@ -23,6 +23,7 @@ use log::LevelFilter;
 use serde::Deserialize;
 
 use super::config::{ConfigLoader as _, TomlConfigLoader};
+use talen_core::config::AccessControlConfig;
 
 /// Default endpoint name; a non-default pipe names the log file `talen-<pipe>.log`.
 pub const DEFAULT_PIPE: &str = "talen";
@@ -400,6 +401,15 @@ pub fn expand_instances(
                     && credential_file.is_relative()
                 {
                     loader.set_credential_file(Some(instance_dir.join(credential_file)));
+                }
+                if let Some(access_control) = loader.get_access_control()
+                    && let Some(card_store_file) = access_control.card_store_file
+                    && card_store_file.is_relative()
+                {
+                    loader.set_access_control(Some(AccessControlConfig {
+                        card_store_file: Some(instance_dir.join(card_store_file)),
+                        ..access_control
+                    }));
                 }
                 let instance_name = loader.get_inst_name();
                 if let Some(previous) = seen_names.get(&instance_name) {

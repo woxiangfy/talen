@@ -205,6 +205,9 @@ mod tests {
             | PacketType::NoiseHandshakeMsg3
             | PacketType::RelayHandshake
             | PacketType::RelayHandshakeAck
+            | PacketType::CardAuthChallenge
+            | PacketType::CardAuthResponse
+            | PacketType::CardAuthResult
             | PacketType::DataWithKcpSrcModified
             | PacketType::DataWithQuicSrcModified => assert!((kind as u8) < SOURCE),
         };

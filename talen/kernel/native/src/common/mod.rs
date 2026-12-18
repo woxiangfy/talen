@@ -1,3 +1,4 @@
+pub mod access_card_manager;
 pub mod config;
 pub mod constants;
 #[cfg(feature = "management-rpc")]

@@ -213,6 +213,7 @@ impl AttachedPeerRuntime {
             public_ipv6_runtime,
             Arc::new(()),
             None,
+            None,
             Arc::new(()),
         )?;
         peer_manager.inherit_exit_nodes(&network_peer_manager);
@@ -614,6 +615,7 @@ mod tests {
                 public_ipv6_runtime,
                 Arc::new(()),
                 None,
+                None,
                 Arc::new(()),
             )
             .unwrap(),
@@ -660,6 +662,7 @@ mod tests {
                 sender,
                 public_ipv6,
                 Arc::new(()),
+                None,
                 None,
                 Arc::new(()),
             )

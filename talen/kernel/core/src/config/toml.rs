@@ -155,6 +155,11 @@ pub trait ConfigLoader: Send + Sync {
     }
     fn set_credential_file(&self, _path: Option<std::path::PathBuf>) {}
 
+    fn get_access_control(&self) -> Option<AccessControlConfig> {
+        None
+    }
+    fn set_access_control(&self, _access_control: Option<AccessControlConfig>) {}
+
     fn get_managed_credentials(&self) -> Vec<ManagedCredentialConfig> {
         Vec::new()
     }
@@ -214,6 +219,35 @@ impl From<NetworkIdentity> for super::NetworkIdentity {
             network_secret: value.network_secret,
             network_secret_digest: value.network_secret_digest,
         }
+    }
+}
+
+/// Per-node access-card admission policy ([access_control] TOML section).
+///
+/// `require_card` gates inbound (server-role) connections and
+/// `verify_card_on_outbound` gates outbound (client-role) connections; both
+/// only decide whether this node challenges the peer. This node must always
+/// answer challenges from peers that declare `card_auth_required`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AccessControlConfig {
+    #[serde(default)]
+    pub require_card: bool,
+    #[serde(default)]
+    pub verify_card_on_outbound: bool,
+    pub card_store_file: Option<PathBuf>,
+}
+
+impl AccessControlConfig {
+    pub fn challenges_inbound(&self) -> bool {
+        self.require_card
+    }
+
+    pub fn challenges_outbound(&self) -> bool {
+        self.verify_card_on_outbound
+    }
+
+    pub fn card_store_enabled(&self) -> bool {
+        self.card_store_file.is_some()
     }
 }
 
@@ -455,6 +489,7 @@ struct Config {
     stun_servers_v6: Option<Vec<String>>,
 
     credential_file: Option<PathBuf>,
+    access_control: Option<AccessControlConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     managed_credentials: Vec<ManagedCredentialConfig>,
     source: Option<ConfigSourceConfig>,
@@ -1052,6 +1087,14 @@ impl ConfigLoader for TomlConfig {
 
     fn set_credential_file(&self, path: Option<PathBuf>) {
         self.config.lock().unwrap().credential_file = path;
+    }
+
+    fn get_access_control(&self) -> Option<AccessControlConfig> {
+        self.config.lock().unwrap().access_control.clone()
+    }
+
+    fn set_access_control(&self, access_control: Option<AccessControlConfig>) {
+        self.config.lock().unwrap().access_control = access_control;
     }
 
     fn get_managed_credentials(&self) -> Vec<ManagedCredentialConfig> {

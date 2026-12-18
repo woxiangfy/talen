@@ -96,8 +96,14 @@ async fn peer_conn_handshake_over_memory_tunnel() {
     server_ret.unwrap();
     assert_eq!(client.get_peer_id(), 2);
     assert_eq!(server.get_peer_id(), 1);
-    assert_eq!(client.get_conn_info().features, ["liveness-echo-v1"]);
-    assert_eq!(server.get_conn_info().features, ["liveness-echo-v1"]);
+    assert_eq!(
+        client.get_conn_info().features,
+        ["liveness-echo-v1", "access-card-v1"]
+    );
+    assert_eq!(
+        server.get_conn_info().features,
+        ["liveness-echo-v1", "access-card-v1"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -362,11 +368,11 @@ async fn peer_conn_noise_handshake_advertises_liveness_echo() {
     server_ret.unwrap();
     assert_eq!(
         client.get_conn_info().features,
-        ["liveness-echo-v1", "secure-mode"]
+        ["liveness-echo-v1", "access-card-v1", "secure-mode"]
     );
     assert_eq!(
         server.get_conn_info().features,
-        ["liveness-echo-v1", "secure-mode"]
+        ["liveness-echo-v1", "access-card-v1", "secure-mode"]
     );
 }
 
@@ -524,7 +530,11 @@ async fn peer_conn_secure_strict_server_rejects_legacy_handshake() {
         my_peer_id: 1,
         version: 1,
         network_name: "net".to_owned(),
-        features: vec!["liveness-echo-v1".to_owned(), "secure-mode".to_owned()],
+        features: vec![
+            "liveness-echo-v1".to_owned(),
+            "access-card-v1".to_owned(),
+            "secure-mode".to_owned(),
+        ],
         network_secret_digest: vec![0; 32],
         ..Default::default()
     };
@@ -1034,4 +1044,184 @@ async fn peer_map_reselects_cached_connection_after_close() {
         client_map.get_peer_default_conn_id(2).await,
         Some(first_conn_id)
     );
+}
+
+// ==================== access-card authentication ====================
+
+use crate::config::AccessControlConfig;
+use crate::peers::access_card_manager::{
+    AccessCardManager, AccessCardStorage, REASON_NO_CARD, REASON_UNSUPPORTED_PEER,
+};
+
+struct TestCardStorage(std::sync::Mutex<Option<String>>);
+
+impl TestCardStorage {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(None)))
+    }
+}
+
+impl AccessCardStorage for TestCardStorage {
+    fn load(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn store(&self, serialized: &str) -> anyhow::Result<()> {
+        *self.0.lock().unwrap() = Some(serialized.to_owned());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CardAuthTestContext {
+    policy: Option<AccessControlConfig>,
+    manager: Option<Arc<AccessCardManager>>,
+}
+
+impl PeerContext for CardAuthTestContext {
+    fn network_identity(&self) -> NetworkIdentity {
+        NetworkIdentity::default()
+    }
+
+    fn access_control(&self) -> Option<AccessControlConfig> {
+        self.policy.clone()
+    }
+
+    fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
+        self.manager.clone()
+    }
+}
+
+fn card_test_manager() -> Arc<AccessCardManager> {
+    Arc::new(AccessCardManager::from_storage(TestCardStorage::new()))
+}
+
+async fn card_auth_handshake_pair(
+    client_ctx: CardAuthTestContext,
+    server_ctx: CardAuthTestContext,
+) -> (PeerConn, PeerConn) {
+    let peer_session_store = Arc::new(PeerSessionStore::new());
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let mut client = PeerConn::new(1, Arc::new(client_ctx), client_tunnel, peer_session_store.clone());
+    let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel, peer_session_store);
+    let (client_ret, server_ret) = tokio::join!(
+        client.do_handshake_as_client(),
+        server.do_handshake_as_server()
+    );
+    client_ret.unwrap();
+    server_ret.unwrap();
+    (client, server)
+}
+
+#[tokio::test]
+async fn card_auth_succeeds_when_server_requires_card() {
+    let server_manager = card_test_manager();
+    let client_manager = card_test_manager();
+    let token = server_manager.issue_card("device-a", None).unwrap();
+    client_manager
+        .import_outbound_card(&token.token, None)
+        .unwrap();
+
+    let server_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig {
+            require_card: true,
+            verify_card_on_outbound: false,
+            card_store_file: None,
+        }),
+        manager: Some(server_manager.clone()),
+    };
+    let client_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig::default()),
+        manager: Some(client_manager),
+    };
+
+    let (mut client, mut server) = card_auth_handshake_pair(client_ctx, server_ctx).await;
+    let (client_ret, server_ret) = tokio::join!(client.run_card_auth(), server.run_card_auth());
+    assert_eq!(client_ret.unwrap(), None);
+    assert_eq!(server_ret.unwrap().unwrap(), token.card_id);
+}
+
+#[tokio::test]
+async fn card_auth_mutual_challenge_succeeds() {
+    let server_manager = card_test_manager();
+    let client_manager = card_test_manager();
+    let server_token = server_manager.issue_card("server-issued", None).unwrap();
+    let client_token = client_manager.issue_card("client-issued", None).unwrap();
+    client_manager
+        .import_outbound_card(&server_token.token, None)
+        .unwrap();
+    server_manager
+        .import_outbound_card(&client_token.token, None)
+        .unwrap();
+
+    let mutual_policy = || AccessControlConfig {
+        require_card: true,
+        verify_card_on_outbound: true,
+        card_store_file: None,
+    };
+    let server_ctx = CardAuthTestContext {
+        policy: Some(mutual_policy()),
+        manager: Some(server_manager.clone()),
+    };
+    let client_ctx = CardAuthTestContext {
+        policy: Some(mutual_policy()),
+        manager: Some(client_manager.clone()),
+    };
+
+    let (mut client, mut server) = card_auth_handshake_pair(client_ctx, server_ctx).await;
+    let (client_ret, server_ret) = tokio::join!(client.run_card_auth(), server.run_card_auth());
+    // Each side verified the card issued by the other side.
+    assert_eq!(client_ret.unwrap().unwrap(), client_token.card_id);
+    assert_eq!(server_ret.unwrap().unwrap(), server_token.card_id);
+}
+
+#[tokio::test]
+async fn card_auth_rejects_holder_without_card() {
+    let server_manager = card_test_manager();
+    let _unused = server_manager.issue_card("nobody-holds", None).unwrap();
+
+    let server_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig {
+            require_card: true,
+            verify_card_on_outbound: false,
+            card_store_file: None,
+        }),
+        manager: Some(server_manager),
+    };
+    // Client has policy but no manager: holder side cannot answer at all.
+    let client_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig::default()),
+        manager: None,
+    };
+
+    let (mut client, mut server) = card_auth_handshake_pair(client_ctx, server_ctx).await;
+    // In production the failed conn is closed by admission, which surfaces as
+    // a conn-closed error on the server; emulate that by dropping the client.
+    let client_ret = client.run_card_auth().await;
+    drop(client);
+    let server_ret = timeout(Duration::from_secs(3), server.run_card_auth())
+        .await
+        .unwrap();
+    let client_err = client_ret.unwrap_err().to_string();
+    let server_err = server_ret.unwrap_err().to_string();
+    assert!(
+        client_err.contains("card store is not configured"),
+        "client error: {client_err}"
+    );
+    assert!(
+        server_err.contains("conn closed during card auth") || server_err.contains(REASON_NO_CARD),
+        "server error: {server_err}"
+    );
+}
+
+#[tokio::test]
+async fn card_auth_skipped_without_policy() {
+    let (mut client, mut server) = card_auth_handshake_pair(
+        CardAuthTestContext::default(),
+        CardAuthTestContext::default(),
+    )
+    .await;
+    let (client_ret, server_ret) = tokio::join!(client.run_card_auth(), server.run_card_auth());
+    assert_eq!(client_ret.unwrap(), None);
+    assert_eq!(server_ret.unwrap(), None);
 }

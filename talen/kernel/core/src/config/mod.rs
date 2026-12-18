@@ -15,6 +15,7 @@ pub mod toml;
 pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use encryption::EncryptionAlgorithm;
+pub use toml::AccessControlConfig;
 
 // Default STUN server lists are intentionally empty.
 //

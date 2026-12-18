@@ -132,6 +132,7 @@ fn build_foreign_peer_context(
             stun_info_source: Some(Arc::new(ParentStunInfoSource(parent_context_dyn))),
             events: Arc::new(()),
             credential_storage: None,
+            access_card_storage: None,
         },
         parent_context,
     ))
@@ -1688,6 +1689,7 @@ mod tests {
                 stun_info_source: None,
                 events: Arc::new(()),
                 credential_storage: None,
+                access_card_storage: None,
             },
         ));
         let (packet_sender, _packet_receiver) = create_packet_recv_chan();
@@ -1996,6 +1998,7 @@ mod tests {
                 stun_info_source: None,
                 events: Arc::new(()),
                 credential_storage: None,
+                access_card_storage: None,
             },
         ));
         let network = NetworkIdentity {

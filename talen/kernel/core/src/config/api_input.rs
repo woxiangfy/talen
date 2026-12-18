@@ -144,6 +144,7 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "acl",
     "credential_file",
     "managed_credentials",
+    "access_control",
 ];
 
 #[cfg(all(
@@ -464,6 +465,26 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_credential_file(Some(credential_file.into()));
         }
 
+        if self.access_card_require_card.unwrap_or_default()
+            || self.access_card_verify_card_on_outbound.unwrap_or_default()
+            || self
+                .access_card_card_store_file
+                .as_ref()
+                .is_some_and(|path| !path.is_empty())
+        {
+            cfg.set_access_control(Some(super::toml::AccessControlConfig {
+                require_card: self.access_card_require_card.unwrap_or_default(),
+                verify_card_on_outbound: self
+                    .access_card_verify_card_on_outbound
+                    .unwrap_or_default(),
+                card_store_file: self
+                    .access_card_card_store_file
+                    .as_ref()
+                    .filter(|path| !path.is_empty())
+                    .map(|path| path.into()),
+            }));
+        }
+
         cfg.set_managed_credentials(
             self.managed_credentials
                 .iter()
@@ -696,6 +717,13 @@ impl NetworkConfigExt for NetworkConfig {
         result.credential_file = config
             .get_credential_file()
             .map(|path| path.to_string_lossy().into_owned());
+        if let Some(access_control) = config.get_access_control() {
+            result.access_card_require_card = Some(access_control.require_card);
+            result.access_card_verify_card_on_outbound = Some(access_control.verify_card_on_outbound);
+            result.access_card_card_store_file = access_control
+                .card_store_file
+                .map(|path| path.to_string_lossy().into_owned());
+        }
         result.managed_credentials = config
             .get_managed_credentials()
             .into_iter()

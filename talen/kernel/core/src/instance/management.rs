@@ -7,6 +7,7 @@ use crate::{
     connectivity::manual::ManualConnectorSnapshot,
     foundation::stats::MetricSnapshot,
     peers::{
+        access_card_manager::{AccessCardManager, IssuedCardView, OutboundCardView},
         conn::peer_conn::PeerConnId,
         credential_manager::{
             CredentialCreateOptions, CredentialInfo, CredentialUpsertOptions, GeneratedCredential,
@@ -217,6 +218,92 @@ where
 
     pub fn credential_snapshots(&self) -> Vec<CredentialInfo> {
         self.peer_manager.credential_manager().list_credentials()
+    }
+
+    fn access_card_manager(&self) -> anyhow::Result<Arc<AccessCardManager>> {
+        let manager = self
+            .peer_manager
+            .access_card_manager()
+            .ok_or_else(|| anyhow::anyhow!("access card store is not configured"))?;
+        if let Some(error) = manager.storage_load_error() {
+            anyhow::bail!("access card store is unavailable: {error}");
+        }
+        Ok(manager)
+    }
+
+    pub async fn issue_access_card(
+        &self,
+        label: String,
+        expires_at: Option<i64>,
+    ) -> anyhow::Result<(uuid::Uuid, uuid::Uuid, String)> {
+        let issued = self
+            .access_card_manager()?
+            .issue_card(&label, expires_at)
+            .map_err(anyhow::Error::msg)?;
+        Ok((issued.issuer_id, issued.card_id, issued.token))
+    }
+
+    pub fn list_issued_access_cards(&self) -> Vec<IssuedCardView> {
+        self.peer_manager
+            .access_card_manager()
+            .map(|manager| manager.list_issued_cards())
+            .unwrap_or_default()
+    }
+
+    pub async fn revoke_access_card(&self, card_id: uuid::Uuid) -> anyhow::Result<(bool, usize)> {
+        let manager = self.access_card_manager()?;
+        let bindings = match manager.revoke_card(&card_id) {
+            Ok(bindings) => bindings,
+            Err(_) => return Ok((false, 0)),
+        };
+        let closed = self.peer_manager.close_peer_conns(bindings).await;
+        Ok((true, closed))
+    }
+
+    pub async fn update_access_card(
+        &self,
+        card_id: uuid::Uuid,
+        label: Option<String>,
+        expires_at: Option<i64>,
+    ) -> anyhow::Result<(bool, usize)> {
+        let manager = self.access_card_manager()?;
+        let bindings = match manager.update_card(&card_id, label, expires_at) {
+            Ok(bindings) => bindings,
+            Err(_) => return Ok((false, 0)),
+        };
+        let closed = self.peer_manager.close_peer_conns(bindings).await;
+        Ok((true, closed))
+    }
+
+    pub fn list_outbound_access_cards(&self) -> Vec<OutboundCardView> {
+        self.peer_manager
+            .access_card_manager()
+            .map(|manager| manager.list_outbound_cards())
+            .unwrap_or_default()
+    }
+
+    pub async fn import_outbound_access_card(
+        &self,
+        token: String,
+        label: Option<String>,
+    ) -> anyhow::Result<uuid::Uuid> {
+        self.access_card_manager()?
+            .import_outbound_card(&token, label)
+            .map_err(anyhow::Error::msg)
+    }
+
+    pub async fn remove_outbound_access_card(
+        &self,
+        issuer_id: uuid::Uuid,
+        card_id: uuid::Uuid,
+    ) -> anyhow::Result<bool> {
+        match self
+            .access_card_manager()?
+            .remove_outbound_card(issuer_id, card_id)
+        {
+            Ok(()) => Ok(true),
+            Err(_) => Ok(false),
+        }
     }
 
     #[cfg(feature = "web-client")]

@@ -4,9 +4,9 @@ use talen_proto::{
     api::{
         config::ConfigRpcServer,
         instance::{
-            AclManageRpcServer, ConnectorManageRpcServer, CredentialManageRpcServer,
-            MappedListenerManageRpcServer, PeerManageRpcServer, PortForwardManageRpcServer,
-            StatsRpcServer, VpnPortalRpcServer,
+            AccessCardManageRpcServer, AclManageRpcServer, ConnectorManageRpcServer,
+            CredentialManageRpcServer, MappedListenerManageRpcServer, PeerManageRpcServer,
+            PortForwardManageRpcServer, StatsRpcServer, VpnPortalRpcServer,
         },
     },
     peer_rpc::PeerCenterRpcServer,
@@ -43,5 +43,6 @@ pub fn register_instance_management_rpc<F, H>(
     registry.register(StatsRpcServer::new(rpc.clone()), "");
     registry.register(ConfigRpcServer::new(rpc.clone()), "");
     registry.register(CredentialManageRpcServer::new(rpc.clone()), "");
+    registry.register(AccessCardManageRpcServer::new(rpc.clone()), "");
     registry.register(PeerCenterRpcServer::new(rpc), "");
 }

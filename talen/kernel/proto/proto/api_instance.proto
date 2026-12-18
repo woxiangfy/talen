@@ -421,6 +421,96 @@ service CredentialManageRpc {
   rpc UpsertCredential(UpsertCredentialRequest) returns (UpsertCredentialResponse);
 }
 
+// Node-local access card management messages
+
+message IssueAccessCardRequest {
+  InstanceIdentifier instance = 1;
+  string label = 2;
+  optional int64 expires_at_unix = 3; // UTC Unix seconds; omitted means never expires
+}
+
+message IssueAccessCardResponse {
+  string issuer_id = 1;   // UUID text
+  string card_id = 2;     // UUID text
+  string token = 3;       // returned once; lost tokens require re-issue
+}
+
+message ListIssuedAccessCardsRequest { InstanceIdentifier instance = 1; }
+
+message AccessCardView {
+  string card_id = 1;
+  string label = 2;
+  optional int64 expires_at_unix = 3;
+  string state = 4;       // "active" / "revoked" / "expired"
+  int64 created_at_unix = 5;
+  optional int64 revoked_at_unix = 6;
+  optional int64 expired_at_unix = 7;
+  optional int64 last_used_at_unix = 8;
+  uint32 bound_conns = 9;
+}
+
+message ListIssuedAccessCardsResponse { repeated AccessCardView cards = 1; }
+
+message RevokeAccessCardRequest {
+  InstanceIdentifier instance = 1;
+  string card_id = 2;
+}
+
+message RevokeAccessCardResponse {
+  bool success = 1;
+  uint32 closed_conns = 2;
+}
+
+message UpdateAccessCardRequest {
+  InstanceIdentifier instance = 1;
+  string card_id = 2;
+  optional string label = 3;
+  optional int64 expires_at_unix = 4;
+}
+
+message UpdateAccessCardResponse {
+  bool success = 1;
+  uint32 closed_conns = 2;
+}
+
+message ListOutboundAccessCardsRequest { InstanceIdentifier instance = 1; }
+
+message OutboundAccessCardView {
+  string issuer_id = 1;
+  string card_id = 2;
+  string label = 3;
+  optional int64 issuer_expires_at_unix = 4;
+  int64 imported_at_unix = 5;
+}
+
+message ListOutboundAccessCardsResponse { repeated OutboundAccessCardView cards = 1; }
+
+message ImportOutboundAccessCardRequest {
+  InstanceIdentifier instance = 1;
+  string token = 2;
+  optional string label = 3;
+}
+
+message ImportOutboundAccessCardResponse { string card_id = 1; }
+
+message RemoveOutboundAccessCardRequest {
+  InstanceIdentifier instance = 1;
+  string issuer_id = 2;
+  string card_id = 3;
+}
+
+message RemoveOutboundAccessCardResponse { bool success = 1; }
+
+service AccessCardManageRpc {
+  rpc IssueAccessCard(IssueAccessCardRequest) returns (IssueAccessCardResponse);
+  rpc ListIssuedAccessCards(ListIssuedAccessCardsRequest) returns (ListIssuedAccessCardsResponse);
+  rpc RevokeAccessCard(RevokeAccessCardRequest) returns (RevokeAccessCardResponse);
+  rpc UpdateAccessCard(UpdateAccessCardRequest) returns (UpdateAccessCardResponse);
+  rpc ListOutboundAccessCards(ListOutboundAccessCardsRequest) returns (ListOutboundAccessCardsResponse);
+  rpc ImportOutboundAccessCard(ImportOutboundAccessCardRequest) returns (ImportOutboundAccessCardResponse);
+  rpc RemoveOutboundAccessCard(RemoveOutboundAccessCardRequest) returns (RemoveOutboundAccessCardResponse);
+}
+
 message PeerConnFecStats {
   bool active = 1;
   uint64 tx_sources = 2;

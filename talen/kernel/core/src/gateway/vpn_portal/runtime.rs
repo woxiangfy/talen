@@ -1284,6 +1284,7 @@ mod tests {
                 public_ipv6_runtime,
                 Arc::new(()),
                 None,
+                None,
                 Arc::new(()),
             )
             .unwrap(),

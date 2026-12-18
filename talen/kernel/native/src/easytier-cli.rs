@@ -43,23 +43,28 @@ use talen_native::{
                 VpnPortalClientPatch,
             },
             instance::{
-                AclManageRpc, AclManageRpcClientFactory, Connector, ConnectorManageRpc,
+                AccessCardManageRpc, AccessCardManageRpcClientFactory, AclManageRpc,
+                AclManageRpcClientFactory, Connector, ConnectorManageRpc,
                 ConnectorManageRpcClientFactory, CredentialInfo, CredentialManageRpc,
                 CredentialManageRpcClientFactory, DumpRouteRequest, ForeignNetworkEntryPb,
                 GenerateCredentialRequest, GetAclStatsRequest, GetPrometheusStatsRequest,
                 GetStatsRequest, GetVpnPortalInfoRequest, GetWhitelistRequest,
-                GetWhitelistResponse, InstanceIdentifier, ListConnectorRequest,
+                GetWhitelistResponse, ImportOutboundAccessCardRequest, InstanceIdentifier,
+                IssueAccessCardRequest, ListConnectorRequest,
                 ListCredentialsRequest, ListCredentialsResponse, ListForeignNetworkRequest,
-                ListGlobalForeignNetworkRequest, ListMappedListenerRequest, ListPeerRequest,
+                ListGlobalForeignNetworkRequest, ListIssuedAccessCardsRequest,
+                ListMappedListenerRequest, ListOutboundAccessCardsRequest, ListPeerRequest,
                 ListPeerResponse, ListPortForwardRequest, ListPortForwardResponse,
                 ListPublicIpv6InfoRequest, ListPublicIpv6InfoResponse, ListRouteRequest,
                 ListRouteResponse, MappedListener, MappedListenerManageRpc,
                 MappedListenerManageRpcClientFactory, MetricSnapshot, NodeInfo, PeerInfo,
                 PeerManageRpc, PeerManageRpcClientFactory, PortForwardManageRpc,
-                PortForwardManageRpcClientFactory, RevokeCredentialRequest, Route as ApiRoute,
+                PortForwardManageRpcClientFactory, RemoveOutboundAccessCardRequest,
+                RevokeAccessCardRequest, RevokeCredentialRequest, Route as ApiRoute,
                 ShowNodeInfoRequest, StatsRpc, StatsRpcClientFactory, TcpProxyEntryState,
                 TcpProxyEntryTransportType, TcpProxyRpc, TcpProxyRpcClientFactory,
-                TrustedKeySourcePb, VpnPortalInfo, VpnPortalRpc, VpnPortalRpcClientFactory,
+                TrustedKeySourcePb, UpdateAccessCardRequest, VpnPortalInfo, VpnPortalRpc,
+                VpnPortalRpcClientFactory,
                 instance_identifier::{InstanceSelector, Selector},
                 list_global_foreign_network_response, list_peer_route_pair,
             },
@@ -160,6 +165,8 @@ enum SubCommand {
     Logger(LoggerArgs),
     #[command(about = "manage temporary credentials")]
     Credential(CredentialArgs),
+    #[command(about = "manage node-local access cards")]
+    AccessCard(AccessCardArgs),
     #[command(about = t!("core_clap.generate_completions").to_string())]
     GenAutocomplete { shell: ShellType },
 }
@@ -569,6 +576,81 @@ enum CredentialSubCommand {
 }
 
 #[derive(Args, Debug)]
+struct AccessCardArgs {
+    #[command(subcommand)]
+    sub_command: AccessCardSubCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum AccessCardSubCommand {
+    /// Issue a new access card and print its one-time token
+    Issue {
+        #[arg(long, help = "human-readable card label")]
+        label: String,
+        #[arg(
+            long,
+            conflicts_with = "expires_at",
+            help = "expire the card after this many seconds from now"
+        )]
+        expires_in: Option<i64>,
+        #[arg(
+            long,
+            conflicts_with = "expires_in",
+            help = "expire the card at this UTC Unix timestamp (seconds)"
+        )]
+        expires_at: Option<i64>,
+    },
+    /// List all issued access cards
+    List,
+    /// Revoke an access card; its bound connections are closed
+    Revoke {
+        #[arg(long, help = "card ID (UUID)")]
+        card_id: String,
+    },
+    /// Update an access card's label and/or expiry
+    Update {
+        #[arg(long, help = "card ID (UUID)")]
+        card_id: String,
+        #[arg(long, help = "new label")]
+        label: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["expires_at", "no_expiry"],
+            help = "expire the card after this many seconds from now"
+        )]
+        expires_in: Option<i64>,
+        #[arg(
+            long,
+            conflicts_with_all = ["expires_in", "no_expiry"],
+            help = "expire the card at this UTC Unix timestamp (seconds)"
+        )]
+        expires_at: Option<i64>,
+        #[arg(
+            long,
+            conflicts_with_all = ["expires_in", "expires_at"],
+            help = "leave the card expiry unchanged"
+        )]
+        no_expiry: bool,
+    },
+    /// List imported outbound (holder-side) access cards
+    ListOutbound,
+    /// Import an outbound access card from a token
+    Import {
+        #[arg(long, help = "access card token (talen-card-v1.*)")]
+        token: String,
+        #[arg(long, help = "optional label for the imported card")]
+        label: Option<String>,
+    },
+    /// Remove an imported outbound access card
+    Remove {
+        #[arg(long, help = "issuer ID (UUID)")]
+        issuer_id: String,
+        #[arg(long, help = "card ID (UUID)")]
+        card_id: String,
+    },
+}
+
+#[derive(Args, Debug)]
 struct ServiceArgs {
     #[arg(short, long, default_value = env!("CARGO_PKG_NAME"), help = "service name")]
     name: String,
@@ -812,6 +894,38 @@ fn format_credential_peers(data: &CredentialPeersData) -> String {
         }
     }
     builder.build().with(Style::rounded()).to_string()
+}
+
+/// Converts `--expires-in` / `--expires-at` into an absolute Unix deadline;
+/// neither flag means the card never expires.
+fn resolve_access_card_expiry(expires_in: Option<i64>, expires_at: Option<i64>) -> Option<i64> {
+    expires_at.or_else(|| {
+        expires_in.map(|secs| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                + secs
+        })
+    })
+}
+
+fn format_unix_expiry(expires_at_unix: Option<i64>) -> String {
+    match expires_at_unix {
+        None => "never".to_owned(),
+        Some(secs) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let remaining = secs - now;
+            if remaining > 0 {
+                format!("{}s remaining", remaining)
+            } else {
+                "expired".to_string()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1646,6 +1760,18 @@ impl<'a> CommandHandler<'a> {
             .scoped_client::<CredentialManageRpcClientFactory<BaseController>>("".to_string())
             .await
             .with_context(|| "failed to get credential client")?)
+    }
+
+    async fn get_access_card_client(
+        &self,
+    ) -> Result<Box<dyn AccessCardManageRpc<Controller = BaseController>>, Error> {
+        Ok(self
+            .client
+            .lock()
+            .await
+            .scoped_client::<AccessCardManageRpcClientFactory<BaseController>>("".to_string())
+            .await
+            .with_context(|| "failed to get access card client")?)
     }
 
     async fn list_peers(&self) -> Result<ListPeerResponse, Error> {
@@ -3275,6 +3401,329 @@ impl<'a> CommandHandler<'a> {
         })
     }
 
+    async fn handle_access_card_issue(
+        &self,
+        label: &str,
+        expires_in: Option<i64>,
+        expires_at: Option<i64>,
+    ) -> Result<(), Error> {
+        let label = label.to_string();
+        let results = self
+            .collect_instance_results(|handler| {
+                let label = label.clone();
+                Box::pin(async move {
+                    let expires_at_unix = resolve_access_card_expiry(expires_in, expires_at);
+                    handler
+                        .get_access_card_client()
+                        .await?
+                        .issue_access_card(
+                            BaseController::default(),
+                            IssueAccessCardRequest {
+                                label,
+                                expires_at_unix,
+                                instance: Some(handler.instance_selector.clone()),
+                            },
+                        )
+                        .await
+                        .map_err(Into::into)
+                })
+            })
+            .await?;
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        self.print_results(&results, |response| {
+            println!("Access card issued successfully:");
+            println!("  issuer_id: {}", response.issuer_id);
+            println!("  card_id:   {}", response.card_id);
+            println!("  token:     {}", response.token);
+            println!();
+            println!("Store this token securely; it is shown only once.");
+            println!("To use this card on another node:");
+            println!("  easytier-cli access-card import --token {}", response.token);
+            Ok(())
+        })
+    }
+
+    async fn handle_access_card_list(&self) -> Result<(), Error> {
+        let results = self
+            .collect_instance_results(|handler| {
+                Box::pin(async move {
+                    handler
+                        .get_access_card_client()
+                        .await?
+                        .list_issued_access_cards(
+                            BaseController::default(),
+                            ListIssuedAccessCardsRequest {
+                                instance: Some(handler.instance_selector.clone()),
+                            },
+                        )
+                        .await
+                        .map_err(Into::into)
+                })
+            })
+            .await?;
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        self.print_results(&results, |response| {
+            if response.cards.is_empty() {
+                println!("No issued access cards");
+            } else {
+                use tabled::builder::Builder;
+                let mut builder = Builder::default();
+                builder.push_record([
+                    "Card ID",
+                    "Label",
+                    "State",
+                    "Expiry",
+                    "Created",
+                    "Last Used",
+                    "Bound Conns",
+                ]);
+                for card in &response.cards {
+                    builder.push_record([
+                        &card.card_id[..],
+                        &card.label[..],
+                        &card.state[..],
+                        &format_unix_expiry(card.expires_at_unix),
+                        &card.created_at_unix.to_string(),
+                        &card
+                            .last_used_at_unix
+                            .map(|secs| secs.to_string())
+                            .unwrap_or_else(|| "-".to_owned()),
+                        &card.bound_conns.to_string(),
+                    ]);
+                }
+                let table = builder.build().with(Style::rounded()).to_string();
+                println!("{}", table);
+            }
+            Ok(())
+        })
+    }
+
+    async fn handle_access_card_revoke(&self, card_id: &str) -> Result<(), Error> {
+        let card_id = card_id.to_string();
+        let results = self
+            .collect_instance_results(|handler| {
+                let card_id = card_id.clone();
+                Box::pin(async move {
+                    handler
+                        .get_access_card_client()
+                        .await?
+                        .revoke_access_card(
+                            BaseController::default(),
+                            RevokeAccessCardRequest {
+                                card_id,
+                                instance: Some(handler.instance_selector.clone()),
+                            },
+                        )
+                        .await
+                        .map_err(Into::into)
+                })
+            })
+            .await?;
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        self.print_results(&results, |response| {
+            if response.success {
+                println!(
+                    "Access card revoked successfully ({} connection(s) closed)",
+                    response.closed_conns
+                );
+            } else {
+                println!("Access card not found or already revoked/expired");
+            }
+            Ok(())
+        })
+    }
+
+    async fn handle_access_card_update(
+        &self,
+        card_id: &str,
+        label: Option<String>,
+        expires_in: Option<i64>,
+        expires_at: Option<i64>,
+        _no_expiry: bool,
+    ) -> Result<(), Error> {
+        let card_id = card_id.to_string();
+        let results = self
+            .collect_instance_results(|handler| {
+                let card_id = card_id.clone();
+                let label = label.clone();
+                Box::pin(async move {
+                    let expires_at_unix = resolve_access_card_expiry(expires_in, expires_at);
+                    handler
+                        .get_access_card_client()
+                        .await?
+                        .update_access_card(
+                            BaseController::default(),
+                            UpdateAccessCardRequest {
+                                card_id,
+                                label,
+                                expires_at_unix,
+                                instance: Some(handler.instance_selector.clone()),
+                            },
+                        )
+                        .await
+                        .map_err(Into::into)
+                })
+            })
+            .await?;
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        self.print_results(&results, |response| {
+            if response.success {
+                println!(
+                    "Access card updated successfully ({} connection(s) closed)",
+                    response.closed_conns
+                );
+            } else {
+                println!("Access card not found or not active");
+            }
+            Ok(())
+        })
+    }
+
+    async fn handle_access_card_list_outbound(&self) -> Result<(), Error> {
+        let results = self
+            .collect_instance_results(|handler| {
+                Box::pin(async move {
+                    handler
+                        .get_access_card_client()
+                        .await?
+                        .list_outbound_access_cards(
+                            BaseController::default(),
+                            ListOutboundAccessCardsRequest {
+                                instance: Some(handler.instance_selector.clone()),
+                            },
+                        )
+                        .await
+                        .map_err(Into::into)
+                })
+            })
+            .await?;
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        self.print_results(&results, |response| {
+            if response.cards.is_empty() {
+                println!("No outbound access cards");
+            } else {
+                use tabled::builder::Builder;
+                let mut builder = Builder::default();
+                builder.push_record([
+                    "Issuer ID",
+                    "Card ID",
+                    "Label",
+                    "Issuer Expiry",
+                    "Imported",
+                ]);
+                for card in &response.cards {
+                    builder.push_record([
+                        &card.issuer_id[..],
+                        &card.card_id[..],
+                        &card.label[..],
+                        &format_unix_expiry(card.issuer_expires_at_unix),
+                        &card.imported_at_unix.to_string(),
+                    ]);
+                }
+                let table = builder.build().with(Style::rounded()).to_string();
+                println!("{}", table);
+            }
+            Ok(())
+        })
+    }
+
+    async fn handle_access_card_import(
+        &self,
+        token: &str,
+        label: Option<String>,
+    ) -> Result<(), Error> {
+        let token = token.to_string();
+        let results = self
+            .collect_instance_results(|handler| {
+                let token = token.clone();
+                let label = label.clone();
+                Box::pin(async move {
+                    handler
+                        .get_access_card_client()
+                        .await?
+                        .import_outbound_access_card(
+                            BaseController::default(),
+                            ImportOutboundAccessCardRequest {
+                                token,
+                                label,
+                                instance: Some(handler.instance_selector.clone()),
+                            },
+                        )
+                        .await
+                        .map_err(Into::into)
+                })
+            })
+            .await?;
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        self.print_results(&results, |response| {
+            println!("Outbound access card imported: {}", response.card_id);
+            Ok(())
+        })
+    }
+
+    async fn handle_access_card_remove(&self, issuer_id: &str, card_id: &str) -> Result<(), Error> {
+        let issuer_id = issuer_id.to_string();
+        let card_id = card_id.to_string();
+        let results = self
+            .collect_instance_results(|handler| {
+                let issuer_id = issuer_id.clone();
+                let card_id = card_id.clone();
+                Box::pin(async move {
+                    handler
+                        .get_access_card_client()
+                        .await?
+                        .remove_outbound_access_card(
+                            BaseController::default(),
+                            RemoveOutboundAccessCardRequest {
+                                issuer_id,
+                                card_id,
+                                instance: Some(handler.instance_selector.clone()),
+                            },
+                        )
+                        .await
+                        .map_err(Into::into)
+                })
+            })
+            .await?;
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        self.print_results(&results, |response| {
+            if response.success {
+                println!("Outbound access card removed successfully");
+            } else {
+                println!("Outbound access card not found");
+            }
+            Ok(())
+        })
+    }
+
     async fn handle_peer_center(&self) -> Result<(), Error> {
         let results = self
             .collect_instance_results(|handler| Box::pin(handler.fetch_peer_center_rows()))
@@ -4305,6 +4754,51 @@ async fn main() -> Result<(), Error> {
             }
             CredentialSubCommand::Peers => {
                 handler.handle_credential_peers().await?;
+            }
+        },
+        SubCommand::AccessCard(access_card_args) => match &access_card_args.sub_command {
+            AccessCardSubCommand::Issue {
+                label,
+                expires_in,
+                expires_at,
+            } => {
+                handler
+                    .handle_access_card_issue(label, *expires_in, *expires_at)
+                    .await?;
+            }
+            AccessCardSubCommand::List => {
+                handler.handle_access_card_list().await?;
+            }
+            AccessCardSubCommand::Revoke { card_id } => {
+                handler.handle_access_card_revoke(card_id).await?;
+            }
+            AccessCardSubCommand::Update {
+                card_id,
+                label,
+                expires_in,
+                expires_at,
+                no_expiry,
+            } => {
+                handler
+                    .handle_access_card_update(
+                        card_id,
+                        label.clone(),
+                        *expires_in,
+                        *expires_at,
+                        *no_expiry,
+                    )
+                    .await?;
+            }
+            AccessCardSubCommand::ListOutbound => {
+                handler.handle_access_card_list_outbound().await?;
+            }
+            AccessCardSubCommand::Import { token, label } => {
+                handler.handle_access_card_import(token, label.clone()).await?;
+            }
+            AccessCardSubCommand::Remove { issuer_id, card_id } => {
+                handler
+                    .handle_access_card_remove(issuer_id, card_id)
+                    .await?;
             }
         },
         SubCommand::GenAutocomplete { shell } => {

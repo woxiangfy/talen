@@ -116,6 +116,10 @@ message NetworkConfig {
   optional bool enable_udp_fec = 78;
   optional bool enable_udp_fec_kcp = 79;
   optional bool enable_udp_fec_quic = 80;
+  // Per-node access-card admission policy; secrets never live here.
+  optional bool access_card_require_card = 81;
+  optional bool access_card_verify_card_on_outbound = 82;
+  optional string access_card_card_store_file = 83;
 }
 
 message ManagedCredentialConfig {

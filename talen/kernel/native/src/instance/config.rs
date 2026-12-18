@@ -3,10 +3,13 @@ use std::sync::Arc;
 use strum::VariantArray as _;
 use talen_core::{
     config::peers::HostRoutingPolicy,
+    config::toml::ConfigLoader as _,
     instance::{CoreConnectivityMode, CoreInstanceHostConfig},
+    peers::access_card_manager::AccessCardStorage,
     peers::credential_manager::CredentialStorage,
 };
 
+use crate::common::access_card_manager::runtime_access_card_storage_from_path;
 #[cfg(feature = "management-rpc")]
 use crate::common::credential_manager::runtime_credential_storage;
 #[cfg(test)]
@@ -94,6 +97,17 @@ pub(crate) fn runtime_peer_credential_storage(
     }
     #[cfg(feature = "management-rpc")]
     runtime_credential_storage(global_ctx.config.get_credential_file())
+}
+
+pub(crate) fn runtime_access_card_storage(
+    global_ctx: &ArcGlobalCtx,
+) -> Option<Arc<dyn AccessCardStorage>> {
+    runtime_access_card_storage_from_path(
+        global_ctx
+            .config
+            .get_access_control()
+            .and_then(|access| access.card_store_file),
+    )
 }
 
 #[cfg(test)]
