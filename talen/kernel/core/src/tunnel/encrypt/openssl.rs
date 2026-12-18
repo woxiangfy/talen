@@ -1,14 +1,15 @@
 use openssl::symm::{Cipher, Crypter, Mode};
-use rand::Rng as _;
+use std::sync::Arc;
 use zerocopy::{FromBytes as _, FromZeros as _, IntoBytes as _};
 
 use crate::packet::{StandardAeadTail, ZCPacket};
 
-use super::{Encryptor, Error};
+use super::{Encryptor, Error, NonceGenerator, resolve_nonce};
 
 #[derive(Clone)]
 pub struct OpenSslCipher {
     cipher: OpenSslCipherKind,
+    nonces: Arc<NonceGenerator>,
 }
 
 #[derive(Clone, Copy)]
@@ -22,18 +23,21 @@ impl OpenSslCipher {
     pub fn new_aes128_gcm(key: [u8; 16]) -> Self {
         Self {
             cipher: OpenSslCipherKind::Aes128Gcm(key),
+            nonces: Arc::new(NonceGenerator::new()),
         }
     }
 
     pub fn new_aes256_gcm(key: [u8; 32]) -> Self {
         Self {
             cipher: OpenSslCipherKind::Aes256Gcm(key),
+            nonces: Arc::new(NonceGenerator::new()),
         }
     }
 
     pub fn new_chacha20(key: [u8; 32]) -> Self {
         Self {
             cipher: OpenSslCipherKind::ChaCha20Poly1305(key),
+            nonces: Arc::new(NonceGenerator::new()),
         }
     }
 
@@ -102,12 +106,7 @@ impl Encryptor for OpenSslCipher {
 
         let (cipher, key) = self.cipher_and_key();
         let mut tail = StandardAeadTail::new_zeroed();
-        match nonce {
-            Some(nonce) => {
-                tail.nonce = nonce.try_into().map_err(|_| Error::EncryptionFailed)?;
-            }
-            None => rand::rng().fill_bytes(&mut tail.nonce),
-        }
+        tail.nonce = resolve_nonce(&self.nonces, nonce)?;
 
         let mut encrypter = Crypter::new(cipher, Mode::Encrypt, key, Some(&tail.nonce))
             .map_err(|_| Error::EncryptionFailed)?;

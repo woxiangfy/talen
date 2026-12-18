@@ -332,14 +332,44 @@ fn level_is_enabled(max_level: u8, level: Level) -> bool {
     max_level >= level_rank(level.to_level_filter())
 }
 
+/// wintun.dll reports the adapter-name lookup miss of rust-tun's
+/// open-or-create probe at ERROR level. The probe is expected to miss when no
+/// adapter exists yet, after which rust-tun creates a new one, so keep the
+/// record for debug runs without letting it surface as an error.
+const WINTUN_LOG_TARGET: &str = "wintun::log";
+/// Emitted by wintun.dll itself; the trailing OS error text is localized, so
+/// only the locale-independent English prefix is matched.
+const WINTUN_ADAPTER_PROBE_MISS_PREFIX: &str = "WinTun: Failed to find matching adapter name";
+
+fn downgrade_wintun_log(target: &str, level: Level, message: &str) -> Level {
+    if target == WINTUN_LOG_TARGET
+        && level == Level::Error
+        && message.starts_with(WINTUN_ADAPTER_PROBE_MISS_PREFIX)
+    {
+        Level::Debug
+    } else {
+        level
+    }
+}
+
 impl log::Log for Logger {
     fn enabled(&self, metadata: &LogMetadata<'_>) -> bool {
         self.enabled(metadata.target(), metadata.level())
     }
 
     fn log(&self, record: &LogRecord<'_>) {
-        if self.enabled(record.target(), record.level()) {
-            self.emit(record.level(), record.target(), &record.args().to_string());
+        let target = record.target();
+        let level = record.level();
+        if target == WINTUN_LOG_TARGET && level == Level::Error {
+            let message = record.args().to_string();
+            let level = downgrade_wintun_log(target, level, &message);
+            if self.enabled(target, level) {
+                self.emit(level, target, &message);
+            }
+            return;
+        }
+        if self.enabled(target, level) {
+            self.emit(level, target, &record.args().to_string());
         }
     }
 
@@ -514,6 +544,32 @@ mod tests {
 
         assert!(filter.enabled("talen_core::peer", Level::Trace));
         assert!(!filter.enabled("other", Level::Error));
+    }
+
+    #[test]
+    fn benign_wintun_adapter_probe_miss_is_downgraded_to_debug() {
+        let message =
+            "WinTun: Failed to find matching adapter name: 找不到元素。 (Code 0x00000490)";
+        assert_eq!(
+            downgrade_wintun_log(WINTUN_LOG_TARGET, Level::Error, message),
+            Level::Debug
+        );
+        assert_eq!(
+            downgrade_wintun_log(
+                WINTUN_LOG_TARGET,
+                Level::Error,
+                "WinTun: Failed to create adapter"
+            ),
+            Level::Error
+        );
+        assert_eq!(
+            downgrade_wintun_log("wintun::other", Level::Error, message),
+            Level::Error
+        );
+        assert_eq!(
+            downgrade_wintun_log(WINTUN_LOG_TARGET, Level::Warn, message),
+            Level::Warn
+        );
     }
 
     #[test]

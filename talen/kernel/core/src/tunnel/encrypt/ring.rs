@@ -1,14 +1,16 @@
-use rand::Rng as _;
+use std::sync::Arc;
+
 use ring::aead::{self, LessSafeKey, UnboundKey};
 use zerocopy::{FromBytes as _, FromZeros as _, IntoBytes as _};
 
 use crate::packet::{StandardAeadTail, ZCPacket};
 
-use super::{Encryptor, Error};
+use super::{Encryptor, Error, NonceGenerator, resolve_nonce};
 
 #[derive(Clone)]
 pub struct RingCipher {
     cipher: RingCipherKind,
+    nonces: Arc<NonceGenerator>,
 }
 
 enum RingCipherKind {
@@ -53,6 +55,7 @@ impl RingCipher {
                 LessSafeKey::new(UnboundKey::new(&aead::AES_128_GCM, &key).unwrap()),
                 key,
             ),
+            nonces: Arc::new(NonceGenerator::new()),
         }
     }
 
@@ -62,6 +65,7 @@ impl RingCipher {
                 LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, &key).unwrap()),
                 key,
             ),
+            nonces: Arc::new(NonceGenerator::new()),
         }
     }
 
@@ -71,6 +75,7 @@ impl RingCipher {
                 LessSafeKey::new(UnboundKey::new(&aead::CHACHA20_POLY1305, &key).unwrap()),
                 key,
             ),
+            nonces: Arc::new(NonceGenerator::new()),
         }
     }
 }
@@ -125,12 +130,7 @@ impl Encryptor for RingCipher {
         }
 
         let mut tail = StandardAeadTail::new_zeroed();
-        match nonce {
-            Some(nonce) => {
-                tail.nonce = nonce.try_into().map_err(|_| Error::EncryptionFailed)?;
-            }
-            None => rand::rng().fill_bytes(&mut tail.nonce),
-        }
+        tail.nonce = resolve_nonce(&self.nonces, nonce)?;
 
         let nonce = aead::Nonce::assume_unique_for_key(tail.nonce);
         let tag = self

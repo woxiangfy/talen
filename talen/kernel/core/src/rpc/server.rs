@@ -34,8 +34,9 @@ use super::{
     Transport,
     dispatch::dispatch_request,
     packet::{
-        PacketMerger, accepted_compression_algo, build_rpc_packet, compress_packet,
-        decompress_packet,
+        MAX_ACTIVE_RPC_MERGERS, MAX_GLOBAL_BUFFERED_RPC_BYTES, PacketMerger,
+        accepted_compression_algo, build_rpc_packet, compress_packet, decompress_packet,
+        rpc_packet_buffered_bytes,
     },
     service_registry::ServiceRegistry,
 };
@@ -175,6 +176,30 @@ impl Server {
 
                 tracing::trace!(?key, ?packet, "Received request packet");
 
+                let is_new = !packet_merges.contains_key(&key);
+                if is_new && packet_merges.len() >= MAX_ACTIVE_RPC_MERGERS {
+                    tracing::warn!(
+                        ?key,
+                        active = packet_merges.len(),
+                        "too many concurrent rpc mergers, dropping request packet"
+                    );
+                    continue;
+                }
+                let buffered_total: usize = packet_merges
+                    .iter()
+                    .map(|entry| entry.value().received_bytes())
+                    .sum();
+                let incoming_bytes = rpc_packet_buffered_bytes(&packet);
+                if buffered_total.saturating_add(incoming_bytes) > MAX_GLOBAL_BUFFERED_RPC_BYTES {
+                    tracing::warn!(
+                        ?key,
+                        buffered_total,
+                        packet_bytes = incoming_bytes,
+                        "global rpc merge buffer limit exceeded, dropping request packet"
+                    );
+                    continue;
+                }
+
                 let ret = packet_merges.entry(key.clone()).or_default().feed(packet);
 
                 match ret {
@@ -199,6 +224,9 @@ impl Server {
                     Ok(None) => {}
                     Err(err) => {
                         tracing::error!("Failed to feed packet to merger, {}", err);
+                        if is_new {
+                            packet_merges.remove(&key);
+                        }
                     }
                 }
             }
@@ -220,6 +248,7 @@ impl Server {
         descriptor: common::RpcDescriptor,
         reg: Arc<ServiceRegistry>,
         tunnel_info: Option<TunnelInfo>,
+        src_peer_id: Option<u32>,
     ) -> Result<Bytes> {
         let body = if let Some(compression_info) = packet.compression_info {
             decompress_packet(
@@ -231,7 +260,14 @@ impl Server {
             packet.body
         };
         let rpc_request = RpcRequest::decode(Bytes::from(body))?;
-        dispatch_request(reg.as_ref(), descriptor, rpc_request, tunnel_info).await
+        dispatch_request(
+            reg.as_ref(),
+            descriptor,
+            rpc_request,
+            tunnel_info,
+            src_peer_id,
+        )
+        .await
     }
 
     async fn handle_rpc(
@@ -266,7 +302,8 @@ impl Server {
         let now = std::time::Instant::now();
 
         let compression_info = packet.compression_info;
-        let resp_bytes = Self::handle_rpc_request(packet, desc.clone(), reg, tunnel_info).await;
+        let resp_bytes =
+            Self::handle_rpc_request(packet, desc.clone(), reg, tunnel_info, Some(from_peer)).await;
 
         match &resp_bytes {
             Ok(r) => {

@@ -1,14 +1,15 @@
 use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, Key, KeyInit};
-use rand::Rng;
+use std::sync::Arc;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::packet::{StandardAeadTail, ZCPacket};
 
-use super::{Encryptor, Error};
+use super::{Encryptor, Error, NonceGenerator, resolve_nonce};
 
 #[derive(Clone)]
 pub struct ChaCha20Cipher {
     cipher: Box<ChaCha20Poly1305>,
+    nonces: Arc<NonceGenerator>,
 }
 
 impl ChaCha20Cipher {
@@ -16,6 +17,7 @@ impl ChaCha20Cipher {
         let key: &Key = &key.into();
         Self {
             cipher: Box::new(ChaCha20Poly1305::new(key)),
+            nonces: Arc::new(NonceGenerator::new()),
         }
     }
 }
@@ -70,18 +72,8 @@ impl Encryptor for ChaCha20Cipher {
             return Ok(());
         }
 
-        let nonce = nonce
-            .map(|n| {
-                <[u8; StandardAeadTail::NONCE_SIZE]>::try_from(n)
-                    .map(Into::into)
-                    .map_err(|_| Error::EncryptionFailed)
-            })
-            .transpose()?
-            .unwrap_or_else(|| {
-                let mut nonce = [0u8; StandardAeadTail::NONCE_SIZE];
-                rand::rng().fill_bytes(&mut nonce);
-                nonce.into()
-            });
+        let nonce_bytes = resolve_nonce(&self.nonces, nonce)?;
+        let nonce = nonce_bytes.into();
 
         let tag = self
             .cipher

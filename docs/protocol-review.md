@@ -127,6 +127,27 @@
 | C2 | PAKE 替代静态 digest | L2 | 旧节点走旧握手 | 关 |
 | C3 | 64 位 peer id | L2 | 需双栈映射，暂缓 | 不做 |
 
+### 实施进度（2026-12-17）
+
+本轮按“内核安全质量优先”落地以下 L0 项（均不改线格式，可与旧节点混跑）：
+
+| 项 | 状态 | 实现要点 |
+|---|---|---|
+| A1 | 已落地 | `build_rpc_piece` 仅 `piece_idx == 0` 携带 `descriptor`，非首片与压缩路径同形；`PacketMerger` 回归测试覆盖乱序重组。未加 `rpc_descriptor_per_piece` 开关（旧接收端已覆盖该形态） |
+| A2 | 已落地 | `PacketMerger` 改为按 `piece_idx` 存 `HashMap`（不再按 `total_pieces` 预分配槽位），按分片内存估算（body + descriptor 字符串 + 结构/容器开销）计入单事务 16 MiB 上限、声明片数上限 32768、同一事务 `total_pieces` 变化报错；RPC 服务端并发合并事务上限 256、全局缓冲上限 64 MiB，超限丢包并 warn |
+| A3 | 已落地 | 打洞 RPC 参数 clamp：cone 每批 ≤4、批次 ≤8、间隔 ≤1000ms；easy/hard sym `public_ips` ≤8、`max_port_num` ≤128；both-easy sym `udp_socket_count` 1..=64、`dst_port_num` ≤65535。`UdpHolePunchRpcEndpoint` 按 `src_peer_id` 令牌桶限速（容量 32、8 次/秒） |
+| A4 | 已落地 | 解密失败统计改为“连续失败 ≥10 + 10s 滚动窗口（4×2.5s 桶）内尝试 ≥20 且失败率 ≥50% + 失败跨度 ≥3s”双条件；成功解密清零连续计数并计入窗口总尝试；握手/中继握手/Ping/Pong 控制包不计入。真实密钥失配在旧成功记录滑出窗口后仍会触发失效 |
+| A10 | 已落地 | 新增 `NonceGenerator`，整网加密 nonce 改为 `boot_prefix(8B 随机)‖counter(4B BE)`；32 位计数器回绕前自动换前缀，所有 AEAD 后端（aes-gcm/chacha20/ring/openssl/wasi）统一使用 |
+
+暂缓项及原因：
+
+- A5/A6：纯规则与 CI 约束，不改运行时代码，留待 CI 规则批次一并处理。
+- A7/A8：需要扩展 protobuf 消息并由对端回传/透传，属于可运维性增量，不与本轮稳定性改动混做。
+- A9：现有 TCP 帧上限固定为 2000（`TCP_MTU_BYTES`），raw 字节流通道另有 4096 常量，本轮未改。
+- A11：涉及本机 IPC 产品形态与鉴权默认值，待产品侧单独决策。
+
+后续可选增强：A2/A4/A10 当前阈值/策略为常量（未做配置项），A2 超限仅记录日志尚未接入指标；A3 限速为每对端桶（容量 32、8/s），如需更细粒度可按 RPC 方法拆分。
+
 ---
 
 ## 5. 逐项方案与兼容设计

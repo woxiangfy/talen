@@ -46,6 +46,8 @@ pub struct BaseController {
     pub trace_id: i32,
     pub raw_data: Arc<Mutex<BaseControllerRawData>>,
     pub tunnel_info: Option<TunnelInfo>,
+    /// Peer that sent this RPC request, when it arrived over the network.
+    pub src_peer_id: Option<u32>,
 }
 
 impl Controller for BaseController {
@@ -100,6 +102,7 @@ impl Default for BaseController {
                 raw_output: None,
             })),
             tunnel_info: None,
+            src_peer_id: None,
         }
     }
 }

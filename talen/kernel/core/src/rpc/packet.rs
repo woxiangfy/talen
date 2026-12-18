@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use prost::{Message as _, length_delimiter_len};
 
 use crate::{
@@ -12,6 +14,24 @@ use crate::{
 use super::RpcTransactId;
 
 const RPC_PACKET_UDP_PAYLOAD_BUDGET: usize = 1300;
+
+/// Upper bound for the reassembled body of one RPC transaction.
+pub(crate) const MAX_RPC_MERGE_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound for concurrently active request mergers in the RPC server.
+pub(crate) const MAX_ACTIVE_RPC_MERGERS: usize = 256;
+/// Upper bound for bytes buffered across all active server-side mergers.
+pub(crate) const MAX_GLOBAL_BUFFERED_RPC_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RPC_TOTAL_PIECES: u32 = 32 * 1024;
+
+/// Estimated heap footprint of one buffered RPC piece, including its descriptor
+/// strings and per-entry container overhead, so sparse tiny pieces still count
+/// against the merge limits.
+pub(crate) fn rpc_packet_buffered_bytes(packet: &RpcPacket) -> usize {
+    let descriptor_bytes = packet.descriptor.as_ref().map_or(0, |descriptor| {
+        descriptor.domain_name.len() + descriptor.proto_name.len() + descriptor.service_name.len()
+    });
+    std::mem::size_of::<RpcPacket>() + packet.body.len() + descriptor_bytes + 64
+}
 
 pub(crate) fn accepted_compression_algo() -> CompressionAlgoPb {
     if CompressorAlgo::ZstdDefault.is_available() {
@@ -55,8 +75,10 @@ pub async fn decompress_packet(
 }
 
 pub(crate) struct PacketMerger {
-    first_piece: Option<RpcPacket>,
-    pieces: Vec<RpcPacket>,
+    transaction_key: Option<(u32, i64)>,
+    total_pieces: u32,
+    pieces: HashMap<u32, RpcPacket>,
+    buffered_bytes: usize,
     last_updated: std::time::Instant,
 }
 
@@ -69,29 +91,26 @@ impl Default for PacketMerger {
 impl PacketMerger {
     pub fn new() -> Self {
         Self {
-            first_piece: None,
-            pieces: Vec::new(),
+            transaction_key: None,
+            total_pieces: 0,
+            pieces: HashMap::new(),
+            buffered_bytes: 0,
             last_updated: std::time::Instant::now(),
         }
     }
 
     fn try_merge_pieces(&self) -> Option<RpcPacket> {
-        if self.first_piece.is_none() || self.pieces.is_empty() {
+        if self.transaction_key.is_none() || self.pieces.len() != self.total_pieces as usize {
             return None;
         }
 
-        for p in &self.pieces {
-            if p.total_pieces == 0 {
-                return None;
-            }
+        let mut body = Vec::with_capacity(self.buffered_bytes);
+        for idx in 0..self.total_pieces {
+            let piece = self.pieces.get(&idx)?;
+            body.extend_from_slice(&piece.body);
         }
 
-        let mut body = Vec::new();
-        for p in &self.pieces {
-            body.extend_from_slice(&p.body);
-        }
-
-        let mut tmpl_packet = self.pieces[0].clone();
+        let mut tmpl_packet = self.pieces.get(&0)?.clone();
         tmpl_packet.total_pieces = 1;
         tmpl_packet.piece_idx = 0;
         tmpl_packet.body = body;
@@ -104,6 +123,12 @@ impl PacketMerger {
         let piece_idx = rpc_packet.piece_idx;
 
         if total_pieces == 0 && piece_idx == 0 {
+            let packet_bytes = rpc_packet_buffered_bytes(&rpc_packet);
+            if packet_bytes > MAX_RPC_MERGE_BYTES {
+                return Err(Error::MalformatRpcPacket(format!(
+                    "rpc packet is too large: {packet_bytes}"
+                )));
+            }
             return Ok(Some(rpc_packet));
         }
 
@@ -113,7 +138,7 @@ impl PacketMerger {
             ));
         }
 
-        if total_pieces > 32 * 1024 || total_pieces == 0 {
+        if total_pieces > MAX_RPC_TOTAL_PIECES || total_pieces == 0 {
             return Err(Error::MalformatRpcPacket(format!(
                 "total_pieces is invalid: {}",
                 total_pieces
@@ -126,22 +151,51 @@ impl PacketMerger {
             ));
         }
 
-        if self.first_piece.is_none()
-            || self.first_piece.as_ref().unwrap().transaction_id != rpc_packet.transaction_id
-            || self.first_piece.as_ref().unwrap().from_peer != rpc_packet.from_peer
-        {
-            self.first_piece = Some(rpc_packet.clone());
-            self.pieces.clear();
-            tracing::trace!(?rpc_packet, "got first piece");
+        let incoming_bytes = rpc_packet_buffered_bytes(&rpc_packet);
+        if incoming_bytes > MAX_RPC_MERGE_BYTES {
+            return Err(Error::MalformatRpcPacket(format!(
+                "rpc packet is too large: {}",
+                incoming_bytes
+            )));
         }
 
-        self.pieces
-            .resize(total_pieces as usize, Default::default());
-        self.pieces[piece_idx as usize] = rpc_packet;
+        let transaction_key = (rpc_packet.from_peer, rpc_packet.transaction_id);
+        if self.transaction_key != Some(transaction_key) {
+            self.transaction_key = Some(transaction_key);
+            self.total_pieces = total_pieces;
+            self.pieces.clear();
+            self.buffered_bytes = 0;
+            tracing::trace!(?rpc_packet, "got first piece");
+        } else if self.total_pieces != total_pieces {
+            return Err(Error::MalformatRpcPacket(format!(
+                "total_pieces changed within one transaction: {} -> {}",
+                self.total_pieces, total_pieces
+            )));
+        }
+
+        let previous_bytes = self
+            .pieces
+            .get(&piece_idx)
+            .map_or(0, rpc_packet_buffered_bytes);
+        let next_bytes = self
+            .buffered_bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(incoming_bytes);
+        if next_bytes > MAX_RPC_MERGE_BYTES {
+            return Err(Error::MalformatRpcPacket(format!(
+                "merged rpc body is too large: {next_bytes}"
+            )));
+        }
+        self.buffered_bytes = next_bytes;
+        self.pieces.insert(piece_idx, rpc_packet);
 
         self.last_updated = std::time::Instant::now();
 
         Ok(self.try_merge_pieces())
+    }
+
+    pub(crate) fn received_bytes(&self) -> usize {
+        self.buffered_bytes
     }
 
     pub(crate) fn last_updated(&self) -> std::time::Instant {
@@ -177,9 +231,7 @@ fn build_rpc_piece(
     RpcPacket {
         from_peer: args.from_peer,
         to_peer: args.to_peer,
-        descriptor: if piece_idx == 0
-            || args.compression_info.algo == CompressionAlgoPb::None as i32
-        {
+        descriptor: if piece_idx == 0 {
             Some(args.rpc_desc.clone())
         } else {
             None
@@ -279,11 +331,134 @@ pub fn build_rpc_packet(args: BuildRpcPacketArgs<'_>) -> Vec<ZCPacket> {
 
 #[cfg(test)]
 mod tests {
-    use crate::proto::common::CompressionAlgoPb;
+    use prost::Message as _;
 
-    use super::accepted_compression_algo;
+    use crate::proto::common::{CompressionAlgoPb, RpcCompressionInfo, RpcDescriptor, RpcPacket};
+
     #[cfg(not(feature = "zstd"))]
     use super::compress_packet;
+    use super::{
+        BuildRpcPacketArgs, MAX_RPC_MERGE_BYTES, PacketMerger, accepted_compression_algo,
+        build_rpc_packet, rpc_packet_buffered_bytes,
+    };
+
+    fn descriptor() -> RpcDescriptor {
+        RpcDescriptor {
+            domain_name: "test".to_owned(),
+            proto_name: "test".to_owned(),
+            service_name: "TestService".to_owned(),
+            method_index: 1,
+        }
+    }
+
+    fn piece(transaction_id: i64, total_pieces: u32, piece_idx: u32, body: &[u8]) -> RpcPacket {
+        RpcPacket {
+            from_peer: 1,
+            to_peer: 2,
+            descriptor: (piece_idx == 0).then(descriptor),
+            is_request: true,
+            total_pieces,
+            piece_idx,
+            transaction_id,
+            body: body.to_vec(),
+            trace_id: 0,
+            compression_info: None,
+        }
+    }
+
+    #[test]
+    fn fragmented_uncompressed_rpc_carries_descriptor_only_on_first_piece() {
+        let content: Vec<u8> = (0..5000u32).map(|value| (value % 251) as u8).collect();
+        let packets = build_rpc_packet(BuildRpcPacketArgs {
+            from_peer: 1,
+            to_peer: 2,
+            rpc_desc: descriptor(),
+            transaction_id: 7,
+            is_req: true,
+            content: &content,
+            trace_id: 0,
+            compression_info: RpcCompressionInfo {
+                algo: CompressionAlgoPb::None.into(),
+                accepted_algo: CompressionAlgoPb::None.into(),
+            },
+        });
+        assert!(packets.len() > 1);
+
+        let decoded: Vec<RpcPacket> = packets
+            .iter()
+            .map(|packet| RpcPacket::decode(packet.payload()).unwrap())
+            .collect();
+        assert!(decoded[0].descriptor.is_some());
+        for piece in &decoded[1..] {
+            assert!(piece.descriptor.is_none());
+        }
+        let total = decoded.len() as u32;
+        for (index, piece) in decoded.iter().enumerate() {
+            assert_eq!(piece.total_pieces, total);
+            assert_eq!(piece.piece_idx, index as u32);
+        }
+
+        let mut merger = PacketMerger::new();
+        for piece in decoded.iter().skip(1).cloned() {
+            assert!(merger.feed(piece).unwrap().is_none());
+        }
+        let merged = merger.feed(decoded[0].clone()).unwrap().unwrap();
+        assert_eq!(merged.body, content);
+        assert_eq!(merged.descriptor, Some(descriptor()));
+        assert_eq!(merged.total_pieces, 1);
+    }
+
+    #[test]
+    fn merger_rejects_body_over_limit() {
+        let mut merger = PacketMerger::new();
+        let oversized = piece(1, 2, 1, &vec![0u8; MAX_RPC_MERGE_BYTES + 1]);
+        let error = merger.feed(oversized).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn merger_rejects_changed_total_pieces_in_same_transaction() {
+        let mut merger = PacketMerger::new();
+        assert!(merger.feed(piece(1, 2, 0, b"a")).unwrap().is_none());
+        let error = merger.feed(piece(1, 3, 1, b"b")).unwrap_err();
+        assert!(
+            error.to_string().contains("total_pieces changed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn merger_does_not_double_count_replaced_piece() {
+        let mut merger = PacketMerger::new();
+        let first = piece(1, 2, 0, &[1u8; 700]);
+        let expected_bytes = rpc_packet_buffered_bytes(&first);
+        assert!(merger.feed(first).unwrap().is_none());
+        assert!(merger.feed(piece(1, 2, 0, &[2u8; 700])).unwrap().is_none());
+        assert_eq!(merger.received_bytes(), expected_bytes);
+        let merged = merger.feed(piece(1, 2, 1, &[3u8; 700])).unwrap().unwrap();
+        assert_eq!(merged.body.len(), 1400);
+        assert_eq!(&merged.body[..700], &[2u8; 700]);
+        assert_eq!(&merged.body[700..], &[3u8; 700]);
+    }
+
+    #[test]
+    fn merger_counts_descriptor_overhead_toward_limit() {
+        let mut merger = PacketMerger::new();
+        let mut small = piece(1, 2, 1, b"x");
+        assert!(merger.feed(small.clone()).unwrap().is_none());
+        let initial = merger.received_bytes();
+        assert!(initial >= std::mem::size_of::<RpcPacket>() + 64);
+
+        small.transaction_id = 2;
+        small.descriptor = Some(RpcDescriptor {
+            domain_name: "d".repeat(1024),
+            proto_name: "p".repeat(1024),
+            service_name: "s".repeat(1024),
+            method_index: 1,
+        });
+        assert!(merger.feed(small).unwrap().is_none());
+        assert_eq!(merger.received_bytes(), initial + 1024 * 3);
+    }
 
     #[test]
     fn accepted_compression_matches_build_capabilities() {

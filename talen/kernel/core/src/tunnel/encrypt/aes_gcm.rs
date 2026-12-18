@@ -1,14 +1,15 @@
 use aes_gcm::{AeadInPlace, Aes128Gcm, Aes256Gcm, Key, KeyInit};
-use rand::Rng;
+use std::sync::Arc;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::packet::{StandardAeadTail, ZCPacket};
 
-use super::{Encryptor, Error};
+use super::{Encryptor, Error, NonceGenerator, resolve_nonce};
 
 #[derive(Clone)]
 pub struct AesGcmCipher {
     pub(crate) cipher: AesGcmEnum,
+    nonces: Arc<NonceGenerator>,
 }
 
 #[derive(Clone)]
@@ -22,12 +23,14 @@ impl AesGcmCipher {
         let key: &Key<Aes128Gcm> = &key.into();
         Self {
             cipher: AesGcmEnum::AES128GCM(Box::new(Aes128Gcm::new(key))),
+            nonces: Arc::new(NonceGenerator::new()),
         }
     }
     pub fn new_256(key: [u8; 32]) -> Self {
         let key: &Key<Aes256Gcm> = &key.into();
         Self {
             cipher: AesGcmEnum::AES256GCM(Box::new(Aes256Gcm::new(key))),
+            nonces: Arc::new(NonceGenerator::new()),
         }
     }
 }
@@ -98,32 +101,18 @@ impl Encryptor for AesGcmCipher {
             return Ok(());
         }
 
-        let nonce = nonce
-            .map(|n| {
-                <[u8; StandardAeadTail::NONCE_SIZE]>::try_from(n)
-                    .map(Into::into)
-                    .map_err(|_| Error::EncryptionFailed)
-            })
-            .transpose()?;
+        let nonce_bytes = resolve_nonce(&self.nonces, nonce)?;
 
         let (tag, nonce) = match &self.cipher {
             AesGcmEnum::AES128GCM(aes_gcm) => {
-                let nonce = nonce.unwrap_or_else(|| {
-                    let mut nonce = [0u8; StandardAeadTail::NONCE_SIZE];
-                    rand::rng().fill_bytes(&mut nonce);
-                    nonce.into()
-                });
+                let nonce = nonce_bytes.into();
                 (
                     aes_gcm.encrypt_in_place_detached(&nonce, &[], zc_packet.mut_payload()),
                     nonce,
                 )
             }
             AesGcmEnum::AES256GCM(aes_gcm) => {
-                let nonce = nonce.unwrap_or_else(|| {
-                    let mut nonce = [0u8; StandardAeadTail::NONCE_SIZE];
-                    rand::rng().fill_bytes(&mut nonce);
-                    nonce.into()
-                });
+                let nonce = nonce_bytes.into();
                 (
                     aes_gcm.encrypt_in_place_detached(&nonce, &[], zc_packet.mut_payload()),
                     nonce,
@@ -165,6 +154,34 @@ mod tests {
         cipher.decrypt(&mut packet).unwrap();
         assert_eq!(packet.payload(), text);
         assert!(!packet.peer_manager_header().unwrap().is_encrypted());
+    }
+
+    #[test]
+    fn encrypt_uses_stable_boot_prefix_and_incrementing_counter() {
+        let key = [5u8; 16];
+        let cipher = AesGcmCipher::new_128(key);
+
+        let mut first = ZCPacket::new_with_payload(b"first");
+        first.fill_peer_manager_hdr(0, 0, 0);
+        cipher.encrypt(&mut first).unwrap();
+
+        let mut second = ZCPacket::new_with_payload(b"second");
+        second.fill_peer_manager_hdr(0, 0, 0);
+        cipher.encrypt(&mut second).unwrap();
+
+        let first_tail = StandardAeadTail::ref_from_suffix(first.payload())
+            .unwrap()
+            .1;
+        let second_tail = StandardAeadTail::ref_from_suffix(second.payload())
+            .unwrap()
+            .1;
+        assert_eq!(&first_tail.nonce[..8], &second_tail.nonce[..8]);
+        let first_counter = u32::from_be_bytes(first_tail.nonce[8..].try_into().unwrap());
+        let second_counter = u32::from_be_bytes(second_tail.nonce[8..].try_into().unwrap());
+        assert_eq!(second_counter, first_counter + 1);
+
+        cipher.decrypt(&mut first).unwrap();
+        assert_eq!(first.payload(), b"first");
     }
 
     #[test]

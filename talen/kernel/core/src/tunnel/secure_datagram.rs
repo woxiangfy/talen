@@ -14,7 +14,7 @@ use sha2::Sha256;
 use zerocopy::FromBytes;
 
 use crate::{
-    packet::{StandardAeadTail, ZCPacket},
+    packet::{PacketType, StandardAeadTail, ZCPacket},
     tunnel::encrypt::{Encryptor, create_encryptor},
 };
 
@@ -177,6 +177,68 @@ impl EpochRxSlot {
     }
 }
 
+const DECRYPT_FAIL_THRESHOLD: u32 = 10;
+const DECRYPT_FAIL_MIN_SPAN_MS: u64 = 3_000;
+const DECRYPT_FAIL_MIN_WINDOW_ATTEMPTS: u32 = 20;
+const DECRYPT_FAIL_WINDOW_BUCKET_MS: u64 = 2_500;
+const DECRYPT_FAIL_WINDOW_BUCKETS: usize = 4;
+
+#[derive(Clone, Copy, Default)]
+struct DecryptFailureBucket {
+    epoch: u64,
+    total: u32,
+    fail: u32,
+}
+
+struct DecryptFailureState {
+    consecutive: u32,
+    streak_started_ms: u64,
+    buckets: [DecryptFailureBucket; DECRYPT_FAIL_WINDOW_BUCKETS],
+}
+
+impl Default for DecryptFailureState {
+    fn default() -> Self {
+        Self {
+            consecutive: 0,
+            streak_started_ms: 0,
+            buckets: [DecryptFailureBucket::default(); DECRYPT_FAIL_WINDOW_BUCKETS],
+        }
+    }
+}
+
+impl DecryptFailureState {
+    fn record(&mut self, now_ms: u64, failed: bool) {
+        let epoch = now_ms / DECRYPT_FAIL_WINDOW_BUCKET_MS;
+        let slot = (epoch % DECRYPT_FAIL_WINDOW_BUCKETS as u64) as usize;
+        let bucket = &mut self.buckets[slot];
+        if bucket.epoch != epoch {
+            *bucket = DecryptFailureBucket {
+                epoch,
+                total: 0,
+                fail: 0,
+            };
+        }
+        bucket.total = bucket.total.saturating_add(1);
+        if failed {
+            bucket.fail = bucket.fail.saturating_add(1);
+        }
+    }
+
+    fn window_counts(&self, now_ms: u64) -> (u32, u32) {
+        let current_epoch = now_ms / DECRYPT_FAIL_WINDOW_BUCKET_MS;
+        let min_epoch = current_epoch.saturating_sub(DECRYPT_FAIL_WINDOW_BUCKETS as u64 - 1);
+        let mut total = 0u32;
+        let mut fail = 0u32;
+        for bucket in &self.buckets {
+            if bucket.epoch >= min_epoch && bucket.epoch <= current_epoch {
+                total = total.saturating_add(bucket.total);
+                fail = fail.saturating_add(bucket.fail);
+            }
+        }
+        (total, fail)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct SyncRxGrace {
     slots: [[EpochRxSlot; 2]; 2],
@@ -222,7 +284,7 @@ pub struct SecureDatagramSession {
     recv_cipher_algorithm: String,
 
     invalidated: AtomicBool,
-    decrypt_fail_count: AtomicU32,
+    decrypt_fail_state: Mutex<DecryptFailureState>,
 }
 
 impl std::fmt::Debug for SecureDatagramSession {
@@ -253,7 +315,6 @@ impl SecureDatagramSession {
     const ROTATE_AFTER_PACKETS: u64 = 1_000_000;
     const ROTATE_AFTER_MS: u64 = 10 * 60 * 1000;
     const MAX_ACCEPTED_RX_EPOCH_AHEAD: u32 = 3;
-    const DECRYPT_FAIL_THRESHOLD: u32 = 10;
 
     pub fn new(
         root_key: [u8; 32],
@@ -285,7 +346,7 @@ impl SecureDatagramSession {
             send_cipher_algorithm,
             recv_cipher_algorithm,
             invalidated: AtomicBool::new(false),
-            decrypt_fail_count: AtomicU32::new(0),
+            decrypt_fail_state: Mutex::new(DecryptFailureState::default()),
         }
     }
 
@@ -705,6 +766,45 @@ impl SecureDatagramSession {
         Ok(())
     }
 
+    fn record_decrypt_success(&self, now_ms: u64) {
+        let mut state = self.decrypt_fail_state.lock().unwrap();
+        state.consecutive = 0;
+        state.streak_started_ms = 0;
+        state.record(now_ms, false);
+    }
+
+    fn record_decrypt_failure(&self, now_ms: u64, is_control: bool) -> bool {
+        if is_control {
+            return false;
+        }
+        let mut state = self.decrypt_fail_state.lock().unwrap();
+        if state.consecutive == 0 {
+            state.streak_started_ms = now_ms;
+        }
+        state.consecutive = state.consecutive.saturating_add(1);
+        state.record(now_ms, true);
+
+        let (window_total, window_fail) = state.window_counts(now_ms);
+        let span = now_ms.saturating_sub(state.streak_started_ms);
+        let failure_rate_high = window_total >= DECRYPT_FAIL_MIN_WINDOW_ATTEMPTS
+            && window_fail.saturating_mul(2) >= window_total;
+        state.consecutive >= DECRYPT_FAIL_THRESHOLD
+            && span >= DECRYPT_FAIL_MIN_SPAN_MS
+            && failure_rate_high
+    }
+
+    fn is_control_packet(packet: &ZCPacket) -> bool {
+        packet.peer_manager_header().is_some_and(|header| {
+            header.packet_type == PacketType::NoiseHandshakeMsg1 as u8
+                || header.packet_type == PacketType::NoiseHandshakeMsg2 as u8
+                || header.packet_type == PacketType::NoiseHandshakeMsg3 as u8
+                || header.packet_type == PacketType::RelayHandshake as u8
+                || header.packet_type == PacketType::RelayHandshakeAck as u8
+                || header.packet_type == PacketType::Ping as u8
+                || header.packet_type == PacketType::Pong as u8
+        })
+    }
+
     pub fn decrypt_payload(
         &self,
         dir: SecureDatagramDirection,
@@ -723,23 +823,22 @@ impl SecureDatagramSession {
             return Err(anyhow!("replay rejected"));
         }
 
+        let is_control = Self::is_control_packet(ciphertext_with_tail);
         let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), false);
         if let Err(e) = encryptor.decrypt(ciphertext_with_tail) {
-            let count = self.decrypt_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
-            if count >= Self::DECRYPT_FAIL_THRESHOLD {
+            if self.record_decrypt_failure(now_ms, is_control) {
                 self.invalidate();
                 tracing::warn!(
-                    count,
-                    "secure datagram session auto-invalidated after consecutive decrypt failures"
+                    "secure datagram session auto-invalidated after sustained decrypt failures"
                 );
             }
             return Err(e.into());
         }
-        self.decrypt_fail_count.store(0, Ordering::Relaxed);
 
         if !self.commit_replay(epoch, seq, dir, now_ms) {
             return Err(anyhow!("replay rejected"));
         }
+        self.record_decrypt_success(now_ms);
 
         Ok(())
     }
@@ -922,6 +1021,115 @@ mod tests {
             .decrypt_payload(SecureDatagramDirection::AToB, &mut pkt2)
             .unwrap();
         assert_eq!(pkt2.payload(), plaintext);
+    }
+
+    fn session_for_decrypt_failure_tests() -> SecureDatagramSession {
+        SecureDatagramSession::new(
+            SecureDatagramSession::new_root_key(),
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        )
+    }
+
+    #[test]
+    fn short_decrypt_failure_burst_does_not_invalidate_session() {
+        let session = session_for_decrypt_failure_tests();
+        let start = 1_000_000u64;
+        for offset in 0..30u64 {
+            assert!(!session.record_decrypt_failure(start + offset, false));
+        }
+        assert!(session.is_valid());
+    }
+
+    #[test]
+    fn sustained_high_rate_decrypt_failures_invalidate_session() {
+        let session = session_for_decrypt_failure_tests();
+        let start = 1_000_000u64;
+        let mut invalidated = false;
+        for attempt in 0..30u64 {
+            if session.record_decrypt_failure(start + attempt * 200, false) {
+                session.invalidate();
+                invalidated = true;
+                assert!(attempt >= 9, "tripped before consecutive threshold");
+                break;
+            }
+        }
+        assert!(invalidated, "sustained failures should invalidate");
+        assert!(!session.is_valid());
+    }
+
+    #[test]
+    fn success_resets_consecutive_failures_and_lowers_window_rate() {
+        let session = session_for_decrypt_failure_tests();
+        let start = 2_000_000u64;
+        for offset in 0..30u64 {
+            session.record_decrypt_success(start + offset);
+        }
+        for offset in 0..9u64 {
+            assert!(!session.record_decrypt_failure(start + 100 + offset, false));
+        }
+        session.record_decrypt_success(start + 200);
+        for offset in 0..9u64 {
+            assert!(
+                !session.record_decrypt_failure(start + 300 + offset * 500, false),
+                "consecutive counter should have been reset by success"
+            );
+        }
+        assert!(session.is_valid());
+    }
+
+    #[test]
+    fn old_successes_age_out_of_failure_window() {
+        let session = session_for_decrypt_failure_tests();
+        let start = 4_000_000u64;
+        for offset in 0..100u64 {
+            session.record_decrypt_success(start + offset);
+        }
+
+        let fail_start = start + 15_000;
+        let mut invalidated = false;
+        for attempt in 0..30u64 {
+            if session.record_decrypt_failure(fail_start + attempt * 200, false) {
+                invalidated = true;
+                break;
+            }
+        }
+        assert!(
+            invalidated,
+            "stale successes must not delay invalidation beyond the rolling window"
+        );
+    }
+
+    #[test]
+    fn successes_in_window_keep_failure_rate_below_half() {
+        let session = session_for_decrypt_failure_tests();
+        let start = 5_000_000u64;
+        for offset in 0..40u64 {
+            session.record_decrypt_success(start + offset);
+        }
+        for attempt in 0..10u64 {
+            assert!(!session.record_decrypt_failure(start + 100 + attempt * 400, false));
+        }
+        for offset in 0..100u64 {
+            session.record_decrypt_success(start + 5_000 + offset);
+        }
+        for attempt in 0..10u64 {
+            assert!(!session.record_decrypt_failure(start + 6_000 + attempt * 400, false));
+        }
+        assert!(session.is_valid());
+    }
+
+    #[test]
+    fn control_packet_failures_are_not_counted() {
+        let session = session_for_decrypt_failure_tests();
+        let start = 3_000_000u64;
+        for attempt in 0..100u64 {
+            assert!(!session.record_decrypt_failure(start + attempt * 100, true));
+        }
+        assert!(session.is_valid());
+        assert!(!session.record_decrypt_failure(start + 20_000, false));
     }
 
     #[test]

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use rand::Rng as _;
 use zerocopy::FromBytes as _;
 
 use crate::{
@@ -14,12 +13,13 @@ use crate::{
     },
 };
 
-use super::{Encryptor, Error};
+use super::{Encryptor, Error, NonceGenerator, resolve_nonce};
 
 pub(super) struct WasiHostAead {
     algorithm: u32,
     key: Box<[u8]>,
     fallback: Arc<dyn Encryptor>,
+    nonces: NonceGenerator,
 }
 
 impl WasiHostAead {
@@ -38,6 +38,7 @@ impl WasiHostAead {
             algorithm,
             key: key.into(),
             fallback,
+            nonces: NonceGenerator::new(),
         }
     }
 
@@ -124,13 +125,7 @@ impl Encryptor for WasiHostAead {
             return Ok(());
         }
 
-        let mut nonce_bytes = [0; StandardAeadTail::NONCE_SIZE];
-        match nonce {
-            Some(nonce) => {
-                nonce_bytes = nonce.try_into().map_err(|_| Error::EncryptionFailed)?;
-            }
-            None => rand::rng().fill_bytes(&mut nonce_bytes),
-        }
+        let nonce_bytes = resolve_nonce(&self.nonces, nonce)?;
 
         let text_len = packet.payload().len();
         let old_len = packet.buf_len();

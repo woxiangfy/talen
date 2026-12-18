@@ -31,14 +31,16 @@ pub enum PeerSessionAction {
 
 #[derive(PartialEq, Clone, Eq, Hash, Debug)]
 pub struct SessionKey {
-    network_name: String,
+    // Shared so hot-path lookups reuse the cached network name without a
+    // per-packet String allocation; hashing/equality still match on the str.
+    network_name: Arc<str>,
     peer_id: PeerId,
 }
 
 impl SessionKey {
-    pub fn new(network_name: String, peer_id: PeerId) -> Self {
+    pub fn new(network_name: impl Into<Arc<str>>, peer_id: PeerId) -> Self {
         Self {
-            network_name,
+            network_name: network_name.into(),
             peer_id,
         }
     }

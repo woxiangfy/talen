@@ -35,6 +35,12 @@ use super::{
 };
 
 const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
+const MAX_CONE_PACKET_COUNT_PER_BATCH: u32 = 4;
+const MAX_CONE_PACKET_BATCH_COUNT: u32 = 8;
+const MAX_CONE_PACKET_INTERVAL_MS: u32 = 1000;
+const MAX_PUNCH_PUBLIC_IPS: usize = 8;
+const MAX_EASY_SYM_PORT_SPAN: u32 = 128;
+const MAX_BOTH_EASY_SYM_SOCKET_COUNT: u32 = 64;
 // Selection precedes local socket/STUN preparation. Match the listener's
 // selection lifetime so abandoned preparations expire without per-RPC tasks.
 const PREPARED_CONE_PUNCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -161,13 +167,14 @@ where
             tracing::warn!("send_punch_packet_easy_sym got zero len public ip");
             anyhow::bail!("send_punch_packet_easy_sym got zero len public ip");
         }
+        let public_ips = &request.public_ips[..request.public_ips.len().min(MAX_PUNCH_PUBLIC_IPS)];
 
         let base_port_num = request.base_port_num;
         anyhow::ensure!(
             (1..=u16::MAX as u32).contains(&base_port_num),
             "send_punch_packet_easy_sym invalid base port"
         );
-        let max_port_num = request.max_port_num.max(1);
+        let max_port_num = request.max_port_num.clamp(1, MAX_EASY_SYM_PORT_SPAN);
         let port_start = if request.is_incremental {
             base_port_num.saturating_add(1)
         } else {
@@ -190,7 +197,7 @@ where
             .collect::<Vec<_>>();
         tracing::debug!(
             ?ports,
-            public_ips = ?request.public_ips,
+            public_ips = ?public_ips,
             "send_punch_packet_easy_sym send to ports"
         );
 
@@ -199,7 +206,7 @@ where
                 &ports,
                 listener.clone(),
                 request.transaction_id,
-                &request.public_ips,
+                public_ips,
                 0,
                 ports.len(),
             )
@@ -228,6 +235,7 @@ where
             tracing::warn!("try_punch_symmetric got zero len public ip");
             anyhow::bail!("try_punch_symmetric got zero len public ip");
         }
+        let public_ips = &request.public_ips[..request.public_ips.len().min(MAX_PUNCH_PUBLIC_IPS)];
 
         let last_port_index = request.port_index as usize;
         let round = request.round.max(1);
@@ -242,7 +250,7 @@ where
                 &self.shuffled_port_vec,
                 listener.clone(),
                 request.transaction_id,
-                &request.public_ips,
+                public_ips,
                 last_port_index,
                 max_k2 as usize,
             )
@@ -785,9 +793,15 @@ where
         );
     }
 
+    let packet_count_per_batch = request
+        .packet_count_per_batch
+        .min(MAX_CONE_PACKET_COUNT_PER_BATCH);
+    let packet_batch_count = request.packet_batch_count.min(MAX_CONE_PACKET_BATCH_COUNT);
+    let packet_interval_ms = request.packet_interval_ms.min(MAX_CONE_PACKET_INTERVAL_MS);
+
     let udp = udp.as_ref();
     let send_batch = |dest_addr| async move {
-        for _ in 0..request.packet_count_per_batch {
+        for _ in 0..packet_count_per_batch {
             let udp_packet =
                 new_hole_punch_packet(request.transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
             if let Err(err) = udp.send_to(&udp_packet.into_bytes(), dest_addr).await {
@@ -800,16 +814,15 @@ where
         }
     };
     let mut observed_addr = observer.source_addr();
-    for _ in 0..request.packet_batch_count {
+    for _ in 0..packet_batch_count {
         tracing::info!(?request, "sending hole punching packet");
 
         send_batch(request.dest_addr).await;
         if let Some(addr) = observed_addr.filter(|addr| *addr != request.dest_addr) {
             send_batch(addr).await;
         }
-        let interval = crate::foundation::time::sleep(Duration::from_millis(
-            request.packet_interval_ms as u64,
-        ));
+        let interval =
+            crate::foundation::time::sleep(Duration::from_millis(packet_interval_ms as u64));
         tokio::pin!(interval);
         if observed_addr.is_none() {
             tokio::select! {
@@ -917,7 +930,9 @@ where
             .with_context(|| "failed to get udp port mapping")?;
 
         tracing::info!("send_punch_packet_hard_sym start");
-        let socket_count = request.udp_socket_count as usize;
+        let socket_count = request
+            .udp_socket_count
+            .clamp(1, MAX_BOTH_EASY_SYM_SOCKET_COUNT) as usize;
         let transaction_id = request.transaction_id;
 
         let udp_array = UdpSocketArray::new_with_context(
@@ -943,7 +958,7 @@ where
                         &punch_packet,
                         SocketAddr::V4(SocketAddrV4::new(
                             request.public_ip,
-                            request.dst_port_num as u16,
+                            request.dst_port_num.min(u16::MAX as u32) as u16,
                         )),
                     )
                     .await

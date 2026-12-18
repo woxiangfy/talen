@@ -1,4 +1,10 @@
-use std::{fmt, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use async_trait::async_trait;
 
@@ -29,6 +35,58 @@ use crate::{
 const CONE_RPC_TIMEOUT_MS: i32 = 4000;
 const SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
 const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 2000;
+
+const RATE_LIMIT_BUCKET_CAPACITY: f64 = 32.0;
+const RATE_LIMIT_REFILL_PER_SECOND: f64 = 8.0;
+const RATE_LIMIT_BUCKET_IDLE_SECS: u64 = 60;
+const RATE_LIMIT_MAX_BUCKETS: usize = 1024;
+
+struct RateBucket {
+    tokens: f64,
+    last_refill: Instant,
+    last_seen: Instant,
+}
+
+struct HolePunchRateLimiter {
+    buckets: HashMap<u32, RateBucket>,
+}
+
+impl HolePunchRateLimiter {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn try_acquire(&mut self, peer_id: u32, now: Instant) -> bool {
+        if !self.buckets.contains_key(&peer_id) && self.buckets.len() >= RATE_LIMIT_MAX_BUCKETS {
+            self.buckets.retain(|_, bucket| {
+                now.duration_since(bucket.last_seen).as_secs() < RATE_LIMIT_BUCKET_IDLE_SECS
+            });
+            if self.buckets.len() >= RATE_LIMIT_MAX_BUCKETS {
+                return false;
+            }
+        }
+
+        let bucket = self.buckets.entry(peer_id).or_insert_with(|| RateBucket {
+            tokens: RATE_LIMIT_BUCKET_CAPACITY,
+            last_refill: now,
+            last_seen: now,
+        });
+        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * RATE_LIMIT_REFILL_PER_SECOND)
+            .min(RATE_LIMIT_BUCKET_CAPACITY);
+        bucket.last_refill = now;
+        bucket.last_seen = now;
+
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 fn cone_controller() -> BaseController {
     BaseController {
@@ -323,6 +381,7 @@ where
     T: UdpHolePunchTransportSink + 'static,
 {
     inner: CoreUdpHolePunchServer<R, T>,
+    rate_limiter: Mutex<HolePunchRateLimiter>,
 }
 
 impl<R, T> UdpHolePunchRpcEndpoint<R, T>
@@ -337,7 +396,23 @@ where
         runtime: Arc<R>,
     ) -> Arc<Self> {
         let inner = CoreUdpHolePunchServer::new(runtime, stun, transport_sink, sym_punch_lock);
-        Arc::new(Self { inner })
+        Arc::new(Self {
+            inner,
+            rate_limiter: Mutex::new(HolePunchRateLimiter::new()),
+        })
+    }
+
+    fn allow_rpc_request(&self, controller: &BaseController) -> rpc_types::error::Result<()> {
+        let peer_id = controller.src_peer_id.unwrap_or(0);
+        if !self
+            .rate_limiter
+            .lock()
+            .unwrap()
+            .try_acquire(peer_id, Instant::now())
+        {
+            return Err(anyhow::anyhow!("udp hole punch rpc rate limit exceeded").into());
+        }
+        Ok(())
     }
 
     pub(super) async fn start(&self) {
@@ -482,9 +557,10 @@ where
 
     async fn select_punch_listener(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SelectPunchListenerRequest,
     ) -> rpc_types::error::Result<SelectPunchListenerResponse> {
+        self.allow_rpc_request(&controller)?;
         let response = UdpHolePunchInbound::select_punch_listener(
             self,
             select_listener_request_from_rpc(input),
@@ -497,9 +573,10 @@ where
 
     async fn send_punch_packet_cone(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketConeRequest,
     ) -> rpc_types::error::Result<Void> {
+        self.allow_rpc_request(&controller)?;
         UdpHolePunchInbound::send_punch_packet_cone(self, cone_request_from_rpc(input)?)
             .await
             .map_err(signal_error_to_rpc_error)?;
@@ -509,9 +586,10 @@ where
 
     async fn send_punch_packet_hard_sym(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketHardSymRequest,
     ) -> rpc_types::error::Result<SendPunchPacketHardSymResponse> {
+        self.allow_rpc_request(&controller)?;
         let response = UdpHolePunchInbound::send_punch_packet_hard_sym(
             self,
             hard_symmetric_request_from_rpc(input)?,
@@ -524,9 +602,10 @@ where
 
     async fn send_punch_packet_easy_sym(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketEasySymRequest,
     ) -> rpc_types::error::Result<Void> {
+        self.allow_rpc_request(&controller)?;
         UdpHolePunchInbound::send_punch_packet_easy_sym(
             self,
             easy_symmetric_request_from_rpc(input)?,
@@ -539,9 +618,10 @@ where
 
     async fn send_punch_packet_both_easy_sym(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketBothEasySymRequest,
     ) -> rpc_types::error::Result<SendPunchPacketBothEasySymResponse> {
+        self.allow_rpc_request(&controller)?;
         let response = UdpHolePunchInbound::send_punch_packet_both_easy_sym(
             self,
             both_easy_symmetric_request_from_rpc(input)?,
@@ -611,6 +691,22 @@ mod tests {
         let response = select_listener_response_from_rpc(response).unwrap();
         assert_eq!(response.listener_mapped_addr, mapped_addr);
         assert_eq!(response.transaction_id, None);
+    }
+
+    #[test]
+    fn rate_limiter_allows_burst_then_refills_per_peer() {
+        let mut limiter = HolePunchRateLimiter::new();
+        let start = Instant::now();
+        for _ in 0..RATE_LIMIT_BUCKET_CAPACITY as usize {
+            assert!(limiter.try_acquire(1, start));
+        }
+        assert!(!limiter.try_acquire(1, start));
+        assert!(limiter.try_acquire(2, start));
+
+        let later = start + Duration::from_millis(250);
+        assert!(limiter.try_acquire(1, later));
+        assert!(limiter.try_acquire(1, later));
+        assert!(!limiter.try_acquire(1, later));
     }
 
     #[test]

@@ -52,7 +52,7 @@ impl Default for RelayPeerState {
 pub struct RelayPeerMap {
     route_transport: Arc<dyn RelayRouteTransport>,
     context: ArcPeerContext,
-    metric_network_name: String,
+    network_name: Arc<str>,
     my_peer_id: PeerId,
     peer_session_store: Arc<PeerSessionStore>,
     states: DashMap<PeerId, RelayPeerState>,
@@ -139,11 +139,11 @@ impl RelayPeerMap {
             .secure_mode()
             .map(|cfg| cfg.enabled)
             .unwrap_or(false);
-        let metric_network_name = context.network_name();
+        let network_name: Arc<str> = context.network_name().into();
         Arc::new(Self {
             route_transport,
             context,
-            metric_network_name,
+            network_name,
             my_peer_id,
             peer_session_store,
             states: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -210,8 +210,7 @@ impl RelayPeerMap {
             .set_latency_first(matches!(&policy, NextHopPolicy::LeastCost));
         let pkt_len = pkt.buf_len() as u64;
         self.send_via_next_hop(pkt, dst_peer_id, policy).await?;
-        self.context
-            .record_control_tx(&self.metric_network_name, pkt_len);
+        self.context.record_control_tx(&self.network_name, pkt_len);
         Ok(())
     }
 
@@ -295,10 +294,7 @@ impl RelayPeerMap {
 
     pub fn has_session(&self, dst_peer_id: PeerId) -> bool {
         self.peer_session_store
-            .get(&SessionKey::new(
-                self.context.network_identity().network_name,
-                dst_peer_id,
-            ))
+            .get(&SessionKey::new(self.network_name.clone(), dst_peer_id))
             .is_some()
     }
 
@@ -307,8 +303,7 @@ impl RelayPeerMap {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<Arc<PeerSession>, Error> {
-        let network = self.context.network_identity();
-        let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
+        let key = SessionKey::new(self.network_name.clone(), dst_peer_id);
         if let Some(session) = self.peer_session_store.get(&key) {
             return Ok(session);
         }
@@ -334,8 +329,7 @@ impl RelayPeerMap {
         policy: NextHopPolicy,
         _lock_guard: Option<OwnedMutexGuard<()>>,
     ) -> Result<(), Error> {
-        let network = self.context.network_identity();
-        let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
+        let key = SessionKey::new(self.network_name.clone(), dst_peer_id);
         if let Some(session) = self.peer_session_store.get(&key) {
             self.flush_pending_packets(dst_peer_id, session).await;
             return Ok(());
@@ -385,8 +379,7 @@ impl RelayPeerMap {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<Arc<PeerSession>, Error> {
-        let network = self.context.network_identity();
-        let session_key = SessionKey::new(network.network_name.clone(), dst_peer_id);
+        let session_key = SessionKey::new(self.network_name.clone(), dst_peer_id);
         let (local_private_key, _local_public_key) = self.get_local_keypair()?;
         let remote_static = self.get_remote_static_pubkey(dst_peer_id).await?;
         let params: NoiseParams = "Noise_IK_25519_ChaChaPoly_SHA256"
@@ -544,7 +537,7 @@ impl RelayPeerMap {
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
         let src_peer_id = hdr.from_peer_id.get();
         self.context
-            .record_control_rx(&self.metric_network_name, packet.buf_len() as u64);
+            .record_control_rx(&self.network_name, packet.buf_len() as u64);
         match hdr.packet_type {
             x if x == PacketType::RelayHandshake as u8 => {
                 tracing::debug!("handle_relay_msg1 from {:?}", src_peer_id);
@@ -642,9 +635,8 @@ impl RelayPeerMap {
             ))));
         }
 
-        let server_network_name = self.context.network_name();
         let algo = self.context.flags().encryption_algorithm;
-        let key = SessionKey::new(server_network_name.clone(), remote_peer_id);
+        let key = SessionKey::new(self.network_name.clone(), remote_peer_id);
         let upsert = self
             .peer_session_store
             .upsert_responder_session(
@@ -704,8 +696,7 @@ impl RelayPeerMap {
         } else {
             NextHopPolicy::LeastHop
         };
-        let network = self.context.network_identity();
-        let key = SessionKey::new(network.network_name.clone(), from_peer_id);
+        let key = SessionKey::new(self.network_name.clone(), from_peer_id);
         let Some(session) = self.peer_session_store.get(&key) else {
             tracing::debug!(
                 "relay session not found for peer {}, try handshake",
@@ -1198,10 +1189,8 @@ mod test_utils {
     impl RelayPeerMap {
         #[doc(hidden)]
         pub(crate) fn has_session_without_touch(&self, dst_peer_id: PeerId) -> bool {
-            self.peer_session_store.contains_valid(&SessionKey::new(
-                self.context.network_identity().network_name,
-                dst_peer_id,
-            ))
+            self.peer_session_store
+                .contains_valid(&SessionKey::new(self.network_name.clone(), dst_peer_id))
         }
     }
 }

@@ -1,5 +1,13 @@
-use crate::{config::EncryptionAlgorithm, packet::ZCPacket};
-use std::{collections::hash_map::DefaultHasher, hash::Hasher, sync::Arc};
+use crate::{
+    config::EncryptionAlgorithm,
+    packet::{StandardAeadTail, ZCPacket},
+};
+use rand::Rng as _;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::Hasher,
+    sync::{Arc, Mutex},
+};
 
 #[cfg(feature = "aes-gcm")]
 #[cfg_attr(
@@ -36,6 +44,72 @@ pub enum Error {
     InvalidAlgorithm(String),
     #[error("encryption algorithm is unavailable in this build: {0}")]
     AlgorithmUnavailable(String),
+}
+
+/// Generates per-cipher-instance network-key nonces as
+/// `boot_prefix(8B) || counter(4B)`.
+///
+/// A fresh random prefix is chosen when the cipher instance is created, and
+/// again if the 32-bit counter is about to wrap, so a long-lived process never
+/// reuses a nonce with the same key. The wire format is unchanged: receivers
+/// only read the 12-byte nonce from `StandardAeadTail`.
+pub(crate) struct NonceGenerator {
+    state: Mutex<NonceState>,
+}
+
+struct NonceState {
+    prefix: [u8; 8],
+    counter: u32,
+}
+
+impl NonceGenerator {
+    pub(crate) fn new() -> Self {
+        Self::with_prefix(random_nonce_prefix())
+    }
+
+    fn with_prefix(prefix: [u8; 8]) -> Self {
+        Self {
+            state: Mutex::new(NonceState { prefix, counter: 0 }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_prefix_and_counter(prefix: [u8; 8], counter: u32) -> Self {
+        Self {
+            state: Mutex::new(NonceState { prefix, counter }),
+        }
+    }
+
+    pub(crate) fn next_nonce(&self) -> [u8; StandardAeadTail::NONCE_SIZE] {
+        let mut state = self.state.lock().unwrap();
+        if state.counter == u32::MAX {
+            state.prefix = random_nonce_prefix();
+            state.counter = 0;
+        }
+        let counter = state.counter;
+        state.counter += 1;
+        let mut nonce = [0u8; StandardAeadTail::NONCE_SIZE];
+        nonce[..8].copy_from_slice(&state.prefix);
+        nonce[8..].copy_from_slice(&counter.to_be_bytes());
+        nonce
+    }
+}
+
+fn random_nonce_prefix() -> [u8; 8] {
+    let mut prefix = [0u8; 8];
+    rand::rng().fill_bytes(&mut prefix);
+    prefix
+}
+
+pub(crate) fn resolve_nonce(
+    generator: &NonceGenerator,
+    nonce: Option<&[u8]>,
+) -> Result<[u8; StandardAeadTail::NONCE_SIZE], Error> {
+    match nonce {
+        Some(nonce) => <[u8; StandardAeadTail::NONCE_SIZE]>::try_from(nonce)
+            .map_err(|_| Error::EncryptionFailed),
+        None => Ok(generator.next_nonce()),
+    }
 }
 
 pub trait Encryptor: Send + Sync + 'static {
@@ -335,6 +409,33 @@ mod tests {
         right.decrypt(&mut left_packet).unwrap();
         assert_eq!(left_packet.payload(), plaintext);
         assert_eq!(right_packet.payload(), plaintext);
+    }
+
+    #[test]
+    fn network_nonce_uses_boot_prefix_and_incrementing_counter() {
+        let generator = NonceGenerator::with_prefix([0x11; 8]);
+        let first = generator.next_nonce();
+        let second = generator.next_nonce();
+
+        assert_eq!(&first[..8], &[0x11; 8]);
+        assert_eq!(&second[..8], &[0x11; 8]);
+        assert_eq!(u32::from_be_bytes(first[8..].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(second[8..].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn network_nonce_rotates_prefix_before_counter_wrap() {
+        let generator = NonceGenerator::with_prefix_and_counter([0x22; 8], u32::MAX - 1);
+        let last_old_prefix = generator.next_nonce();
+        assert_eq!(&last_old_prefix[..8], &[0x22; 8]);
+        assert_eq!(
+            u32::from_be_bytes(last_old_prefix[8..].try_into().unwrap()),
+            u32::MAX - 1
+        );
+
+        let after_wrap = generator.next_nonce();
+        assert_eq!(u32::from_be_bytes(after_wrap[8..].try_into().unwrap()), 0);
+        assert_ne!(&after_wrap[..8], &[0x22; 8]);
     }
 
     #[test]
