@@ -105,6 +105,9 @@ impl MappedListenerPolicy {
 pub fn normalize_secure_mode_config(
     mut config: common_pb::SecureModeConfig,
 ) -> anyhow::Result<common_pb::SecureModeConfig> {
+    if config.strict && !config.enabled {
+        anyhow::bail!("secure_mode.strict requires secure_mode.enabled = true");
+    }
     if !config.enabled {
         return Ok(config);
     }
@@ -719,6 +722,7 @@ mod tests {
             enabled: true,
             local_private_key: None,
             local_public_key: None,
+            strict: false,
         })
         .unwrap();
 
@@ -735,6 +739,7 @@ mod tests {
             enabled: true,
             local_private_key: Some(BASE64_STANDARD.encode(private_key.as_bytes())),
             local_public_key: Some(BASE64_STANDARD.encode(public_key.as_bytes())),
+            strict: false,
         };
 
         assert_eq!(
@@ -751,6 +756,7 @@ mod tests {
             enabled: true,
             local_private_key: Some(BASE64_STANDARD.encode(private_key.as_bytes())),
             local_public_key: Some(BASE64_STANDARD.encode(other_public_key.as_bytes())),
+            strict: false,
         })
         .unwrap_err()
         .to_string();
@@ -767,12 +773,39 @@ mod tests {
             enabled: false,
             local_private_key: Some("not-base64".to_string()),
             local_public_key: Some("not-base64".to_string()),
+            strict: false,
         };
 
         assert_eq!(
             normalize_secure_mode_config(config.clone()).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn secure_mode_strict_requires_enabled() {
+        let error = normalize_secure_mode_config(common_pb::SecureModeConfig {
+            enabled: false,
+            strict: true,
+            ..Default::default()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("secure_mode.strict"), "{error}");
+    }
+
+    #[test]
+    fn secure_mode_normalization_preserves_strict_flag() {
+        let normalized = normalize_secure_mode_config(common_pb::SecureModeConfig {
+            enabled: true,
+            strict: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(normalized.enabled);
+        assert!(normalized.strict);
+        assert!(normalized.local_private_key.is_some());
+        assert!(normalized.local_public_key.is_some());
     }
 
     #[test]

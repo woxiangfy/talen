@@ -195,41 +195,70 @@ impl Peer {
     }
 
     pub async fn add_peer_conn(&self, mut conn: PeerConn) -> Result<(), Error> {
-        let conn_identity_type = conn.get_peer_identity_type();
-        let peer_identity_type = self.peer_identity_type.load();
-        if let Some(peer_identity_type) = peer_identity_type {
-            if peer_identity_type != conn_identity_type {
-                return Err(Error::SecretKeyError(format!(
-                    "peer identity type mismatch. peer: {:?}, conn: {:?}",
-                    peer_identity_type, conn_identity_type
-                )));
-            }
-        } else {
-            self.peer_identity_type.store(Some(conn_identity_type));
-        }
-
-        let close_notifier = conn.get_close_notifier();
         let conn_info = conn.get_conn_info();
         let conn_pubkey = conn_info.noise_remote_static_pubkey.clone();
-        {
-            let mut peer_pubkey = self.peer_public_key.write();
-            if let Some(existing_pubkey) = peer_pubkey.as_ref() {
-                if existing_pubkey != &conn_pubkey {
+        let is_noise_conn = !conn_pubkey.is_empty();
+        let conn_id = conn.get_conn_id();
+
+        // Legacy connections have no authenticated identity or static key yet;
+        // they must not lock the peer cache against a later Noise connection.
+        if is_noise_conn {
+            let conn_identity_type = conn.get_peer_identity_type();
+            let peer_identity_type = self.peer_identity_type.load();
+            if let Some(peer_identity_type) = peer_identity_type {
+                if peer_identity_type != conn_identity_type {
                     return Err(Error::SecretKeyError(format!(
-                        "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
-                        self.peer_node_id,
-                        existing_pubkey.len(),
-                        conn_pubkey.len()
+                        "peer identity type mismatch. peer: {:?}, conn: {:?}",
+                        peer_identity_type, conn_identity_type
                     )));
                 }
             } else {
-                *peer_pubkey = Some(conn_pubkey);
+                self.peer_identity_type.store(Some(conn_identity_type));
             }
+
+            let mut peer_pubkey = self.peer_public_key.write();
+            if let Some(existing_pubkey) = peer_pubkey.as_ref()
+                && !existing_pubkey.is_empty()
+                && existing_pubkey != &conn_pubkey
+            {
+                return Err(Error::SecretKeyError(format!(
+                    "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
+                    self.peer_node_id,
+                    existing_pubkey.len(),
+                    conn_pubkey.len()
+                )));
+            }
+            *peer_pubkey = Some(conn_pubkey);
         }
 
+        let close_notifier = conn.get_close_notifier();
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
-        self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        self.conns.insert(conn_id, Arc::new(conn));
+
+        if is_noise_conn {
+            let legacy_conns: Vec<ArcPeerConn> = self
+                .conns
+                .iter()
+                .filter(|entry| {
+                    *entry.key() != conn_id
+                        && entry
+                            .value()
+                            .get_conn_info()
+                            .noise_remote_static_pubkey
+                            .is_empty()
+                })
+                .map(|entry| entry.value().clone())
+                .collect();
+            for legacy_conn in legacy_conns {
+                tracing::info!(
+                    peer_id = self.peer_node_id,
+                    legacy_conn_id = ?legacy_conn.get_conn_id(),
+                    "closing legacy connection after noise connection established"
+                );
+                legacy_conn.notify_close();
+            }
+        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -480,6 +509,110 @@ mod tests {
     fn new_peer() -> Peer {
         let (sender, _receiver) = create_packet_recv_chan();
         Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
+    }
+
+    fn secure_test_context() -> Arc<NoopPeerContext> {
+        let secure_mode = crate::config::normalize_secure_mode_config(
+            crate::proto::common::SecureModeConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Arc::new(
+            NoopPeerContext::new(crate::peers::context::NetworkIdentity::new(
+                "net".to_owned(),
+                "secret".to_owned(),
+            ))
+            .with_flags(crate::proto::common::Flags {
+                enable_encryption: true,
+                encryption_algorithm: "aes-gcm".to_owned(),
+                ..Default::default()
+            })
+            .with_secure_mode(secure_mode),
+        )
+    }
+
+    #[tokio::test]
+    async fn noise_connection_replaces_legacy_connection_and_does_not_lock_cache() {
+        let (peer_recv, _peer_recv_rx) = create_packet_recv_chan();
+        let peer = Arc::new(Peer::new(
+            2,
+            peer_recv,
+            Arc::new(NoopPeerContext::default()),
+        ));
+
+        let (legacy_client_tunnel, legacy_server_tunnel) = create_ring_tunnel_pair();
+        let (legacy_server_recv, _legacy_server_rx) = create_packet_recv_chan();
+        let legacy_sessions = Arc::new(PeerSessionStore::new());
+        let legacy_context = Arc::new(NoopPeerContext::new(
+            crate::peers::context::NetworkIdentity::new("net".to_owned(), "secret".to_owned()),
+        ));
+        let mut legacy_client = PeerConn::new(
+            1,
+            legacy_context.clone(),
+            legacy_client_tunnel,
+            legacy_sessions.clone(),
+        );
+        let mut legacy_server = PeerConn::new(
+            2,
+            legacy_context,
+            legacy_server_tunnel,
+            legacy_sessions,
+        );
+        let (client_ret, server_ret) = tokio::join!(
+            legacy_client.do_handshake_as_client(),
+            legacy_server.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        client_ret.unwrap();
+        server_ret.unwrap();
+        legacy_server.start_recv_loop(legacy_server_recv).await;
+        let legacy_id = legacy_client.get_conn_id();
+        peer.add_peer_conn(legacy_client).await.unwrap();
+        assert!(peer.get_peer_public_key().is_none());
+        assert!(peer.get_peer_identity_type().is_none());
+        assert!(peer.get_directly_connections().contains(&legacy_id));
+
+        let (noise_client_tunnel, noise_server_tunnel) = create_ring_tunnel_pair();
+        let (noise_server_recv, _noise_server_rx) = create_packet_recv_chan();
+        let noise_sessions = Arc::new(PeerSessionStore::new());
+        let noise_context = secure_test_context();
+        let mut noise_client = PeerConn::new(
+            1,
+            noise_context.clone(),
+            noise_client_tunnel,
+            noise_sessions.clone(),
+        );
+        let mut noise_server = PeerConn::new(
+            2,
+            noise_context,
+            noise_server_tunnel,
+            noise_sessions,
+        );
+        let (client_ret, server_ret) = tokio::join!(
+            noise_client.do_handshake_as_client(),
+            noise_server.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        client_ret.unwrap();
+        server_ret.unwrap();
+        noise_server.start_recv_loop(noise_server_recv).await;
+        let noise_id = noise_client.get_conn_id();
+        peer.add_peer_conn(noise_client).await.unwrap();
+
+        assert!(peer.get_peer_public_key().is_some());
+        assert!(peer.get_peer_identity_type().is_some());
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let conns = peer.get_directly_connections();
+                if conns.len() == 1 && conns.contains(&noise_id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(peer.conns.get(&legacy_id).is_none());
     }
 
     #[tokio::test]

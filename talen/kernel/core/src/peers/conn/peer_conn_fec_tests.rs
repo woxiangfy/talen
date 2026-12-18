@@ -106,6 +106,7 @@ fn context(peer_key: u8, flags: Flags, noise: bool) -> Arc<NoopPeerContext> {
             enabled: true,
             local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
             local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
+            strict: false,
         });
     }
     Arc::new(context)

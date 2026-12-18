@@ -931,6 +931,7 @@ impl NetworkOptions {
                 enabled: true,
                 local_private_key: Some(credential_secret.clone()),
                 local_public_key: None,
+                strict: false,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         } else if let Some(secure_mode) = self.secure_mode
@@ -940,17 +941,22 @@ impl NetworkOptions {
             // without them the keys already loaded from the config file win.
             let cli_private_key = self.local_private_key.clone().filter(|k| !k.is_empty());
             let cli_public_key = self.local_public_key.clone().filter(|k| !k.is_empty());
+            let existing_secure_mode = cfg.get_secure_mode();
+            let strict = existing_secure_mode
+                .as_ref()
+                .is_some_and(|c| c.strict);
             let (local_private_key, local_public_key) =
                 if cli_private_key.is_some() || cli_public_key.is_some() {
                     (cli_private_key, cli_public_key)
                 } else {
-                    cfg.get_secure_mode()
+                    existing_secure_mode
                         .map_or((None, None), |c| (c.local_private_key, c.local_public_key))
                 };
             let c = SecureModeConfig {
                 enabled: secure_mode,
                 local_private_key,
                 local_public_key,
+                strict,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         }

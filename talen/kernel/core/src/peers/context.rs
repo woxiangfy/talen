@@ -143,6 +143,7 @@ impl PeerRuntimeSnapshot {
             need_p2p: flags.need_p2p,
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
+            secure_mode: secure_mode.as_ref().is_some_and(|config| config.enabled),
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
@@ -275,6 +276,7 @@ pub(crate) struct CorePeerContext {
     send_queue_slots: Arc<Semaphore>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
+    legacy_fallback_warned: Mutex<std::collections::HashSet<PeerId>>,
 }
 
 impl CorePeerContext {
@@ -327,6 +329,7 @@ impl CorePeerContext {
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
+            legacy_fallback_warned: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -623,6 +626,12 @@ pub(crate) trait PeerContext: Send + Sync {
         PeerFeatureFlag::default()
     }
 
+    /// Returns true only the first time a peer is downgraded to the
+    /// network-key legacy fallback, so callers can warn once per peer.
+    fn note_legacy_fallback(&self, _peer_id: PeerId) -> bool {
+        true
+    }
+
     fn set_avoid_relay_data_preference(&self, _avoid_relay_data: bool) -> bool {
         false
     }
@@ -747,6 +756,31 @@ pub(crate) trait PeerContext: Send + Sync {
 
 pub(crate) type ArcPeerContext = Arc<dyn PeerContext>;
 
+/// Builds the legacy network-key encryptor used by a secure-mode node when it
+/// has to talk to a peer that did not negotiate noise. Returns `None` when
+/// fallback is forbidden: secure mode disabled/strict, credential peer without
+/// a network secret, or an unbuildable algorithm.
+pub(crate) fn legacy_fallback_encryptor(
+    context: &dyn PeerContext,
+) -> Option<Arc<dyn crate::tunnel::encrypt::Encryptor>> {
+    let config = context.secure_mode()?;
+    if !config.enabled || config.strict {
+        return None;
+    }
+    let identity = context.network_identity();
+    let secret = identity.network_secret.as_deref()?;
+    let flags = context.flags();
+    if flags.enable_encryption {
+        Some(crate::tunnel::encrypt::create_encryptor(
+            &flags.encryption_algorithm,
+            crate::tunnel::encrypt::derive_key_128(secret),
+            crate::tunnel::encrypt::derive_key_256(secret),
+        ))
+    } else {
+        Some(Arc::new(crate::tunnel::encrypt::NullCipher))
+    }
+}
+
 pub(crate) fn secret_proof_from_secret(secret: &str, challenge: &[u8]) -> Option<Hmac<Sha256>> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
     mac.update(SECRET_PROOF_PREFIX);
@@ -860,7 +894,19 @@ impl PeerContext for CorePeerContext {
         flags.avoid_relay_data = snapshot.flags.disable_relay_data
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
+        flags.secure_mode = snapshot
+            .runtime
+            .secure_mode
+            .as_ref()
+            .is_some_and(|config| config.enabled);
         flags
+    }
+
+    fn note_legacy_fallback(&self, peer_id: PeerId) -> bool {
+        self.legacy_fallback_warned
+            .lock()
+            .unwrap()
+            .insert(peer_id)
     }
 
     fn set_avoid_relay_data_preference(&self, avoid_relay_data: bool) -> bool {

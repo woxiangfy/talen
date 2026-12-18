@@ -477,6 +477,7 @@ impl NetworkConfigExt for NetworkConfig {
                     enabled: true,
                     local_private_key: Some(credential_secret),
                     local_public_key: None,
+                    strict: false,
                 },
             )?));
         } else {

@@ -38,6 +38,9 @@ pub struct RoutePeerIdentity {
     pub peer_id: PeerId,
     pub noise_static_pubkey: Option<[u8; 32]>,
     pub is_credential_peer: bool,
+    /// Explicit secure-mode capability from the route feature flags.
+    /// `None` means the feature flags are not converged yet, not legacy.
+    pub secure_mode: Option<bool>,
 }
 
 impl From<&RoutePeerInfo> for RoutePeerIdentity {
@@ -49,6 +52,10 @@ impl From<&RoutePeerInfo> for RoutePeerIdentity {
                 .feature_flag
                 .as_ref()
                 .is_some_and(|flags| flags.is_credential_peer),
+            secure_mode: info
+                .feature_flag
+                .as_ref()
+                .map(|flags| flags.secure_mode),
         }
     }
 }

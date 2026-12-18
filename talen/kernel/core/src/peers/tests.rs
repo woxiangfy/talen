@@ -73,6 +73,7 @@ fn secure_mode_config(peer_key: u8) -> crate::proto::common::SecureModeConfig {
         enabled: true,
         local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
         local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
+        strict: false,
     }
 }
 
@@ -359,8 +360,188 @@ async fn peer_conn_noise_handshake_advertises_liveness_echo() {
 
     client_ret.unwrap();
     server_ret.unwrap();
-    assert_eq!(client.get_conn_info().features, ["liveness-echo-v1"]);
-    assert_eq!(server.get_conn_info().features, ["liveness-echo-v1"]);
+    assert_eq!(
+        client.get_conn_info().features,
+        ["liveness-echo-v1", "secure-mode"]
+    );
+    assert_eq!(
+        server.get_conn_info().features,
+        ["liveness-echo-v1", "secure-mode"]
+    );
+}
+
+fn network_key_flags() -> Flags {
+    Flags {
+        enable_encryption: true,
+        encryption_algorithm: "aes-gcm".to_owned(),
+        ..Default::default()
+    }
+}
+
+fn secure_fallback_context(peer_key: u8, strict: bool) -> Arc<NoopPeerContext> {
+    let mut secure_mode = secure_mode_config(peer_key);
+    secure_mode.strict = strict;
+    Arc::new(
+        NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()))
+            .with_flags(network_key_flags())
+            .with_secure_mode(secure_mode),
+    )
+}
+
+fn legacy_fallback_context() -> Arc<NoopPeerContext> {
+    Arc::new(
+        NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()))
+            .with_flags(network_key_flags()),
+    )
+}
+
+#[tokio::test]
+async fn peer_conn_secure_client_falls_back_to_network_key_with_legacy_server() {
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let mut client = PeerConn::new(
+        1,
+        secure_fallback_context(1, false),
+        client_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let mut server = PeerConn::new(
+        2,
+        legacy_fallback_context(),
+        server_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+
+    let (client_ret, server_ret) = tokio::join!(
+        client.do_handshake_as_client(),
+        server.do_handshake_as_server()
+    );
+    client_ret.unwrap();
+    server_ret.unwrap();
+
+    assert!(client.get_conn_info().noise_remote_static_pubkey.is_empty());
+    assert!(client.is_legacy_fallback_enabled());
+    assert!(!server.is_legacy_fallback_enabled());
+}
+
+#[tokio::test]
+async fn peer_conn_secure_server_falls_back_to_network_key_with_legacy_client() {
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let mut client = PeerConn::new(
+        1,
+        legacy_fallback_context(),
+        client_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let mut server = PeerConn::new(
+        2,
+        secure_fallback_context(2, false),
+        server_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+
+    let (client_ret, server_ret) = tokio::join!(
+        client.do_handshake_as_client(),
+        server.do_handshake_as_server()
+    );
+    client_ret.unwrap();
+    server_ret.unwrap();
+
+    assert!(server.get_conn_info().noise_remote_static_pubkey.is_empty());
+    assert!(server.is_legacy_fallback_enabled());
+    assert!(!client.is_legacy_fallback_enabled());
+}
+
+#[tokio::test]
+async fn peer_conn_credential_secure_client_does_not_fall_back() {
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let mut client = PeerConn::new(
+        1,
+        Arc::new(
+            NoopPeerContext::new(NetworkIdentity::new_credential("net".to_owned()))
+                .with_flags(network_key_flags())
+                .with_secure_mode(secure_mode_config(1)),
+        ),
+        client_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let mut server = PeerConn::new(
+        2,
+        legacy_fallback_context(),
+        server_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+
+    let (client_ret, server_ret) = tokio::join!(
+        client.do_handshake_as_client(),
+        server.do_handshake_as_server()
+    );
+    let err = client_ret.unwrap_err().to_string();
+    assert!(err.contains("fallback is not allowed"), "{err}");
+    server_ret.unwrap();
+}
+
+#[tokio::test]
+async fn peer_conn_secure_strict_client_sends_noise_without_legacy_probe() {
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let mut client = PeerConn::new(
+        1,
+        secure_fallback_context(1, true),
+        client_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let mut server = PeerConn::new(
+        2,
+        secure_fallback_context(2, false),
+        server_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+
+    let (client_ret, server_ret) = tokio::join!(
+        client.do_handshake_as_client(),
+        server.do_handshake_as_server()
+    );
+    client_ret.unwrap();
+    server_ret.unwrap();
+    assert!(!client.get_conn_info().noise_remote_static_pubkey.is_empty());
+    assert!(!client.is_legacy_fallback_enabled());
+}
+
+#[tokio::test]
+async fn peer_conn_secure_strict_server_rejects_legacy_handshake() {
+    use crate::proto::peer_rpc::HandshakeRequest;
+    use prost::Message;
+
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let (_stream, mut sink) = client_tunnel.split();
+    let mut server = PeerConn::new(
+        2,
+        secure_fallback_context(2, true),
+        server_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let req = HandshakeRequest {
+        magic: 0xd1e1a5e1,
+        my_peer_id: 1,
+        version: 1,
+        network_name: "net".to_owned(),
+        features: vec!["liveness-echo-v1".to_owned(), "secure-mode".to_owned()],
+        network_secret_digest: vec![0; 32],
+        ..Default::default()
+    };
+    let mut packet = ZCPacket::new_with_payload(&req.encode_to_vec());
+    packet.fill_peer_manager_hdr(1, PeerId::default(), PacketType::HandShake as u8);
+    sink.send(packet).await.unwrap();
+
+    let ret = timeout(
+        Duration::from_secs(1),
+        server.do_handshake_as_server(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(ret, Err(Error::WaitRespError(ref msg)) if msg.contains("strict")),
+        "{ret:?}"
+    );
 }
 
 #[tokio::test]
@@ -598,9 +779,11 @@ async fn peer_conn_noise_empty_secret_digest_does_not_bypass_authentication() {
 #[tokio::test]
 async fn peer_conn_noise_initiator_sends_zero_digest_without_secret_digest() {
     // HMAC digest mode without a network secret produces an empty digest.
+    let mut client_secure_mode = secure_mode_config(1);
+    client_secure_mode.strict = true;
     let client_ctx = SecretDigestPeerContext {
         inner: NoopPeerContext::new(NetworkIdentity::new_credential("foreign".to_owned()))
-            .with_secure_mode(secure_mode_config(1)),
+            .with_secure_mode(client_secure_mode),
         secret_digest: Vec::new(),
     };
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();

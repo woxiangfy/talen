@@ -31,6 +31,20 @@ const HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const HANDSHAKE_RETRY_BASE_MS: u64 = 200;
 const HANDSHAKE_MAX_ATTEMPTS: u32 = 3;
 const MAX_PENDING_PACKETS_PER_PEER: usize = 32;
+const CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayPeerSecureCapability {
+    Capable,
+    Legacy,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+struct CachedPeerCapability {
+    capability: RelayPeerSecureCapability,
+    fetched_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct RelayPeerState {
@@ -59,8 +73,10 @@ pub struct RelayPeerMap {
     pending_handshakes: DashMap<PeerId, oneshot::Sender<ZCPacket>>,
     handshake_locks: DashMap<PeerId, Arc<Mutex<()>>>,
     pub(crate) pending_packets: DashMap<PeerId, Vec<(ZCPacket, NextHopPolicy)>>,
+    capabilities: DashMap<PeerId, CachedPeerCapability>,
 
     is_secure_mode_enabled: bool,
+    fallback_cipher: Option<Arc<dyn crate::tunnel::encrypt::Encryptor>>,
 }
 
 #[async_trait::async_trait]
@@ -139,6 +155,7 @@ impl RelayPeerMap {
             .secure_mode()
             .map(|cfg| cfg.enabled)
             .unwrap_or(false);
+        let fallback_cipher = crate::peers::context::legacy_fallback_encryptor(context.as_ref());
         let network_name: Arc<str> = context.network_name().into();
         Arc::new(Self {
             route_transport,
@@ -150,12 +167,42 @@ impl RelayPeerMap {
             pending_handshakes: DashMap::with_shard_amount(small_map_shard_amount()),
             handshake_locks: DashMap::with_shard_amount(small_map_shard_amount()),
             pending_packets: DashMap::with_shard_amount(small_map_shard_amount()),
+            capabilities: DashMap::with_shard_amount(small_map_shard_amount()),
             is_secure_mode_enabled,
+            fallback_cipher,
         })
     }
 
     pub fn is_secure_mode_enabled(&self) -> bool {
         self.is_secure_mode_enabled
+    }
+
+    async fn peer_secure_capability(&self, peer_id: PeerId) -> RelayPeerSecureCapability {
+        if let Some(cached) = self.capabilities.get(&peer_id) {
+            if Instant::now().duration_since(cached.fetched_at) < CAPABILITY_CACHE_TTL {
+                return cached.capability;
+            }
+        }
+        let capability = match self.route_transport.get_route_peer_identity(peer_id).await {
+            Some(identity) => match identity.secure_mode {
+                Some(true) => RelayPeerSecureCapability::Capable,
+                Some(false) => RelayPeerSecureCapability::Legacy,
+                None => RelayPeerSecureCapability::Unknown,
+            },
+            None => RelayPeerSecureCapability::Unknown,
+        };
+        self.capabilities.insert(
+            peer_id,
+            CachedPeerCapability {
+                capability,
+                fetched_at: Instant::now(),
+            },
+        );
+        capability
+    }
+
+    pub async fn is_peer_confirmed_legacy(&self, peer_id: PeerId) -> bool {
+        self.peer_secure_capability(peer_id).await == RelayPeerSecureCapability::Legacy
     }
 
     fn get_local_keypair(&self) -> Result<(Vec<u8>, Vec<u8>), Error> {
@@ -232,11 +279,12 @@ impl RelayPeerMap {
         policy: NextHopPolicy,
     ) -> Result<(), Error> {
         // Forwarded packets belong to the original sender's end-to-end session.
-        // Do not establish another session or encrypt them at this hop.
-        if msg
-            .peer_manager_header()
-            .is_some_and(|hdr| hdr.from_peer_id.get() != self.my_peer_id)
-        {
+        // Do not establish another session or encrypt them at this hop. Packets
+        // already encrypted end-to-end (e.g. legacy RPC fallback) pass through
+        // unchanged as well.
+        if msg.peer_manager_header().is_some_and(|hdr| {
+            hdr.from_peer_id.get() != self.my_peer_id || hdr.is_encrypted()
+        }) {
             return self.send_via_next_hop(msg, dst_peer_id, policy).await;
         }
 
@@ -245,16 +293,46 @@ impl RelayPeerMap {
         self.states.entry(dst_peer_id).or_default().last_active_at = now;
 
         if self.is_secure_mode_enabled() {
-            match self.ensure_session(dst_peer_id, policy.clone()).await {
-                Ok(session) => {
-                    // Allocate sequence numbers only when each fragment reaches
-                    // the connection writer, including after pending flush.
-                    msg.for_each_packet_mut(|packet| packet.peer_session = Some(session.clone()));
+            let capability = self.peer_secure_capability(dst_peer_id).await;
+            if capability == RelayPeerSecureCapability::Legacy {
+                let Some(cipher) = self.fallback_cipher.as_ref() else {
+                    return Err(Error::RouteError(Some(format!(
+                        "peer {dst_peer_id:?} does not support secure mode and relay fallback is disabled"
+                    ))));
+                };
+                let mut encrypt_error = None;
+                msg.for_each_packet_mut(|packet| {
+                    if encrypt_error.is_none()
+                        && let Err(e) = cipher.encrypt(packet)
+                    {
+                        encrypt_error = Some(e);
+                    }
+                });
+                if let Some(e) = encrypt_error {
+                    return Err(Error::RouteError(Some(format!(
+                        "legacy relay fallback encrypt failed: {e:?}"
+                    ))));
                 }
-                Err(_) => {
-                    // Handshake in progress, buffer the packet instead of dropping it
-                    self.buffer_pending_packet(dst_peer_id, msg, policy);
-                    return Ok(());
+                if self.context.note_legacy_fallback(dst_peer_id) {
+                    tracing::warn!(
+                        ?dst_peer_id,
+                        "secure mode relay peer did not negotiate noise; using network-key legacy fallback"
+                    );
+                }
+            } else {
+                match self.ensure_session(dst_peer_id, policy.clone()).await {
+                    Ok(session) => {
+                        // Allocate sequence numbers only when each fragment reaches
+                        // the connection writer, including after pending flush.
+                        msg.for_each_packet_mut(|packet| {
+                            packet.peer_session = Some(session.clone())
+                        });
+                    }
+                    Err(_) => {
+                        // Handshake in progress, buffer the packet instead of dropping it
+                        self.buffer_pending_packet(dst_peer_id, msg, policy);
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -306,6 +384,12 @@ impl RelayPeerMap {
         let key = SessionKey::new(self.network_name.clone(), dst_peer_id);
         if let Some(session) = self.peer_session_store.get(&key) {
             return Ok(session);
+        }
+        if self.peer_secure_capability(dst_peer_id).await == RelayPeerSecureCapability::Legacy
+        {
+            return Err(Error::RouteError(Some(format!(
+                "peer {dst_peer_id:?} does not support secure mode; relay noise handshake skipped"
+            ))));
         }
 
         let lock = self.get_handshake_lock(dst_peer_id);
@@ -554,6 +638,26 @@ impl RelayPeerMap {
     }
 
     async fn handle_relay_msg1(&self, msg1: ZCPacket, remote_peer_id: PeerId) -> Result<(), Error> {
+        if !self.is_secure_mode_enabled() {
+            tracing::debug!(
+                ?remote_peer_id,
+                "secure mode disabled locally, rejecting relay handshake"
+            );
+            return Err(Error::RouteError(Some(
+                "secure mode disabled locally, rejecting relay handshake".to_string(),
+            )));
+        }
+        if self.peer_secure_capability(remote_peer_id).await
+            == RelayPeerSecureCapability::Legacy
+        {
+            tracing::debug!(
+                ?remote_peer_id,
+                "relay handshake initiator does not advertise secure mode, rejecting"
+            );
+            return Err(Error::RouteError(Some(
+                "relay handshake initiator does not advertise secure mode".to_string(),
+            )));
+        }
         let header = msg1
             .peer_manager_header()
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
@@ -725,11 +829,13 @@ impl RelayPeerMap {
             self.pending_handshakes.remove(&peer_id);
             self.handshake_locks.remove(&peer_id);
             self.pending_packets.remove(&peer_id);
+            self.capabilities.remove(&peer_id);
         }
         shrink_dashmap(&self.states, None);
         shrink_dashmap(&self.pending_handshakes, None);
         shrink_dashmap(&self.handshake_locks, None);
         shrink_dashmap(&self.pending_packets, None);
+        shrink_dashmap(&self.capabilities, None);
     }
 
     pub fn has_state(&self, peer_id: PeerId) -> bool {
@@ -746,10 +852,12 @@ impl RelayPeerMap {
         self.pending_handshakes.remove(&peer_id);
         self.handshake_locks.remove(&peer_id);
         self.pending_packets.remove(&peer_id);
+        self.capabilities.remove(&peer_id);
         shrink_dashmap(&self.states, None);
         shrink_dashmap(&self.pending_handshakes, None);
         shrink_dashmap(&self.handshake_locks, None);
         shrink_dashmap(&self.pending_packets, None);
+        shrink_dashmap(&self.capabilities, None);
 
         tracing::debug!(?peer_id, "RelayPeerMap removed peer relay state");
     }
@@ -797,6 +905,7 @@ mod tests {
         packets: StdMutex<Vec<ZCPacket>>,
         batch_lengths: StdMutex<Vec<usize>>,
         packet_gate: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        capability: StdMutex<Option<bool>>,
     }
 
     impl TestRelayTransport {
@@ -808,7 +917,12 @@ mod tests {
                 packets: StdMutex::new(Vec::new()),
                 batch_lengths: StdMutex::new(Vec::new()),
                 packet_gate: StdMutex::new(None),
+                capability: StdMutex::new(Some(true)),
             }
+        }
+
+        fn set_capability(&self, capability: Option<bool>) {
+            *self.capability.lock().unwrap() = capability;
         }
 
         fn set_remote(&self, remote: &Arc<RelayPeerMap>) {
@@ -830,6 +944,7 @@ mod tests {
                 peer_id,
                 noise_static_pubkey: self.remote_pubkey.as_slice().try_into().ok(),
                 is_credential_peer: false,
+                secure_mode: *self.capability.lock().unwrap(),
             })
         }
 
@@ -888,8 +1003,10 @@ mod tests {
                 enabled: true,
                 local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
                 local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
+                strict: false,
             },
             flags: Flags {
+                enable_encryption: true,
                 encryption_algorithm: "aes-gcm".to_owned(),
                 ..Default::default()
             },
@@ -1179,6 +1296,135 @@ mod tests {
             }
             assert_eq!(received, 300);
         }
+    }
+
+    #[tokio::test]
+    async fn relay_legacy_peer_falls_back_to_network_key_encryption() {
+        use crate::tunnel::encrypt::{create_encryptor, derive_key_128, derive_key_256};
+
+        let (context, _) = relay_test_context(1);
+        let transport = Arc::new(TestRelayTransport::new(Vec::new()));
+        transport.set_capability(Some(false));
+        let relay = RelayPeerMap::new(
+            transport.clone(),
+            context,
+            1,
+            Arc::new(PeerSessionStore::new()),
+        );
+
+        let mut packet = ZCPacket::new_with_payload(b"legacy-relay");
+        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        relay
+            .send_msg(packet, 2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+
+        assert!(relay.pending_packets.is_empty());
+        let mut packets = transport.packets.lock().unwrap();
+        assert_eq!(packets.len(), 1);
+        let mut sent = packets.pop().unwrap();
+        assert!(sent.peer_manager_header().unwrap().is_encrypted());
+        let cipher = create_encryptor(
+            "aes-gcm",
+            derive_key_128("secret"),
+            derive_key_256("secret"),
+        );
+        cipher.decrypt(&mut sent).unwrap();
+        assert_eq!(sent.payload(), b"legacy-relay");
+    }
+
+    #[tokio::test]
+    async fn relay_peer_capability_distinguishes_unknown_and_legacy_and_caches() {
+        let (context, _) = relay_test_context(1);
+        let transport = Arc::new(TestRelayTransport::new(Vec::new()));
+        transport.set_capability(None);
+        let relay = RelayPeerMap::new(
+            transport.clone(),
+            context,
+            1,
+            Arc::new(PeerSessionStore::new()),
+        );
+
+        assert_eq!(
+            relay.peer_secure_capability(2).await,
+            RelayPeerSecureCapability::Unknown
+        );
+        transport.set_capability(Some(false));
+        assert_eq!(
+            relay.peer_secure_capability(2).await,
+            RelayPeerSecureCapability::Unknown,
+            "unknown result should stay cached within the TTL"
+        );
+        relay.capabilities.remove(&2);
+        assert_eq!(
+            relay.peer_secure_capability(2).await,
+            RelayPeerSecureCapability::Legacy
+        );
+        transport.set_capability(Some(true));
+        assert_eq!(
+            relay.peer_secure_capability(2).await,
+            RelayPeerSecureCapability::Legacy,
+            "confirmed legacy result should stay cached within the TTL"
+        );
+        relay.capabilities.remove(&2);
+        assert_eq!(
+            relay.peer_secure_capability(2).await,
+            RelayPeerSecureCapability::Capable
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_responder_rejects_handshake_when_disabled_or_initiator_legacy() {
+        let identity = NetworkIdentity {
+            network_name: "test".to_owned(),
+            network_secret: Some("secret".to_owned()),
+            network_secret_digest: None,
+        };
+        let disabled_context = Arc::new(RelayTestContext {
+            network_identity: identity.clone(),
+            secure_mode: SecureModeConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            flags: Flags {
+                encryption_algorithm: "aes-gcm".to_owned(),
+                ..Default::default()
+            },
+        });
+        let transport = Arc::new(TestRelayTransport::new(vec![7; 32]));
+        transport.set_capability(Some(true));
+        let relay = RelayPeerMap::new(
+            transport,
+            disabled_context,
+            2,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let mut packet = ZCPacket::new_with_payload(b"handshake");
+        packet.fill_peer_manager_hdr(1, 2, PacketType::RelayHandshake as u8);
+        let err = relay
+            .handle_handshake_packet(packet)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("disabled"), "{err}");
+
+        let (context, _) = relay_test_context(2);
+        let transport = Arc::new(TestRelayTransport::new(vec![7; 32]));
+        transport.set_capability(Some(false));
+        let relay = RelayPeerMap::new(
+            transport,
+            context,
+            2,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let mut packet = ZCPacket::new_with_payload(b"handshake");
+        packet.fill_peer_manager_hdr(1, 2, PacketType::RelayHandshake as u8);
+        let err = relay
+            .handle_handshake_packet(packet)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not advertise"), "{err}");
     }
 }
 

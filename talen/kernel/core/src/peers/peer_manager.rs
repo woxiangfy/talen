@@ -120,6 +120,7 @@ struct RpcTransport {
 
     encryptor: Arc<dyn Encryptor>,
     is_secure_mode_enabled: bool,
+    secure_fallback_allowed: bool,
 }
 
 impl RpcTransport {
@@ -128,6 +129,7 @@ impl RpcTransport {
         peers: Weak<PeerMap>,
         encryptor: Arc<dyn Encryptor>,
         is_secure_mode_enabled: bool,
+        secure_fallback_allowed: bool,
     ) -> Arc<Self> {
         let (peer_rpc_tspt_sender, peer_rpc_tspt_recv) = mpsc::unbounded_channel();
         Arc::new(Self {
@@ -137,6 +139,7 @@ impl RpcTransport {
             peer_rpc_tspt_sender,
             encryptor,
             is_secure_mode_enabled,
+            secure_fallback_allowed,
         })
     }
 
@@ -157,13 +160,22 @@ impl PeerRpcManagerTransport for RpcTransport {
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("peer map is gone"))?;
         // NOTE: if route info is not exchanged, this will return None. treat it as public server.
-        let is_dst_peer_public_server = peers
-            .get_route_peer_info(dst_peer_id)
-            .await
+        let route_info = peers.get_route_peer_info(dst_peer_id).await;
+        let is_dst_peer_public_server = route_info
+            .as_ref()
             .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
             // if dst is directly connected, it's must not public server
             .unwrap_or(!peers.has_peer(dst_peer_id));
-        if !is_dst_peer_public_server && !self.is_secure_mode_enabled {
+        let dst_is_confirmed_legacy = route_info
+            .and_then(|x| x.feature_flag)
+            .is_some_and(|flags| !flags.secure_mode);
+        let should_encrypt_with_network_key = !is_dst_peer_public_server
+            && if self.is_secure_mode_enabled {
+                self.secure_fallback_allowed && dst_is_confirmed_legacy
+            } else {
+                true
+            };
+        if should_encrypt_with_network_key {
             msg.try_for_each_packet_mut(|packet| self.encryptor.encrypt(packet))
                 .with_context(|| "encrypt failed")?;
         }
@@ -390,9 +402,14 @@ pub(crate) async fn add_new_peer_conn(
     let peer_secure_mode = !conn_info.noise_remote_static_pubkey.is_empty();
 
     if local_secure_mode != peer_secure_mode {
-        return Err(Error::SecretKeyError(
-            "same-network peers must use the same secure mode".to_string(),
-        ));
+        let allowed_legacy_fallback = local_secure_mode
+            && !peer_secure_mode
+            && peer_conn.is_legacy_fallback_enabled();
+        if !allowed_legacy_fallback {
+            return Err(Error::SecretKeyError(
+                "same-network peers must use the same secure mode".to_string(),
+            ));
+        }
     }
 
     // For credential nodes, network_secret_digest is either None or all-zeros
@@ -973,11 +990,14 @@ impl PeerManagerCore {
         ));
         let peer_session_store = Arc::new(PeerSessionStore::new());
 
+        let secure_fallback_allowed =
+            crate::peers::context::legacy_fallback_encryptor(context.as_ref()).is_some();
         let rpc_tspt = RpcTransport::new(
             my_peer_id,
             Arc::downgrade(&peers),
             encryptor.clone(),
             is_secure_mode_enabled,
+            secure_fallback_allowed,
         );
         let peer_rpc_mgr = Arc::new(super::peer_rpc::PeerRpcManager::new_with_stats_manager(
             rpc_tspt.clone(),
@@ -3081,6 +3101,7 @@ pub(crate) struct PeerPacketRouter {
     acl_filter: Arc<AclFilter>,
     context: ArcPeerContext,
     secure_mode_enabled: bool,
+    secure_fallback_allowed: bool,
     route: ArcRoute,
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
@@ -3114,6 +3135,8 @@ impl PeerPacketRouter {
         compress_tx_bytes_after: CounterHandle,
     ) -> Self {
         let label_set = LabelSet::new().with_label_type(LabelType::NetworkName(network_name));
+        let secure_fallback_allowed =
+            crate::peers::context::legacy_fallback_encryptor(context.as_ref()).is_some();
         Self {
             packet_recv,
             my_peer_id,
@@ -3127,6 +3150,7 @@ impl PeerPacketRouter {
             acl_filter,
             context,
             secure_mode_enabled,
+            secure_fallback_allowed,
             route,
             is_credential_node,
             traffic_metrics,
@@ -3339,15 +3363,34 @@ impl PeerPacketRouter {
                 return;
             }
         } else if is_encrypted {
-            match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::error!("secure session not found");
+            // A confirmed legacy peer always uses the network-key cipher on
+            // relayed packets, even if a stale Noise session from before a
+            // rollback is still cached.
+            let use_legacy_fallback = self.secure_fallback_allowed
+                && self
+                    .relay_peer_map
+                    .is_peer_confirmed_legacy(from_peer_id)
+                    .await;
+            if use_legacy_fallback {
+                if let Err(e) = self.encryptor.decrypt(&mut ret) {
+                    tracing::warn!(
+                        ?from_peer_id,
+                        ?e,
+                        "legacy network-key decrypt failed"
+                    );
                     return;
                 }
-                Err(e) => {
-                    tracing::error!(?e, "secure decrypt failed");
-                    return;
+            } else {
+                match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::error!("secure session not found");
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::error!(?e, "secure decrypt failed");
+                        return;
+                    }
                 }
             }
         }
@@ -3959,6 +4002,7 @@ mod tests {
             enabled: true,
             local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
             local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
+            strict: false,
         }
     }
 

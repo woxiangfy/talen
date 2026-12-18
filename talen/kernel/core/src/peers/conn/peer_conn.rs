@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -65,6 +65,7 @@ pub type PeerConnId = uuid::Uuid;
 
 const MAGIC: u32 = 0xd1e1a5e1;
 const VERSION: u32 = 1;
+pub(crate) const SECURE_MODE_FEATURE: &str = "secure-mode";
 
 /// The proof of client secret.
 #[derive(Debug)]
@@ -99,6 +100,8 @@ pub(crate) struct PeerSessionTunnelFilter {
     my_peer_id: Arc<AtomicCell<PeerId>>,
     peer_id: Arc<AtomicCell<Option<PeerId>>>,
     session: Arc<ArcSwapOption<PeerSession>>,
+    fallback_cipher: Option<Arc<dyn crate::tunnel::encrypt::Encryptor>>,
+    legacy_fallback: Arc<AtomicBool>,
 }
 
 impl PeerSessionTunnelFilter {
@@ -108,7 +111,17 @@ impl PeerSessionTunnelFilter {
             my_peer_id: Arc::new(AtomicCell::new(my_peer_id)),
             peer_id: Arc::new(AtomicCell::new(None)),
             session: Arc::new(ArcSwapOption::empty()),
+            fallback_cipher: None,
+            legacy_fallback: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn with_fallback_cipher(
+        mut self,
+        fallback_cipher: Option<Arc<dyn crate::tunnel::encrypt::Encryptor>>,
+    ) -> Self {
+        self.fallback_cipher = fallback_cipher;
+        self
     }
 
     fn set_my_peer_id(&self, my_peer_id: PeerId) {
@@ -123,8 +136,17 @@ impl PeerSessionTunnelFilter {
         self.session.store(Some(session));
     }
 
+    fn set_legacy_fallback(&self, enabled: bool) {
+        self.legacy_fallback.store(enabled, Ordering::Release);
+    }
+
+    fn legacy_fallback_enabled(&self) -> bool {
+        self.legacy_fallback.load(Ordering::Acquire)
+    }
+
     fn should_skip_encrypt(&self, hdr: &crate::packet::PeerManagerHeader) -> bool {
-        hdr.packet_type == PacketType::NoiseHandshakeMsg1 as u8
+        hdr.packet_type == PacketType::HandShake as u8
+            || hdr.packet_type == PacketType::NoiseHandshakeMsg1 as u8
             || hdr.packet_type == PacketType::NoiseHandshakeMsg2 as u8
             || hdr.packet_type == PacketType::NoiseHandshakeMsg3 as u8
             || hdr.packet_type == PacketType::RelayHandshake as u8
@@ -157,25 +179,46 @@ impl TunnelFilter for PeerSessionTunnelFilter {
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let session_guard = self.session.load();
-        let session = if let Some(session) = relay_session.as_deref() {
-            session
-        } else {
-            if from_peer_id != self.my_peer_id.load() || Some(to_peer_id) != self.peer_id.load() {
-                return Some(data);
+        if let Some(session) = relay_session.as_deref() {
+            if let Err(e) = session.encrypt_payload(from_peer_id, to_peer_id, &mut data) {
+                tracing::warn!(
+                    ?from_peer_id,
+                    ?to_peer_id,
+                    ?e,
+                    "PeerSessionTunnelFilter: encrypt failed, dropping packet"
+                );
+                return None;
             }
-            let Some(session) = session_guard.as_deref() else {
-                return Some(data);
-            };
-            session
-        };
-        if let Err(e) = session.encrypt_payload(from_peer_id, to_peer_id, &mut data) {
-            tracing::warn!(
-                ?from_peer_id,
-                ?to_peer_id,
-                ?e,
-                "PeerSessionTunnelFilter: encrypt failed, dropping packet"
-            );
-            return None;
+            return Some(data);
+        }
+
+        if from_peer_id != self.my_peer_id.load() || Some(to_peer_id) != self.peer_id.load() {
+            return Some(data);
+        }
+        if let Some(session) = session_guard.as_deref() {
+            if let Err(e) = session.encrypt_payload(from_peer_id, to_peer_id, &mut data) {
+                tracing::warn!(
+                    ?from_peer_id,
+                    ?to_peer_id,
+                    ?e,
+                    "PeerSessionTunnelFilter: encrypt failed, dropping packet"
+                );
+                return None;
+            }
+            return Some(data);
+        }
+        if self.legacy_fallback_enabled()
+            && let Some(cipher) = &self.fallback_cipher
+        {
+            if let Err(e) = cipher.encrypt(&mut data) {
+                tracing::warn!(
+                    ?from_peer_id,
+                    ?to_peer_id,
+                    ?e,
+                    "PeerSessionTunnelFilter: legacy network-key encrypt failed, dropping packet"
+                );
+                return None;
+            }
         }
 
         Some(data)
@@ -212,26 +255,42 @@ impl TunnelFilter for PeerSessionTunnelFilter {
             return Some(Ok(data));
         }
 
-        let session_guard = self.session.load();
-        let Some(session) = session_guard.as_deref() else {
-            return Some(Ok(data));
-        };
-
         let my_peer_id = self.my_peer_id.load();
         if hdr.to_peer_id.get() != my_peer_id {
             return Some(Ok(data));
         }
+        let encrypted = hdr.is_encrypted();
 
-        if let Err(e) = session.decrypt_payload(from_peer_id, my_peer_id, &mut data) {
-            if !session.is_valid() {
-                // Session auto-invalidated after sustained high-rate failures.
-                // Close the connection to trigger reconnection with a fresh handshake.
-                tracing::error!(?e, "session invalidated, closing connection");
-                return Some(Err(TunnelError::InternalError(
-                    "session invalidated due to sustained decrypt failures".to_string(),
-                )));
+        let session_guard = self.session.load();
+        if let Some(session) = session_guard.as_deref() {
+            if let Err(e) = session.decrypt_payload(from_peer_id, my_peer_id, &mut data) {
+                if !session.is_valid() {
+                    // Session auto-invalidated after sustained high-rate failures.
+                    // Close the connection to trigger reconnection with a fresh handshake.
+                    tracing::error!(?e, "session invalidated, closing connection");
+                    return Some(Err(TunnelError::InternalError(
+                        "session invalidated due to sustained decrypt failures".to_string(),
+                    )));
+                }
+                // Transient failure, drop this packet but keep the connection alive.
+                return None;
             }
-            // Transient failure, drop this packet but keep the connection alive.
+            return Some(Ok(data));
+        }
+
+        if !self.legacy_fallback_enabled() || !encrypted {
+            return Some(Ok(data));
+        }
+        let Some(cipher) = &self.fallback_cipher else {
+            return Some(Ok(data));
+        };
+        if let Err(e) = cipher.decrypt(&mut data) {
+            tracing::warn!(
+                ?from_peer_id,
+                ?my_peer_id,
+                ?e,
+                "PeerSessionTunnelFilter: legacy network-key decrypt failed, dropping packet"
+            );
             return None;
         }
 
@@ -356,13 +415,16 @@ impl PeerConn {
         let (ctrl_sender, _ctrl_receiver) = broadcast::channel(8);
 
         let secure_mode_cfg = context.secure_mode();
+        let fallback_cipher =
+            crate::peers::context::legacy_fallback_encryptor(context.as_ref());
         let session_filter = PeerSessionTunnelFilter::new_with_peer(
             my_peer_id,
             secure_mode_cfg
                 .as_ref()
                 .map(|cfg| cfg.enabled)
                 .unwrap_or(false),
-        );
+        )
+        .with_fallback_cipher(fallback_cipher);
 
         let peer_conn_tunnel_filter = StatsRecorderTunnelFilter::new();
         let throughput = peer_conn_tunnel_filter.filter_output();
@@ -434,7 +496,41 @@ impl PeerConn {
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());
         }
+        if self.is_secure_mode_enabled() {
+            features.push(SECURE_MODE_FEATURE.to_owned());
+        }
         features
+    }
+
+    fn is_secure_mode_strict(&self) -> bool {
+        self.secure_mode_cfg
+            .as_ref()
+            .is_some_and(|cfg| cfg.enabled && cfg.strict)
+    }
+
+    fn can_fallback_to_legacy(&self, peer_network_name: &str) -> bool {
+        self.session_filter.fallback_cipher.is_some()
+            && peer_network_name == self.context.network_name()
+            && self.get_pinned_remote_static_pubkey_b64().is_none()
+    }
+
+    fn enable_legacy_fallback(&self, peer_id: PeerId) {
+        self.session_filter.set_legacy_fallback(true);
+        self.session_filter.set_peer_id(peer_id);
+        if self.context.note_legacy_fallback(peer_id) {
+            tracing::warn!(
+                ?peer_id,
+                "secure mode peer did not negotiate noise; using network-key legacy fallback"
+            );
+        }
+    }
+
+    pub(crate) fn is_legacy_fallback_enabled(&self) -> bool {
+        self.session_filter.legacy_fallback_enabled()
+    }
+
+    pub(crate) fn notify_close(&self) {
+        self.close_event_notifier.notify_close();
     }
 
     fn get_peer_session_store(&self) -> &Arc<PeerSessionStore> {
@@ -668,6 +764,58 @@ impl PeerConn {
             {
                 return Ok(pkt);
             }
+        }
+    }
+
+    async fn wait_for_noise_upgrade_msg1(
+        &self,
+        window: Duration,
+    ) -> Result<Option<ZCPacket>, Error> {
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_inner = dropped.clone();
+        let wait = async move {
+            let mut locked = self.recv.lock().await;
+            let recv = locked.as_mut().unwrap();
+            loop {
+                let Some(ret) = recv.next().await else {
+                    return Err(Error::WaitRespError(
+                        "conn closed during secure mode upgrade window".to_owned(),
+                    ));
+                };
+                let pkt = match ret {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err(Error::WaitRespError(format!(
+                            "conn recv error during secure mode upgrade window: {e:?}"
+                        )));
+                    }
+                };
+                let Some(hdr) = pkt.peer_manager_header() else {
+                    dropped_inner.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                if hdr.packet_type == PacketType::NoiseHandshakeMsg1 as u8 {
+                    return Ok(pkt);
+                }
+                dropped_inner.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    packet_type = hdr.packet_type,
+                    "dropping non-noise-msg1 packet during secure mode upgrade window"
+                );
+            }
+        };
+        let result = timeout(window, wait).await;
+        let dropped_count = dropped.load(Ordering::Relaxed);
+        if dropped_count > 0 {
+            tracing::warn!(
+                dropped_count,
+                "dropped packets during secure mode upgrade window"
+            );
+        }
+        match result {
+            Ok(Ok(pkt)) => Ok(Some(pkt)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1061,6 +1209,7 @@ impl PeerConn {
         &mut self,
         first_msg1: ZCPacket,
         mut handshake_recved: Fn,
+        expected_legacy: Option<(PeerId, String)>,
     ) -> Result<NoiseHandshakeResult, Error>
     where
         Fn: FnMut(&mut PeerConn, &str) -> Result<(), Error> + Send,
@@ -1092,8 +1241,19 @@ impl PeerConn {
         let remote_network_name = msg1_pb.a_network_name.clone();
         self.record_control_rx(&remote_network_name, first_msg1_len);
 
-        // this may update my peer id
-        handshake_recved(self, &remote_network_name)?;
+        if let Some((expected_peer_id, expected_network_name)) = expected_legacy {
+            if remote_peer_id != expected_peer_id
+                || msg1_pb.a_network_name != expected_network_name
+            {
+                return Err(Error::WaitRespError(format!(
+                    "noise upgrade identity mismatch: expected peer {expected_peer_id} network {expected_network_name}, got peer {remote_peer_id} network {}",
+                    msg1_pb.a_network_name
+                )));
+            }
+        } else {
+            // this may update my peer id
+            handshake_recved(self, &remote_network_name)?;
+        }
 
         let server_network_name = self.context.network_name();
         let name_matches = msg1_pb.a_network_name == server_network_name;
@@ -1273,10 +1433,10 @@ impl PeerConn {
             ));
         };
 
-        if self.is_secure_mode_enabled() && hdr.packet_type == PacketType::NoiseHandshakeMsg1 as u8
-        {
+        let secure_enabled = self.is_secure_mode_enabled();
+        if secure_enabled && hdr.packet_type == PacketType::NoiseHandshakeMsg1 as u8 {
             let noise = self
-                .do_noise_handshake_as_server(first_pkt, handshake_recved)
+                .do_noise_handshake_as_server(first_pkt, handshake_recved, None)
                 .await?;
             // construct handshake rsp from noise result for compat.
             let handshake_rsp = self.build_handshake_rsp(&noise);
@@ -1287,6 +1447,11 @@ impl PeerConn {
             self.info = Some(handshake_rsp);
             self.is_client = Some(false);
         } else if hdr.packet_type == PacketType::HandShake as u8 {
+            if secure_enabled && self.is_secure_mode_strict() {
+                return Err(Error::WaitRespError(
+                    "legacy handshake rejected: secure mode strict is enabled".to_owned(),
+                ));
+            }
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
             handshake_recved(self, &rsp.network_name)?;
             tracing::debug!("handshake request: {:?}", rsp);
@@ -1314,6 +1479,75 @@ impl PeerConn {
                 reply_name,
             )
             .await?;
+
+            if secure_enabled {
+                let info = self.info.as_ref().unwrap();
+                let peer_declares_secure = info
+                    .features
+                    .iter()
+                    .any(|feature| feature == SECURE_MODE_FEATURE);
+                let peer_id = info.my_peer_id;
+                let peer_network_name = info.network_name.clone();
+                let same_network = peer_network_name == self.context.network_name();
+
+                if peer_declares_secure {
+                    match self
+                        .wait_for_noise_upgrade_msg1(Duration::from_secs(3))
+                        .await?
+                    {
+                        Some(msg1_pkt) => {
+                            let noise = self
+                                .do_noise_handshake_as_server(
+                                    msg1_pkt,
+                                    &mut handshake_recved,
+                                    Some((peer_id, peer_network_name.clone())),
+                                )
+                                .await?;
+                            let handshake_rsp = self.build_handshake_rsp(&noise);
+                            self.session_filter.set_session(noise.session.clone());
+                            self.session_filter.set_peer_id(noise.peer_id);
+                            self.noise_handshake_result = Some(noise);
+                            self.info = Some(handshake_rsp);
+                            tracing::debug!(
+                                ?peer_id,
+                                "secure mode upgraded legacy handshake to noise on existing connection"
+                            );
+                        }
+                        None => {
+                            tracing::warn!(
+                                ?peer_id,
+                                same_network,
+                                "secure mode upgrade window timed out"
+                            );
+                            if same_network && self.can_fallback_to_legacy(&peer_network_name) {
+                                self.enable_legacy_fallback(peer_id);
+                                tracing::warn!(
+                                    ?peer_id,
+                                    "secure mode upgrade window timed out; keeping legacy connection"
+                                );
+                            } else if !same_network {
+                                return Err(Error::WaitRespError(
+                                    "secure mode upgrade timed out for foreign network peer"
+                                        .to_owned(),
+                                ));
+                            } else {
+                                return Err(Error::WaitRespError(
+                                    "secure mode legacy fallback is not allowed for this peer"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                } else if same_network {
+                    if self.can_fallback_to_legacy(&peer_network_name) {
+                        self.enable_legacy_fallback(peer_id);
+                    } else {
+                        return Err(Error::WaitRespError(
+                            "secure mode legacy fallback is not allowed for this peer".to_owned(),
+                        ));
+                    }
+                }
+            }
         } else {
             return Err(Error::WaitRespError(format!(
                 "unexpected packet type during handshake: {}",
@@ -1336,7 +1570,7 @@ impl PeerConn {
 
     #[tracing::instrument]
     pub async fn do_handshake_as_client(&mut self) -> Result<(), Error> {
-        if self.is_secure_mode_enabled() {
+        if self.is_secure_mode_enabled() && self.is_secure_mode_strict() {
             let noise = self.do_noise_handshake_as_client().await?;
             self.session_filter.set_session(noise.session.clone());
             self.session_filter.set_peer_id(noise.peer_id);
@@ -1345,6 +1579,39 @@ impl PeerConn {
             self.noise_handshake_result = Some(noise);
             self.info = Some(handshake_rsp);
             self.is_client = Some(true);
+        } else if self.is_secure_mode_enabled() {
+            let network = self.context.network_identity();
+            self.send_handshake(true, &network.network_name, None)
+                .await?;
+            tracing::info!("waiting for handshake request from server");
+            let rsp = self.wait_handshake_loop().await?;
+            tracing::debug!("handshake response: {:?}", rsp);
+            let peer_declares_secure = rsp
+                .features
+                .iter()
+                .any(|feature| feature == SECURE_MODE_FEATURE);
+            if peer_declares_secure {
+                let noise = self.do_noise_handshake_as_client().await?;
+                self.session_filter.set_session(noise.session.clone());
+                self.session_filter.set_peer_id(noise.peer_id);
+                let handshake_rsp = self.build_handshake_rsp(&noise);
+                self.noise_handshake_result = Some(noise);
+                self.info = Some(handshake_rsp);
+                self.is_client = Some(true);
+            } else {
+                let peer_id = rsp.my_peer_id;
+                let peer_network_name = rsp.network_name.clone();
+                let same_network = peer_network_name == network.network_name;
+                self.info = Some(rsp);
+                self.is_client = Some(true);
+                if self.can_fallback_to_legacy(&peer_network_name) {
+                    self.enable_legacy_fallback(peer_id);
+                } else if same_network {
+                    return Err(Error::WaitRespError(
+                        "secure mode legacy fallback is not allowed for this peer".to_owned(),
+                    ));
+                }
+            }
         } else {
             let network = self.context.network_identity();
             self.send_handshake(true, &network.network_name, None)
@@ -1426,6 +1693,21 @@ impl PeerConn {
                         );
                         break;
                     };
+
+                    let packet_type = peer_mgr_hdr.packet_type;
+                    if packet_type == PacketType::NoiseHandshakeMsg1 as u8
+                        || packet_type == PacketType::NoiseHandshakeMsg2 as u8
+                        || packet_type == PacketType::NoiseHandshakeMsg3 as u8
+                    {
+                        tracing::warn!(
+                            packet_type,
+                            "noise handshake packet received after handshake completed, closing connection"
+                        );
+                        task_ret = Err(TunnelError::InternalError(
+                            "noise handshake packet received after handshake completed".to_owned(),
+                        ));
+                        break;
+                    }
 
                     if peer_mgr_hdr.packet_type == PacketType::Ping as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
@@ -1964,6 +2246,45 @@ mod tests {
             sender.try_send(packet),
             Err(TunnelError::Shutdown)
         ));
+    }
+
+    #[test]
+    fn legacy_fallback_filter_encrypts_and_decrypts_data_and_rpc_with_network_key() {
+        use crate::tunnel::encrypt::{
+            create_encryptor, derive_key_128, derive_key_256,
+        };
+
+        let local_cipher = create_encryptor(
+            "aes-gcm",
+            derive_key_128("secret"),
+            derive_key_256("secret"),
+        );
+        let remote_cipher = create_encryptor(
+            "aes-gcm",
+            derive_key_128("secret"),
+            derive_key_256("secret"),
+        );
+        let filter = PeerSessionTunnelFilter::new_with_peer(1, true)
+            .with_fallback_cipher(Some(local_cipher));
+        filter.set_peer_id(2);
+        filter.set_legacy_fallback(true);
+
+        for packet_type in [PacketType::Data, PacketType::RpcReq, PacketType::RpcResp] {
+            let mut packet = ZCPacket::new_with_payload(b"legacy-payload");
+            packet.fill_peer_manager_hdr(1, 2, packet_type as u8);
+            let mut sent = filter.before_send(packet).unwrap();
+            assert!(sent.peer_manager_header().unwrap().is_encrypted());
+            remote_cipher.decrypt(&mut sent).unwrap();
+            assert_eq!(sent.payload(), b"legacy-payload");
+
+            let mut inbound = ZCPacket::new_with_payload(b"legacy-payload");
+            inbound.fill_peer_manager_hdr(2, 1, packet_type as u8);
+            remote_cipher.encrypt(&mut inbound).unwrap();
+            assert!(inbound.peer_manager_header().unwrap().is_encrypted());
+            let received = filter.after_received(Ok(inbound)).unwrap().unwrap();
+            assert!(!received.peer_manager_header().unwrap().is_encrypted());
+            assert_eq!(received.payload(), b"legacy-payload");
+        }
     }
 
     #[tokio::test]

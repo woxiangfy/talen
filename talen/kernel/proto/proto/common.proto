@@ -263,6 +263,7 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
+  bool secure_mode = 12;
 }
 
 enum SocketType {
@@ -286,6 +287,11 @@ message SecureModeConfig {
 
   // base64(X25519 public key), required if local_private_key is set
   optional string local_public_key = 3;
+
+  // Reject legacy plaintext handshakes instead of probing or keeping them on a
+  // network-key fallback; only valid when enabled is true and the whole
+  // network has been upgraded.
+  bool strict = 4;
 }
 
 // Collection wrappers preserve omitted versus explicitly empty input.
