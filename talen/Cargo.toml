@@ -1,7 +1,7 @@
 [package]
 name = "talen"
 description = "Talen: single-file VPN node; full embeds a loopback management page, mini emits read-only status."
-version = "0.1.9"
+version = "0.1.10"
 edition.workspace = true
 rust-version.workspace = true
 license-file = "../LICENSE"
