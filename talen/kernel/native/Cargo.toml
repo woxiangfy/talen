@@ -32,6 +32,7 @@ path = "src/lib.rs"
 name = "packet_bytes_extraction"
 harness = false
 
+
 [dependencies]
 talen-core.workspace = true
 talen-proto = { workspace = true, features = ["api", "core"] }

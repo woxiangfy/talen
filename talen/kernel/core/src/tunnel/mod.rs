@@ -23,6 +23,12 @@ pub mod host_tunnel;
 pub mod mpsc;
 pub mod ring;
 pub(crate) mod secure_datagram;
+
+// The module stays crate-internal for the product; the datagram criterion
+// bench (compiled as a separate crate of this package) re-uses the session
+// types through this hidden re-export.
+#[doc(hidden)]
+pub use secure_datagram::{SecureDatagramDirection, SecureDatagramSession};
 pub mod stats;
 pub mod tcp;
 pub mod udp;
