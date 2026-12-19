@@ -8,9 +8,9 @@
 | 我们的基线 | 上游 main 快照 `d6a1b6d`（2026-12-05）；版本号仍为 2.7.1（派生自 EasyTier 2.7.1 系列，源码包含 v2.7.1 tag 之后到 `d6a1b6d` 的提交） |
 | 上次检查窗口 | 已连续覆盖 `d6a1b6d..0fbd4e8`：12-10～12-12 补查 12 个 + 12-13～12-15 8 个 + 12-17～12-19 9 个，共 29 个提交 |
 | 检查覆盖到的上游提交 | `0fbd4e8`（2026-12-19，`fix(peers): scope IPv6 subnet broadcast to local CIDR and honor enable_ipv6 (#3007)`）；2026-12-19 评估时上游 `main` 仍为 `0fbd4e8` |
-| 上次检查时间 | 2026-12-19 21:30 +08:00（§3.3 的 9 个提交全部完成评估：5 个移植、2 个核对关项、1 个暂缓、1 个已满足；水位推进至 `0fbd4e8`，见 §3.3 与 §5） |
+| 上次检查时间 | 2026-12-19 21:30 +08:00（§3.3 的 9 个提交全部完成评估：5 个移植、2 个核对关项、1 个暂缓、1 个已满足；水位推进至 `0fbd4e8`，见 §3.3 与 §5。暂缓项 `9c5421a` 已于同日晚间按 P1 门禁专门移植，`730f274`） |
 | **下次起点** | **`0fbd4e8..main` 中 2026-12-19 21:30 之后的新提交**；若上游历史被改写，则按日期重新取 2026-12-16 之后的全部提交并与此表去重 |
-| 实现进度 | 低风险批次 5 项已移植（`0c33b54`）+ 基线测试稳定性修复 `d0dbf98`；开放 PR `#3008`/`#3007`/`#3001` 已按 PR head 移植（`a36dc3e`/`099fadc`/`6e657d1`），其合入版 `a231619`/`0fbd4e8` 已核对（§3.3）；12-17～12-19 批次已移植 5 项（`387ea03`/`0ed7ac2`/`12fc3a4`/`fd1245e`/`91c4c1f`/`32af81b`/`b027c29`）；`9c5421a`（OSPF 双策略合表）已评估暂缓（P1 高风险）；上游安全模式栈已于 `c5d5a30` 整体删除，改走 `require_e2e`（P1–P3） |
+| 实现进度 | 低风险批次 5 项已移植（`0c33b54`）+ 基线测试稳定性修复 `d0dbf98`；开放 PR `#3008`/`#3007`/`#3001` 已按 PR head 移植（`a36dc3e`/`099fadc`/`6e657d1`），其合入版 `a231619`/`0fbd4e8` 已核对（§3.3）；12-17～12-19 批次已全部处置（`387ea03`/`0ed7ac2`/`12fc3a4`/`fd1245e`/`91c4c1f`/`32af81b`/`b027c29`）；`9c5421a`（OSPF 双策略合表）已按 P1 门禁移植（`730f274`）；上游安全模式栈已于 `c5d5a30` 整体删除，改走 `require_e2e`（P1–P3） |
 
 > 本文档只记录「上游改了什么、我们是否能用、用到哪一步」，不替代 `docs/upstream-residue.md`
 > （残留清理清单）和 `docs/secure-mode-migration.md`（安全模式迁移方案）。
@@ -154,7 +154,7 @@
   - 2026-12-10～12-12：12 个（2026-12-16 补查，见 §2.1、§3.1）
   - 2026-12-13～12-15：8 个（首轮跟踪，见 §3）
 - 水位（已评估的最后一个提交）：`0fbd4e8`（2026-12-19）。§3.3 的 9 个提交已于 2026-12-19 完成评估：
-  5 个移植、2 个核对关项、1 个暂缓（`9c5421a`）、1 个已满足（`2134a45` 产品路径，仍按内核 CLI 形态移植）；
+  5 个移植、2 个核对关项、1 个暂缓（`9c5421a`，同日已按 P1 门禁移植 `730f274`）、1 个已满足（`2134a45` 产品路径，仍按内核 CLI 形态移植）；
   覆盖区间更新为 `d6a1b6d..0fbd4e8` 共 29 个提交。
 
 ### 2.1 历史缺口补查（2026-12-16）
@@ -254,7 +254,7 @@
 | 12-18 | `8651be7` | perf(core): use two shards for small maps on low-core hosts (#2985) | 已移植（P2） | `foundation/mod.rs` 的 `small_map_shard_amount`：1–2 核 2 分片、更大 8、未知 4（旧实现 `×4→pow2→min8`）。本地同源。**已移植**（`0ed7ac2`）。验证：`cargo test -p talen-core --lib` 1036 passed / 1 ignored。 |
 | 12-18 | `ebfaa34` | fix(dns): concatenate multi-string TXT chunks and expose resolve_txt_all (#2977) | 已移植（P2） | TXT RDATA 多段（≤255B）按序拼接：`concat_txt_chunks` + `resolve_txt_all`/`lookup_txt_all`；本地 `common/dns.rs` 同源（RESOLVER 为 `Arc<Resolver<GenericConnector<TokioRuntimeProvider>>>`，泛型直接适配）。**已移植**（`91c4c1f`）。验证：`txt_chunks_are_concatenated_in_order` 通过；magic-dns 既有失败与本改动无关（见 §5 基线对照）。 |
 | 12-18 | `614150a` | perf(rpc): reduce preallocated internal ring capacity (#2981) | 已移植（P2） | peer RPC 三条 duplex ring 容量从 `RING_TUNNEL_CAP` 收到 32：`create_ring_tunnel_pair_with_capacity` + `create_rpc_tunnel_pair`，写满时背压等待。本地 `ring.rs`/rpc 三文件同源；父 PR `#2986` 仍开放，本提交独立成立。**已移植**（`32af81b`）。验证：新增 `bidirectional_rpc_drains_concurrent_bursts`（256 并发过 32 容量 ring）通过；`rpc_tunnel_stuck_test` 等既有 RPC 用例通过。 |
-| 12-19 | `9c5421a` | perf(ospf): share route indexes across next-hop policies (#2989) | 需适配（P1，暂缓不跟） | 单表承载双策略（`least_cost_next_hops` + `build_from_snapshot` 内两次生成、`list_routes` 去 `route_table_with_cost` 参数），删除整张重复路由表。本地 `peer_ospf_route.rs` 结构与其父形态一致（`route_table_with_cost` / policy 参数均在），但该文件是 P1 高风险路径：本仓有 `IndexMap` 快照改造与 `d0dbf98` 同步行移尾不变量，且 foreign network 复用同一实现。收益为内存减半与少一次全表维护，非缺陷修复。**暂缓**：待专门一轮按 §1.3 P1 门禁（高并发 stress ≥30 轮 + 本地差异审计）单独移植，本轮不硬移。 |
+| 12-19 | `9c5421a` | perf(ospf): share route indexes across next-hop policies (#2989) | 已移植（P1） | 单表承载双策略：`OspfRouteTable` 新增 `least_cost_next_hops` + `get_next_hop_with_policy`/`current_next_hop`，`build_from_snapshot` 去 `policy` 参数并改为 least-hop → 为可达 peer 先填 `peer_infos` → least-cost → 推进 `next_hop_map_version`（保证 reader 不会在新 least-cost 下一跳可见前缺少中继元数据，KCP permission 检查可用）；`list_routes` 去 `route_table_with_cost` 参数；删除 `PeerRouteServiceImpl.route_table_with_cost` 整张副表（内存减半、少一次全表维护）。三方比对：触达的 7 个函数/结构体/全部调用点本仓与上游父提交逐字节一致，无本地适配点（`refresh_credential_trusts_and_disconnect` 为黑名单路径不涉及）。**已移植**（`730f274`，diff 统计与上游完全一致 +116/-63）：新增 `both_policies_track_suppression_and_topology_changes`（分叉路径、抑制与拓扑恢复），改 `repeated_avoid_relay_penalties_preserve_routes_and_latency`/`builds_next_hop_and_proxy_lookup_from_snapshot` 为单表双策略断言。验证见 §5（--lib 1038 passed；peers::route 256 并发 30 轮全过；fmt/clippy/release 零新增）。 |
 | 12-19 | `2134a45` | fix(easytier): include smoltcp, icmp-proxy, and magic-dns in runtime proxy_enabled (#3006) | 已移植（P2，低优先） | 产品路径已满足（`compact_runtime_core_host_config` 已按 smoltcp 置位），仅非 compact 内核 CLI 自定义 feature 组合受影响。**已移植**（`12fc3a4`）：`runtime_core_host_config` 扩 proxy_enabled feature 集合 + 单测。 |
 | 12-19 | `0fbd4e8` | fix(peers): scope IPv6 subnet broadcast to local CIDR and honor enable_ipv6 (#3007) | 已移植（合入版有增量，已补齐） | 即 §3.2 `#3007`，本地 `099fadc` 按 PR head 移植。合入版 `0fbd4e8` 与 PR head `6d75ec1` 差异：**合入版去掉了 `get_msg_dst_peer_ipv6` 的 `enable_ipv6` guard**（本仓保留 guard，为文档化的本地超集，`ipv6_routing_respects_enable_ipv6_flag` 测试在）；**合入版新增 2 处测试**（`nic_filter_routes_remote_ipv6_subnet_last_address_as_unicast`、广播表 /126 与 /128 末地址两例）。**已补齐**（`387ea03`）。验证：相关 6 项测试全过。 |
 
@@ -278,9 +278,9 @@
 3. **12-10～12-12 补查项**：`5c6fc28`（KCP/SOCKS5 修复）按内核 P2 排期；`454979c` / `92523c8` /
    `0d77b45` 是功能新增、`5bcac06` 是依赖刷新，按需求再排；`0897615` / 其它 web、go 提交不适用，
    `176eca1` 已满足。
-4. **12-17～12-19 新合入 9 个（§3.3，2026-12-19 已评估完毕，水位推进至 `0fbd4e8`）**：`a231619` 与 PR head
+4. **12-17～12-19 新合入 9 个（§3.3，2026-12-19 已全部处置完毕，水位推进至 `0fbd4e8`）**：`a231619` 与 PR head
    无增量关项；`0fbd4e8` 的测试增量已补齐（`387ea03`）；`5f91dbd`/`8651be7`/`ebfaa34`/`614150a`/`e4099d3`/
-   `2134a45` 已移植；`9c5421a`（OSPF 双策略合表）**暂缓**，待专门一轮按 §1.3 P1 门禁移植。
+   `2134a45` 已移植；`9c5421a`（OSPF 双策略合表）已按 P1 门禁专门一轮移植（`730f274`）。
 
 ---
 
@@ -378,3 +378,18 @@
   环境既有问题，stash 对照确认；`test_magic_dns_update_replaces_records_for_same_client` 并发下偶发、单跑通过）；
   quic 12 项全过；`cargo check --tests`（core/native）、`cargo fmt --check`、clippy 无新增、
   `cargo build --release -p talen` 零警告。水位推进至 `0fbd4e8`，覆盖 `d6a1b6d..0fbd4e8` 共 29 个提交。
+- **2026-12-19（`9c5421a` OSPF 双策略合表专门移植，P1）**：此前暂缓的 `9c5421a` 按专门一轮执行。
+  Stage 2 三方比对结论良好：触达的 7 个函数（`get_next_hop`/`get_topology_next_hop`/`clean_expired_route_info`/
+  `gen_next_hop_map_with_least_hop`/`gen_next_hop_map_with_least_cost`/`build_from_snapshot`/`list_routes`）、
+  `OspfRouteTable` 结构体与 `PeerRouteServiceImpl` 相关调用点，本仓与上游父提交**逐字节一致**；§1.1 差异台账逐项过：
+  无有序容器依赖（双 next-hop 表均为 DashMap，`snapshot.peer_infos` 为 Vec）、无 proto/feature/安全模式路径
+  （`refresh_credential_trusts_and_disconnect` 为黑名单栈、本提交仅删其下方一行副表清理），本仓已删的
+  `get_peer_identity` 与提交无关。无需本地适配，diff 统计与上游完全一致（+116/-63）。
+  实施要点：单表新增 `least_cost_next_hops`；`build_from_snapshot` 顺序改为 least-hop 重建 → 为可达 peer
+  先填 `peer_infos`（含抑制过滤）→ least-cost 重建 → 统一推进版本（上游第二个 fix 部分：保证
+  least-cost 新下一跳可见前中继元数据已可查）；`update_route_table` 由两次全表构建并成一次。
+  验证：`cargo test -p talen-core --lib` **1038 passed / 0 failed / 1 ignored**（含新增
+  `both_policies_track_suppression_and_topology_changes`）；`peers::route::` 全组 256 并发循环 **30 轮全过**；
+  `cargo check -p talen-core --tests`、`cargo fmt --all -- --check`、clippy（`-D correctness -D suspicious`）
+  零错误（`instance/tests.rs` 的 unused import 为既有）、`cargo build --release -p talen` 零警告。
+  代码提交 `730f274`，文档提交随后分开。
