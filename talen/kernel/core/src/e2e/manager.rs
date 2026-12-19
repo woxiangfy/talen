@@ -19,13 +19,17 @@ use std::{
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use rand::Rng as _;
+use tokio::sync::Notify as TokioNotify;
 use zeroize::Zeroize as _;
 
 use crate::{
     config::{E2eAlgorithm, E2eConfig, PeerId},
+    packet::ZCPacket,
     proto::peer_rpc::{E2eNegotiateRequest, E2eNegotiateResponse},
     tunnel::secure_datagram::{SecureDatagramDirection, SecureDatagramSession},
 };
+
+use super::wire::{self, E2eInnerMeta, E2eOpenError};
 
 use super::crypto::{
     EPHEMERAL_PUBLIC_LEN, EphemeralKeypair, FullTranscript, NONCE_LEN, PROOF_LEN,
@@ -57,6 +61,12 @@ pub trait E2eSessionHost: Send + Sync {
     fn network_name(&self) -> String;
     fn network_secret(&self) -> Option<String>;
     fn e2e_config(&self) -> E2eConfig;
+
+    /// Whether the peer is connected over a trusted in-process attached ring.
+    /// Attached peers are exempt from E2E enforcement on both sides.
+    fn is_attached_peer(&self, _peer_id: PeerId) -> bool {
+        false
+    }
 
     async fn peer_advertisement(&self, peer_id: PeerId) -> E2ePeerAdvertisement;
 
@@ -115,6 +125,24 @@ impl std::fmt::Debug for E2eSession {
 }
 
 impl E2eSession {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(role: E2eRole, root_key: [u8; 32], generation: u32) -> Arc<Self> {
+        let session = SecureDatagramSession::new_e2e(
+            root_key,
+            generation,
+            0,
+            E2eAlgorithm::Aes256Gcm.encryption_algorithm().to_string(),
+        );
+        Arc::new(Self {
+            session_id: [0x5a; SESSION_ID_LEN],
+            generation,
+            role,
+            algorithm: E2eAlgorithm::Aes256Gcm,
+            installed_at: Instant::now(),
+            session,
+        })
+    }
+
     pub fn session_id(&self) -> [u8; SESSION_ID_LEN] {
         self.session_id
     }
@@ -220,7 +248,7 @@ impl PeerE2eState {
         self.runtime.load_full()
     }
 
-    fn update(&self, f: impl FnOnce(&mut PeerE2eRuntime)) {
+    pub(crate) fn update(&self, f: impl FnOnce(&mut PeerE2eRuntime)) {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = (*self.runtime.load_full()).clone();
         f(&mut next);
@@ -258,6 +286,27 @@ impl CachedResponse {
             && self.initiator_required == req.e2e_required
             && self.algorithms == req.supported_algorithms
     }
+}
+
+struct QueuedPacket {
+    packet: ZCPacket,
+    enqueued_at: Instant,
+}
+
+#[derive(Default)]
+struct PendingQueue {
+    packets: VecDeque<QueuedPacket>,
+    bytes: usize,
+}
+
+/// Data-path decision for one outbound packet to a peer.
+pub(crate) enum E2eOutboundMode {
+    /// Seal with the given active session (E2E).
+    Seal(Arc<E2eSession>),
+    /// Peer is allowed to use the legacy network-key path.
+    Legacy,
+    /// E2E is required but no active session exists yet.
+    RequireNoSession,
 }
 
 #[derive(Default)]
@@ -331,6 +380,9 @@ pub struct E2eSessionManager {
     rate: StdMutex<RateWindow>,
     negotiation_total: AtomicU64,
     negotiation_failures: AtomicU64,
+    pending_queues: DashMap<PeerId, Arc<StdMutex<PendingQueue>>>,
+    pending_notify: Arc<TokioNotify>,
+    data_dropped: DashMap<&'static str, AtomicU64>,
 }
 
 impl std::fmt::Debug for E2eSessionManager {
@@ -356,6 +408,9 @@ impl E2eSessionManager {
             }),
             negotiation_total: AtomicU64::new(0),
             negotiation_failures: AtomicU64::new(0),
+            pending_queues: DashMap::new(),
+            pending_notify: Arc::new(TokioNotify::new()),
+            data_dropped: DashMap::new(),
         }
     }
 
@@ -409,8 +464,325 @@ impl E2eSessionManager {
             .and_then(|state| state.snapshot().active.clone())
     }
 
+    pub fn previous_session(&self, peer_id: PeerId, now: Instant) -> Option<Arc<E2eSession>> {
+        self.peers
+            .get(&peer_id)
+            .and_then(|state| state.snapshot().previous_session(now))
+    }
+
+    /// Local `[e2e] require` declaration.
+    pub fn local_require(&self) -> bool {
+        self.host.e2e_config().require
+    }
+
+    pub(crate) fn compress_min_payload_bytes(&self) -> usize {
+        self.host.e2e_config().compress_min_payload_bytes
+    }
+
+    /// True when protected traffic to `peer_id` is subject to E2E policy
+    /// (either side declared requirement), including before the per-peer
+    /// state is materialized when the local node declared it.
+    pub(crate) fn requires_protection(&self, peer_id: PeerId) -> bool {
+        if self.host.is_attached_peer(peer_id) {
+            return false;
+        }
+        if self.local_require() {
+            return true;
+        }
+        self.peers
+            .get(&peer_id)
+            .is_some_and(|state| state.snapshot().must_e2e)
+    }
+
+    pub(crate) fn outbound_mode(&self, peer_id: PeerId) -> E2eOutboundMode {
+        // Attached rings are trusted local channels: always legacy encryption,
+        // even when the instance declares require_e2e.
+        if self.host.is_attached_peer(peer_id) {
+            return E2eOutboundMode::Legacy;
+        }
+        let runtime = self.peers.get(&peer_id).map(|state| state.snapshot());
+        if let Some(runtime) = &runtime {
+            // Keep using an installed session even after a hot disable, so
+            // teardown only happens through rekey/expiry and never downgrades.
+            if let Some(active) = runtime.active.clone() {
+                return E2eOutboundMode::Seal(active);
+            }
+            if runtime.must_e2e {
+                return E2eOutboundMode::RequireNoSession;
+            }
+        }
+        if self.local_require() {
+            return E2eOutboundMode::RequireNoSession;
+        }
+        E2eOutboundMode::Legacy
+    }
+
+    /// True when the peer is known to be unable to negotiate E2E while it is
+    /// still required locally (fail-closed: never queue or fall back).
+    pub(crate) fn known_e2e_unsupported(&self, peer_id: PeerId) -> bool {
+        self.peers.get(&peer_id).is_some_and(|state| {
+            let runtime = state.snapshot();
+            runtime.active.is_none() && runtime.must_e2e && !runtime.remote_supports_e2e
+        })
+    }
+
+    /// Attempts to open an inbound packet carrying the E2E suffix magic.
+    /// Active is tried first, then Previous while within the rekey grace
+    /// window. Failures never fall back to legacy or invalidate a session.
+    pub(crate) fn open_inbound(
+        &self,
+        from_peer_id: PeerId,
+        packet: &mut ZCPacket,
+    ) -> Result<E2eInnerMeta, E2eOpenError> {
+        let Some(state) = self.peers.get(&from_peer_id).map(|state| state.clone()) else {
+            return Err(E2eOpenError::NoSession);
+        };
+        let runtime = state.snapshot();
+        let now = Instant::now();
+        let active = runtime.active.clone();
+        let previous = runtime.previous_session(now);
+        if active.is_none() && previous.is_none() {
+            return Err(E2eOpenError::NoSession);
+        }
+        if !wire::has_e2e_suffix_magic(packet) {
+            return Err(E2eOpenError::Format);
+        }
+        if !packet
+            .peer_manager_header()
+            .is_some_and(|header| header.is_encrypted())
+        {
+            return Err(E2eOpenError::Format);
+        }
+        wire::strip_suffix_magic(packet);
+        // AES-GCM may mutate the buffer before reporting an auth failure;
+        // keep the ciphertext for the Previous retry when both exist.
+        let backup = (active.is_some() && previous.is_some()).then(|| packet.payload().to_vec());
+        let mut last_error = E2eOpenError::AuthFail;
+        if let Some(active) = active {
+            match wire::try_open_with_session(&active, packet) {
+                Ok(meta) => return Ok(meta),
+                Err(
+                    error @ (E2eOpenError::Mismatch
+                    | E2eOpenError::Generation
+                    | E2eOpenError::Format),
+                ) => return Err(error),
+                Err(error) => {
+                    last_error = error;
+                    if let Some(backup) = &backup {
+                        packet.mut_payload().copy_from_slice(backup);
+                    }
+                }
+            }
+        }
+        if let Some(previous) = previous {
+            match wire::try_open_with_session(&previous, packet) {
+                Ok(meta) => return Ok(meta),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+
+    fn record_data_dropped(&self, reason: &'static str) {
+        let entry = self
+            .data_dropped
+            .entry(reason)
+            .or_insert_with(|| AtomicU64::new(0));
+        entry.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_data_dropped(&self, reason: &'static str) {
+        self.record_data_dropped(reason);
+    }
+
+    pub fn data_dropped_count(&self, reason: &str) -> u64 {
+        self.data_dropped
+            .get(reason)
+            .map(|entry| entry.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    pub fn data_dropped_total(&self) -> u64 {
+        self.data_dropped
+            .iter()
+            .map(|entry| entry.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub fn pending_notify(&self) -> Arc<TokioNotify> {
+        self.pending_notify.clone()
+    }
+
+    pub fn pending_depth(&self, peer_id: PeerId) -> usize {
+        self.pending_queues
+            .get(&peer_id)
+            .map(|queue| {
+                queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .packets
+                    .len()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Buffers a first protected Data packet while the peer is negotiating.
+    /// Returns the drop reason when the packet cannot be buffered.
+    pub(crate) fn enqueue_pending(
+        &self,
+        peer_id: PeerId,
+        packet: ZCPacket,
+    ) -> Result<(), &'static str> {
+        let config = self.host.e2e_config();
+        if config.pending_queue_max_packets == 0 || config.pending_queue_max_bytes == 0 {
+            return Err("no_session");
+        }
+        let queue = self
+            .pending_queues
+            .entry(peer_id)
+            .or_insert_with(|| Arc::new(StdMutex::new(PendingQueue::default())))
+            .clone();
+        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let ttl = Duration::from_millis(config.pending_queue_ttl_ms);
+        let mut expired = 0u64;
+        while let Some(front) = queue.packets.front() {
+            if now.saturating_duration_since(front.enqueued_at) < ttl {
+                break;
+            }
+            if let Some(expired_packet) = queue.packets.pop_front() {
+                queue.bytes = queue.bytes.saturating_sub(expired_packet.packet.buf_len());
+                expired += 1;
+            }
+        }
+        for _ in 0..expired {
+            self.record_data_dropped("queue_expired");
+        }
+        let packet_len = packet.buf_len();
+        if queue.packets.len() >= config.pending_queue_max_packets
+            || queue.bytes.saturating_add(packet_len) > config.pending_queue_max_bytes
+        {
+            return Err("queue_overflow");
+        }
+        queue.bytes = queue.bytes.saturating_add(packet_len);
+        queue.packets.push_back(QueuedPacket {
+            packet,
+            enqueued_at: now,
+        });
+        drop(queue);
+        self.pending_notify.notify_waiters();
+        Ok(())
+    }
+
+    /// Drains buffered packets for peers whose Active session is installed.
+    pub(crate) fn take_ready_pending(&self) -> Vec<(PeerId, Vec<ZCPacket>)> {
+        let peer_ids: Vec<PeerId> = self
+            .pending_queues
+            .iter()
+            .map(|entry| *entry.key())
+            .collect();
+        let mut ready = Vec::new();
+        let ttl = Duration::from_millis(self.host.e2e_config().pending_queue_ttl_ms);
+        let now = Instant::now();
+        for peer_id in peer_ids {
+            let has_active = self
+                .peers
+                .get(&peer_id)
+                .is_some_and(|state| state.snapshot().active.is_some());
+            let Some(queue_ref) = self.pending_queues.get(&peer_id).map(|e| e.clone()) else {
+                continue;
+            };
+            let mut queue = queue_ref.lock().unwrap_or_else(|e| e.into_inner());
+            let mut expired = 0u64;
+            while let Some(front) = queue.packets.front() {
+                if now.saturating_duration_since(front.enqueued_at) < ttl {
+                    break;
+                }
+                if let Some(expired_packet) = queue.packets.pop_front() {
+                    queue.bytes = queue.bytes.saturating_sub(expired_packet.packet.buf_len());
+                    expired += 1;
+                }
+            }
+            for _ in 0..expired {
+                self.record_data_dropped("queue_expired");
+            }
+            if !has_active {
+                continue;
+            }
+            let packets: Vec<ZCPacket> = queue
+                .packets
+                .drain(..)
+                .map(|queued| queued.packet)
+                .collect();
+            queue.bytes = 0;
+            drop(queue);
+            if !packets.is_empty() {
+                ready.push((peer_id, packets));
+            }
+        }
+        ready
+    }
+
+    /// Test helper: installs a pre-shared session with fixed key material.
+    #[cfg(test)]
+    pub(crate) fn install_test_session(
+        &self,
+        peer_id: PeerId,
+        role: E2eRole,
+        root_key: [u8; 32],
+        generation: u32,
+        must_e2e: bool,
+    ) -> Arc<E2eSession> {
+        let session = E2eSession::new_for_test(role, root_key, generation);
+        let state = self.peer_state(peer_id);
+        let installed = session.clone();
+        state.update(|runtime| {
+            runtime.local_required = must_e2e;
+            runtime.remote_required = must_e2e;
+            runtime.remote_supports_e2e = true;
+            runtime.active = Some(installed);
+            runtime.negotiating = false;
+        });
+        session
+    }
+
+    /// Test helper: replaces Active with a new generation, moving the old
+    /// session into Previous with the given grace duration.
+    #[cfg(test)]
+    pub(crate) fn rotate_test_session(
+        &self,
+        peer_id: PeerId,
+        role: E2eRole,
+        root_key: [u8; 32],
+        generation: u32,
+        must_e2e: bool,
+        grace: Duration,
+    ) -> Arc<E2eSession> {
+        let session = E2eSession::new_for_test(role, root_key, generation);
+        let state = self.peer_state(peer_id);
+        let installed = session.clone();
+        let expires_at = Instant::now() + grace;
+        state.update(|runtime| {
+            runtime.local_required = must_e2e;
+            runtime.remote_required = must_e2e;
+            runtime.remote_supports_e2e = true;
+            runtime.previous = runtime.active.take();
+            runtime.previous_expires_at = runtime.previous.as_ref().map(|_| expires_at);
+            runtime.active = Some(installed);
+            runtime.negotiating = false;
+        });
+        session
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_negotiating(&self, peer_id: PeerId, negotiating: bool) {
+        let state = self.peer_state(peer_id);
+        state.update(|runtime| runtime.negotiating = negotiating);
+    }
+
     pub fn remove_peer(&self, peer_id: PeerId) {
         self.peers.remove(&peer_id);
+        self.pending_queues.remove(&peer_id);
         if let Ok(mut controls) = self.controls.lock() {
             controls.remove(&peer_id);
         }
@@ -438,7 +810,7 @@ impl E2eSessionManager {
     /// Synchronizes one peer from the host advertisement and drives a
     /// negotiation when required (or when an active session needs rekey).
     pub async fn sync_peer(&self, peer_id: PeerId) {
-        if peer_id == self.host.my_peer_id() {
+        if peer_id == self.host.my_peer_id() || self.host.is_attached_peer(peer_id) {
             return;
         }
         let config = self.host.e2e_config();
@@ -517,6 +889,9 @@ impl E2eSessionManager {
     ) -> Result<(), E2eNegotiateError> {
         if peer_id == self.host.my_peer_id() {
             return Err(E2eNegotiateError::InvalidRequest("self peer"));
+        }
+        if self.host.is_attached_peer(peer_id) {
+            return Ok(());
         }
         let config = self.host.e2e_config();
         let my_peer_id = self.host.my_peer_id();
@@ -802,6 +1177,7 @@ impl E2eSessionManager {
         state.update(|runtime| {
             runtime.local_required = config.require;
         });
+        self.pending_notify.notify_waiters();
         Ok(())
     }
 
@@ -829,6 +1205,9 @@ impl E2eSessionManager {
         let my_peer_id = self.host.my_peer_id();
         if initiator_peer_id == my_peer_id {
             return Err(E2eNegotiateError::InvalidRequest("self peer"));
+        }
+        if self.host.is_attached_peer(initiator_peer_id) {
+            return Err(E2eNegotiateError::PeerUnsupported);
         }
         let auth_key = self.auth_key()?;
         let network_name = self.host.network_name();
@@ -905,11 +1284,7 @@ impl E2eSessionManager {
         }
 
         // 4) Generation / session-id constraints against installed state.
-        let state = self
-            .peers
-            .entry(initiator_peer_id)
-            .or_insert_with(|| Arc::new(PeerE2eState::new(initiator_peer_id)))
-            .clone();
+        let state = self.peer_state(initiator_peer_id);
         let snapshot = state.snapshot();
         let expected_generation = snapshot
             .active
@@ -1013,6 +1388,8 @@ impl E2eSessionManager {
             control.response_cache.pop_front();
         }
         self.negotiation_total.fetch_add(1, Ordering::Relaxed);
+        drop(controls);
+        self.pending_notify.notify_waiters();
         Ok(response)
     }
 

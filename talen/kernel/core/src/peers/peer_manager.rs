@@ -79,7 +79,11 @@ use super::{
     },
     util::shrink_dashmap,
 };
-use crate::e2e::{E2ePeerAdvertisement, E2eSessionHost, E2eSessionManager, E2eSessionRpcHandler};
+use crate::e2e::{
+    E2ePeerAdvertisement, E2eSessionHost, E2eSessionManager, E2eSessionRpcHandler,
+    manager::E2eOutboundMode,
+    wire::{self as e2e_wire, has_e2e_suffix_magic},
+};
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
 use crate::proto::peer_rpc::{
     E2eNegotiateRequest, E2eNegotiateResponse, E2eSessionRpc as _, E2eSessionRpcClientFactory,
@@ -120,6 +124,7 @@ struct RpcTransport {
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
 
     encryptor: Arc<dyn Encryptor>,
+    network_encryption_enabled: bool,
 }
 
 impl RpcTransport {
@@ -127,6 +132,7 @@ impl RpcTransport {
         my_peer_id: PeerId,
         peers: Weak<PeerMap>,
         encryptor: Arc<dyn Encryptor>,
+        network_encryption_enabled: bool,
     ) -> Arc<Self> {
         let (peer_rpc_tspt_sender, peer_rpc_tspt_recv) = mpsc::unbounded_channel();
         Arc::new(Self {
@@ -135,6 +141,7 @@ impl RpcTransport {
             packet_recv: Mutex::new(peer_rpc_tspt_recv),
             peer_rpc_tspt_sender,
             encryptor,
+            network_encryption_enabled,
         })
     }
 
@@ -161,7 +168,7 @@ impl PeerRpcManagerTransport for RpcTransport {
             .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
             // if dst is directly connected, it's must not public server
             .unwrap_or(!peers.has_peer(dst_peer_id));
-        if is_dst_peer_public_server {
+        if is_dst_peer_public_server || !self.network_encryption_enabled {
             // E2E negotiation must never travel in plaintext: its proofs would
             // otherwise expose an offline dictionary oracle for network_secret.
             let mut requires_encryption = false;
@@ -197,7 +204,7 @@ impl PeerRpcManagerTransport for RpcTransport {
             .as_ref()
             .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
             .unwrap_or(!peers.has_peer(dst_peer_id));
-        !is_dst_peer_public_server
+        self.network_encryption_enabled && !is_dst_peer_public_server
     }
 
     async fn recv(&self) -> anyhow::Result<ZCPacket> {
@@ -234,8 +241,17 @@ impl E2eSessionHost for PeerManagerE2eHost {
         self.context.e2e_config()
     }
 
+    fn is_attached_peer(&self, peer_id: PeerId) -> bool {
+        self.peers
+            .upgrade()
+            .is_some_and(|peers| peers.has_direct_attached_peer(peer_id))
+    }
+
     async fn peer_advertisement(&self, peer_id: PeerId) -> E2ePeerAdvertisement {
         let mut advertisement = E2ePeerAdvertisement::default();
+        if self.is_attached_peer(peer_id) {
+            return advertisement;
+        }
         let Some(peers) = self.peers.upgrade() else {
             return advertisement;
         };
@@ -283,8 +299,10 @@ impl E2eSessionHost for PeerManagerE2eHost {
             .scoped_client::<E2eSessionRpcClientFactory<
                 crate::proto::rpc_types::controller::BaseController,
             >>(self.my_peer_id, peer_id, self.network_name());
-        let mut controller = crate::proto::rpc_types::controller::BaseController::default();
-        controller.timeout_ms = 3_000;
+        let controller = crate::proto::rpc_types::controller::BaseController {
+            timeout_ms: 3_000,
+            ..Default::default()
+        };
         stub.negotiate(controller, request)
             .await
             .map_err(|error| error.to_string())
@@ -1075,7 +1093,12 @@ impl PeerManagerCore {
             my_peer_id,
         ));
 
-        let rpc_tspt = RpcTransport::new(my_peer_id, Arc::downgrade(&peers), encryptor.clone());
+        let rpc_tspt = RpcTransport::new(
+            my_peer_id,
+            Arc::downgrade(&peers),
+            encryptor.clone(),
+            context.flags().enable_encryption,
+        );
         let peer_rpc_mgr = Arc::new(super::peer_rpc::PeerRpcManager::new_with_stats_manager(
             rpc_tspt.clone(),
             stats_manager.clone(),
@@ -1214,6 +1237,7 @@ impl PeerManagerCore {
             relay_peer_map.clone(),
             nic_packet_process_pipeline.clone(),
             encryptor.clone(),
+            e2e.clone(),
             data_compress_algo,
             exit_nodes.clone(),
             recent_traffic.clone(),
@@ -1257,6 +1281,7 @@ impl PeerManagerCore {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn e2e_session_manager(&self) -> Arc<E2eSessionManager> {
         self.e2e.clone()
     }
@@ -1965,6 +1990,7 @@ impl PeerManagerCore {
             self.relay_peer_map.clone(),
             self.foreign_network_manager.clone(),
             self.encryptor.clone(),
+            self.e2e.clone(),
             self.data_compress_algo,
             self.acl_filter.clone(),
             self.context.clone(),
@@ -2039,6 +2065,45 @@ impl PeerManagerCore {
                         manager.sync_all().await;
                         running.store(false, std::sync::atomic::Ordering::Release);
                     });
+                }
+            }
+        });
+
+        let manager = self.e2e.clone();
+        let notify = manager.pending_notify();
+        let peers = self.peers.clone();
+        let foreign_client = self.foreign_network_client.clone();
+        let relay_peer_map = self.relay_peer_map.clone();
+        let traffic_metrics = self.traffic_metrics.clone();
+        let encryptor = self.encryptor.clone();
+        self.tasks.lock().await.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                }
+                for (peer_id, packets) in manager.take_ready_pending() {
+                    for packet in packets {
+                        if let Err(error) = send_msg_internal(
+                            peers.as_ref(),
+                            &foreign_client,
+                            &relay_peer_map,
+                            Some(&traffic_metrics),
+                            Some(&encryptor),
+                            Some(&manager),
+                            packet,
+                            peer_id,
+                            false,
+                        )
+                        .await
+                        {
+                            tracing::debug!(
+                                ?peer_id,
+                                %error,
+                                "failed to flush buffered e2e packet"
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -2551,18 +2616,141 @@ impl PeerMaintenanceTasks {
     }
 }
 
-pub(crate) async fn try_compress_and_encrypt(
+pub(crate) async fn try_compress_payload(
     compress_algo: CompressorAlgo,
-    encryptor: &Arc<dyn Encryptor + 'static>,
+    min_payload_bytes: usize,
     msg: &mut ZCPacket,
 ) -> Result<(), Error> {
+    if msg
+        .peer_manager_header()
+        .is_some_and(|header| header.is_encrypted())
+        || has_e2e_suffix_magic(msg)
+    {
+        // Already sealed/encrypted control or relay packet: never compress
+        // ciphertext.
+        return Ok(());
+    }
+    if min_payload_bytes > 0 && msg.payload_len() < min_payload_bytes {
+        return Ok(());
+    }
     let compressor = DefaultCompressor {};
     compressor
         .compress(msg, compress_algo)
         .await
         .with_context(|| "compress failed")?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) async fn try_compress_and_encrypt(
+    compress_algo: CompressorAlgo,
+    encryptor: &Arc<dyn Encryptor + 'static>,
+    msg: &mut ZCPacket,
+) -> Result<(), Error> {
+    if msg
+        .peer_manager_header()
+        .is_some_and(|header| header.is_encrypted())
+        || has_e2e_suffix_magic(msg)
+    {
+        // Never compress or double-encrypt an already E2E-sealed packet.
+        return Ok(());
+    }
+    try_compress_payload(compress_algo, 0, msg).await?;
     encryptor.encrypt(msg).with_context(|| "encrypt failed")?;
     Ok(())
+}
+
+fn legacy_encrypt_packet(encryptor: Option<&Arc<dyn Encryptor>>, msg: &mut ZCPacket) -> bool {
+    let Some(encryptor) = encryptor else {
+        return true;
+    };
+    if msg
+        .peer_manager_header()
+        .is_some_and(|header| header.is_encrypted())
+        || has_e2e_suffix_magic(msg)
+    {
+        return true;
+    }
+    match encryptor.encrypt(msg) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "legacy packet encryption failed");
+            false
+        }
+    }
+}
+
+/// Applies the unified outbound sealing policy for one destination copy.
+/// Returns `None` when the packet was deliberately dropped or buffered.
+fn prepare_outbound_packet(
+    mut msg: ZCPacket,
+    dst_peer_id: PeerId,
+    encryptor: Option<&Arc<dyn Encryptor>>,
+    e2e: Option<&E2eSessionManager>,
+) -> Option<ZCPacket> {
+    let Some(e2e) = e2e else {
+        return legacy_encrypt_packet(encryptor, &mut msg).then_some(msg);
+    };
+    let Some(hdr) = msg.peer_manager_header() else {
+        return Some(msg);
+    };
+    let packet_type = hdr.packet_type;
+    let from_peer_id = hdr.from_peer_id.get();
+    let already_encrypted = hdr.is_encrypted();
+    let sealed = has_e2e_suffix_magic(&msg);
+    if !e2e_wire::is_protected_type(packet_type) {
+        return Some(msg);
+    }
+    // Relayed traffic (from != self) is never endpoint-policy processed.
+    if from_peer_id != e2e.my_peer_id() {
+        return Some(msg);
+    }
+    if already_encrypted || sealed {
+        return Some(msg);
+    }
+    // Local loopback (from == dst == self) is exempt from E2E policy and
+    // keeps the legacy network-key path.
+    if dst_peer_id == e2e.my_peer_id() {
+        return legacy_encrypt_packet(encryptor, &mut msg).then_some(msg);
+    }
+    match e2e.outbound_mode(dst_peer_id) {
+        E2eOutboundMode::Seal(session) => match e2e_wire::seal_packet(&session, &mut msg) {
+            Ok(()) => Some(msg),
+            Err(error) => {
+                e2e.note_data_dropped(error.reason());
+                tracing::debug!(
+                    dst_peer_id,
+                    reason = error.reason(),
+                    "e2e packet seal failed; dropping"
+                );
+                None
+            }
+        },
+        E2eOutboundMode::Legacy => legacy_encrypt_packet(encryptor, &mut msg).then_some(msg),
+        E2eOutboundMode::RequireNoSession => {
+            if e2e.known_e2e_unsupported(dst_peer_id) {
+                // The peer cannot negotiate E2E while policy requires it:
+                // drop immediately instead of holding a queue that can never
+                // drain.
+                e2e.note_data_dropped("not_ready");
+                tracing::debug!(
+                    dst_peer_id,
+                    "dropping protected packet: peer cannot negotiate e2e"
+                );
+            } else {
+                match e2e.enqueue_pending(dst_peer_id, msg) {
+                    Ok(()) => {
+                        tracing::trace!(dst_peer_id, "buffered e2e first packet");
+                    }
+                    Err(reason) => {
+                        e2e.note_data_dropped(reason);
+                        tracing::debug!(dst_peer_id, reason, "e2e pending queue rejected packet");
+                    }
+                }
+            }
+            None
+        }
+    }
 }
 
 struct PeerOutboundPacketRouterCounters {
@@ -2591,6 +2779,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     relay_peer_map: Arc<RelayPeerMap>,
     nic_packet_process_pipeline: NicPacketPipeline,
     encryptor: Arc<dyn Encryptor>,
+    e2e: Arc<E2eSessionManager>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
     recent_traffic: RecentTrafficTracker,
@@ -2611,6 +2800,7 @@ impl PeerOutboundPacketRouter {
         relay_peer_map: Arc<RelayPeerMap>,
         nic_packet_process_pipeline: NicPacketPipeline,
         encryptor: Arc<dyn Encryptor>,
+        e2e: Arc<E2eSessionManager>,
         data_compress_algo: CompressorAlgo,
         exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
         recent_traffic: RecentTrafficTracker,
@@ -2632,6 +2822,7 @@ impl PeerOutboundPacketRouter {
             relay_peer_map,
             nic_packet_process_pipeline,
             encryptor,
+            e2e,
             data_compress_algo,
             exit_nodes,
             recent_traffic,
@@ -2780,7 +2971,14 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        try_compress_and_encrypt(self.data_compress_algo, &self.encryptor, &mut msg).await?;
+        let min_payload = if self.e2e.requires_protection(dst_peer_id)
+            || self.e2e.active_session(dst_peer_id).is_some()
+        {
+            self.e2e.compress_min_payload_bytes()
+        } else {
+            0
+        };
+        try_compress_payload(self.data_compress_algo, min_payload, &mut msg).await?;
 
         self.counters
             .compress_tx_bytes_after
@@ -2792,6 +2990,8 @@ impl PeerOutboundPacketRouter {
             &self.foreign_network_client,
             &self.relay_peer_map,
             Some(&self.traffic_metrics),
+            Some(&self.encryptor),
+            Some(&self.e2e),
             msg,
             dst_peer_id,
             packet_policy.p2p_only,
@@ -2946,11 +3146,21 @@ impl PeerOutboundPacketRouter {
         let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
         if cur_to_peer_id != 0 {
             self.mark_recent_traffic_with_policy(cur_to_peer_id, packet_policy);
+            let min_payload = if self.e2e.requires_protection(cur_to_peer_id)
+                || self.e2e.active_session(cur_to_peer_id).is_some()
+            {
+                self.e2e.compress_min_payload_bytes()
+            } else {
+                0
+            };
+            try_compress_payload(self.data_compress_algo, min_payload, &mut msg).await?;
             return send_msg_internal(
                 self.peers.as_ref(),
                 &self.foreign_network_client,
                 &self.relay_peer_map,
                 Some(&self.traffic_metrics),
+                Some(&self.encryptor),
+                Some(&self.e2e),
                 msg,
                 cur_to_peer_id,
                 packet_policy.p2p_only,
@@ -2972,7 +3182,14 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        try_compress_and_encrypt(self.data_compress_algo, &self.encryptor, &mut msg).await?;
+        let min_payload = if dst_peers.iter().any(|peer_id| {
+            self.e2e.requires_protection(*peer_id) || self.e2e.active_session(*peer_id).is_some()
+        }) {
+            self.e2e.compress_min_payload_bytes()
+        } else {
+            0
+        };
+        try_compress_payload(self.data_compress_algo, min_payload, &mut msg).await?;
 
         self.counters
             .compress_tx_bytes_after
@@ -3024,6 +3241,8 @@ impl PeerOutboundPacketRouter {
                 &self.foreign_network_client,
                 &self.relay_peer_map,
                 Some(&self.traffic_metrics),
+                Some(&self.encryptor),
+                Some(&self.e2e),
                 msg,
                 *peer_id,
                 packet_policy.p2p_only,
@@ -3118,6 +3337,7 @@ pub(crate) struct PeerPacketRouter {
     relay_peer_map: Arc<RelayPeerMap>,
     foreign_network_manager: Arc<ForeignNetworkManager>,
     encryptor: Arc<dyn Encryptor>,
+    e2e: Arc<E2eSessionManager>,
     compress_algo: CompressorAlgo,
     acl_filter: Arc<AclFilter>,
     context: ArcPeerContext,
@@ -3138,6 +3358,7 @@ impl PeerPacketRouter {
         relay_peer_map: Arc<RelayPeerMap>,
         foreign_network_manager: Arc<ForeignNetworkManager>,
         encryptor: Arc<dyn Encryptor>,
+        e2e: Arc<E2eSessionManager>,
         compress_algo: CompressorAlgo,
         acl_filter: Arc<AclFilter>,
         context: ArcPeerContext,
@@ -3160,6 +3381,7 @@ impl PeerPacketRouter {
             relay_peer_map,
             foreign_network_manager,
             encryptor,
+            e2e,
             compress_algo,
             acl_filter,
             context,
@@ -3284,12 +3506,19 @@ impl PeerPacketRouter {
             if from_peer_id == self.my_peer_id {
                 self.counters.compress_tx_bytes_before.add(buf_len as u64);
 
-                if packet_type == PacketType::Data as u8
-                    || packet_type == PacketType::KcpSrc as u8
-                    || packet_type == PacketType::KcpDst as u8
-                {
-                    let _ = try_compress_and_encrypt(self.compress_algo, &self.encryptor, &mut ret)
-                        .await;
+                if e2e_wire::is_protected_type(packet_type) {
+                    let min_payload = if self.e2e.requires_protection(to_peer_id)
+                        || self.e2e.active_session(to_peer_id).is_some()
+                    {
+                        self.e2e.compress_min_payload_bytes()
+                    } else {
+                        0
+                    };
+                    if let Err(error) =
+                        try_compress_payload(self.compress_algo, min_payload, &mut ret).await
+                    {
+                        tracing::debug!(%error, ?to_peer_id, "compress failed on forwarded packet");
+                    }
                 }
 
                 self.counters
@@ -3325,6 +3554,8 @@ impl PeerPacketRouter {
                 &self.foreign_client,
                 &self.relay_peer_map,
                 tx_metrics,
+                Some(&self.encryptor),
+                Some(&self.e2e),
                 ret,
                 to_peer_id,
                 false,
@@ -3335,17 +3566,49 @@ impl PeerPacketRouter {
             }
         } else {
             for packet in ret.into_batch() {
-                self.handle_local_packet(packet).await;
+                self.handle_local_packet(packet, ingress).await;
             }
         }
     }
 
-    async fn handle_local_packet(&self, mut ret: ZCPacket) {
+    async fn handle_local_packet(&self, mut ret: ZCPacket, ingress: PeerPacketIngress) {
         let buf_len = ret.buf_len();
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
         let from_peer_id = header.from_peer_id.get();
-        if let Err(e) = self.encryptor.decrypt(&mut ret) {
+        let to_peer_id = header.to_peer_id.get();
+        let protected = e2e_wire::is_protected_type(packet_type);
+        // Attached local rings and self-loopback are trusted local channels;
+        // they never carry E2E frames and are exempt from enforcement.
+        let local_exempt = ingress.is_attached()
+            || (from_peer_id == self.my_peer_id && to_peer_id == self.my_peer_id);
+        let has_magic = has_e2e_suffix_magic(&ret);
+        let must_e2e = !local_exempt && self.e2e.requires_protection(from_peer_id);
+        if !local_exempt && protected {
+            if has_magic {
+                // A magic-suffixed protected packet is always handled by the
+                // E2E path: never fall back to the legacy network-key branch,
+                // even when the peer did not declare a requirement.
+                if let Err(error) = self.e2e.open_inbound(from_peer_id, &mut ret) {
+                    self.e2e.note_data_dropped(error.reason());
+                    tracing::debug!(
+                        from_peer_id,
+                        reason = error.reason(),
+                        "e2e packet rejected; dropping"
+                    );
+                    return;
+                }
+            } else if must_e2e {
+                self.e2e.note_data_dropped("format");
+                tracing::debug!(
+                    from_peer_id,
+                    "dropping legacy protected packet while e2e is required"
+                );
+                return;
+            }
+        }
+        let e2e_handled = !local_exempt && protected && has_magic;
+        if !e2e_handled && let Err(e) = self.encryptor.decrypt(&mut ret) {
             tracing::error!(?e, "decrypt failed");
             return;
         }
@@ -3637,15 +3900,21 @@ impl RouteInterface for PeerManagerRouteInterface {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_msg_internal(
     peers: &PeerMap,
     foreign_network_client: &Arc<ForeignNetworkClient>,
     relay_peer_map: &Arc<RelayPeerMap>,
     direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
+    encryptor: Option<&Arc<dyn Encryptor>>,
+    e2e: Option<&E2eSessionManager>,
     msg: ZCPacket,
     dst_peer_id: PeerId,
     p2p_only: bool,
 ) -> Result<(), Error> {
+    let Some(msg) = prepare_outbound_packet(msg, dst_peer_id, encryptor, e2e) else {
+        return Ok(());
+    };
     let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
     let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
@@ -3726,7 +3995,7 @@ mod tests {
     use crate::{
         config::runtime::CoreRuntimeConfig,
         config::{CoreConfig, IpPrefix, NetworkIdentity, NodeConfig, ProxyNetworkConfig},
-        host::packet::{HostPacketSender, host_packet_channel},
+        host::packet::{HostPacketReceiver, HostPacketSender, host_packet_channel},
         peers::context::{PeerContext, PeerEvent},
         peers::route::RouteInterfaceBox,
         proto::common::{PeerFeatureFlag, StunInfo},
@@ -4955,5 +5224,304 @@ mod tests {
 
         assert!(tracker.has(peer_id, Instant::now(), |_| false));
         tracker.mark(peer_id, false, true, |_| false);
+    }
+
+    struct CaptureDataPackets(mpsc::UnboundedSender<Vec<u8>>);
+
+    #[async_trait::async_trait]
+    impl PeerPacketFilter for CaptureDataPackets {
+        async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+            let header = packet.peer_manager_header().unwrap();
+            if header.packet_type == PacketType::Data as u8 {
+                let _ = self.0.send(packet.payload().to_vec());
+                PeerPacketFilterResult::Consumed
+            } else {
+                PeerPacketFilterResult::Pass(packet)
+            }
+        }
+    }
+
+    fn build_e2e_peer_for_test(
+        network_name: &str,
+        require: bool,
+    ) -> (PeerManagerCore, HostPacketReceiver) {
+        let mut runtime = portable_runtime_config(network_name);
+        runtime.network_identity.network_secret = Some("e2e-secret".to_owned());
+        let mut config = PortablePeerManagerConfig::new(runtime);
+        config.snapshot.flags.enable_encryption = true;
+        config.snapshot.flags.encryption_algorithm = "aes-gcm".to_owned();
+        config.snapshot.e2e.require = require;
+        let (nic_tx, nic_rx) = host_packet_channel();
+        let core = PeerManagerCore::new_portable_for_test(config, nic_tx).unwrap();
+        (core, nic_rx)
+    }
+
+    #[tokio::test]
+    async fn e2e_required_peers_negotiate_and_deliver_encrypted_data() {
+        let (a, _a_rx) = build_e2e_peer_for_test("e2e-live", true);
+        let (b, _b_rx) = build_e2e_peer_for_test("e2e-live", true);
+        a.run().await.unwrap();
+        b.run().await.unwrap();
+
+        let (capture_tx, mut capture_rx) = mpsc::unbounded_channel();
+        b.add_packet_process_pipeline(Box::new(CaptureDataPackets(capture_tx)))
+            .await;
+
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (a_conn, b_conn) =
+            tokio::join!(a.add_client_tunnel(client), b.add_tunnel_as_server(server));
+        a_conn.unwrap();
+        b_conn.unwrap();
+
+        let a_id = a.my_peer_id();
+        let b_id = b.my_peer_id();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if a.e2e_session_manager().active_session(b_id).is_some()
+                    && b.e2e_session_manager().active_session(a_id).is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("e2e sessions must be negotiated over the direct tunnel");
+
+        let mut packet = ZCPacket::new_with_payload(b"e2e live data");
+        packet.fill_peer_manager_hdr(a_id, b_id, PacketType::Data as u8);
+        a.send_msg_for_proxy(packet, b_id).await.unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(5), capture_rx.recv())
+            .await
+            .expect("decrypted data must reach the local pipeline")
+            .unwrap();
+        assert_eq!(received, b"e2e live data");
+
+        // A valid network-key-only legacy Data packet must be dropped as soon
+        // as the receiver requires E2E, never handed to the legacy decrypt path.
+        let mut legacy = ZCPacket::new_with_payload(b"legacy leak");
+        legacy.fill_peer_manager_hdr(a_id, b_id, PacketType::Data as u8);
+        a.encryptor.encrypt(&mut legacy).unwrap();
+        assert!(legacy.peer_manager_header().unwrap().is_encrypted());
+        let b_peer = a.peers.get_peer_by_id(b_id).unwrap();
+        let _ = b_peer.try_send_msg(legacy).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), capture_rx.recv())
+                .await
+                .is_err(),
+            "legacy protected packet must not be delivered when e2e is required"
+        );
+        assert!(
+            b.e2e_session_manager().data_dropped_count("format") >= 1,
+            "legacy packet dropped by the e2e gate must be counted"
+        );
+
+        a.clear_resources().await;
+        b.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn prepare_outbound_packet_seals_legacy_queues_and_fails_closed() {
+        let (core, _rx) = build_e2e_peer_for_test("e2e-prepare", true);
+        core.run().await.unwrap();
+        let manager = core.e2e_session_manager();
+        let my_id = core.my_peer_id();
+        let dst = my_id.wrapping_add(1);
+        let key = [0x24u8; 32];
+        let make_packet = |payload: &[u8]| {
+            let mut packet = ZCPacket::new_with_payload(payload);
+            packet.fill_peer_manager_hdr(my_id, dst, PacketType::Data as u8);
+            packet
+        };
+
+        // Local requirement with no session: fail closed, never legacy. The
+        // first packets are buffered in the bounded pending queue while the
+        // background sync drives the negotiation.
+        let buffered = prepare_outbound_packet(
+            make_packet(b"queued first packet"),
+            dst,
+            Some(&core.encryptor),
+            Some(&manager),
+        );
+        assert!(buffered.is_none());
+        assert_eq!(manager.pending_depth(dst), 1);
+        assert_eq!(manager.data_dropped_total(), 0);
+        for index in 0..15usize {
+            let payload = format!("queued filler {index}");
+            assert!(
+                prepare_outbound_packet(
+                    make_packet(payload.as_bytes()),
+                    dst,
+                    Some(&core.encryptor),
+                    Some(&manager),
+                )
+                .is_none()
+            );
+        }
+        assert_eq!(manager.pending_depth(dst), 16);
+        // 17th packet overflows the queue and is counted as dropped.
+        assert!(
+            prepare_outbound_packet(
+                make_packet(b"overflow"),
+                dst,
+                Some(&core.encryptor),
+                Some(&manager),
+            )
+            .is_none()
+        );
+        assert_eq!(manager.data_dropped_count("queue_overflow"), 1);
+        assert_eq!(manager.pending_depth(dst), 16);
+
+        // A peer already known to be unable to negotiate must fail closed
+        // immediately instead of queueing packets that can never drain.
+        let unsupported_dst = dst.wrapping_add(1);
+        let unsupported_state = manager.peer_state(unsupported_dst);
+        unsupported_state.update(|runtime| {
+            runtime.local_required = true;
+            runtime.remote_supports_e2e = false;
+        });
+        assert!(
+            prepare_outbound_packet(
+                make_packet(b"unsupported peer"),
+                unsupported_dst,
+                Some(&core.encryptor),
+                Some(&manager),
+            )
+            .is_none()
+        );
+        assert_eq!(manager.data_dropped_count("not_ready"), 1);
+        assert_eq!(manager.pending_depth(unsupported_dst), 0);
+
+        // With an active session the packet is sealed as E2E, not legacy.
+        manager.install_test_session(dst, crate::e2e::manager::E2eRole::Initiator, key, 1, true);
+        let sealed = prepare_outbound_packet(
+            make_packet(b"sealed payload"),
+            dst,
+            Some(&core.encryptor),
+            Some(&manager),
+        )
+        .expect("packet must be sealed when session is active");
+        assert!(sealed.peer_manager_header().unwrap().is_encrypted());
+        assert!(has_e2e_suffix_magic(&sealed));
+
+        // The peer's responder session opens it with the same plaintext.
+        let (peer_core, _peer_rx) = build_e2e_peer_for_test("e2e-prepare", false);
+        let peer_manager = peer_core.e2e_session_manager();
+        peer_manager.install_test_session(
+            my_id,
+            crate::e2e::manager::E2eRole::Responder,
+            key,
+            1,
+            true,
+        );
+        let mut opened = sealed;
+        peer_manager.open_inbound(my_id, &mut opened).unwrap();
+        assert_eq!(opened.payload(), b"sealed payload");
+
+        // Already sealed input is never double wrapped.
+        let sealed_packet = prepare_outbound_packet(
+            make_packet(b"already"),
+            dst,
+            Some(&core.encryptor),
+            Some(&manager),
+        )
+        .unwrap();
+        let before = sealed_packet.buf_len();
+        let again =
+            prepare_outbound_packet(sealed_packet, dst, Some(&core.encryptor), Some(&manager))
+                .unwrap();
+        assert_eq!(again.buf_len(), before);
+
+        // Relayed packets from other peers are passed through untouched.
+        let mut relayed = ZCPacket::new_with_payload(b"relay");
+        relayed.fill_peer_manager_hdr(my_id.wrapping_add(5), dst, PacketType::Data as u8);
+        let relayed =
+            prepare_outbound_packet(relayed, dst, Some(&core.encryptor), Some(&manager)).unwrap();
+        assert!(!relayed.peer_manager_header().unwrap().is_encrypted());
+        assert!(!has_e2e_suffix_magic(&relayed));
+
+        // Control packet types are never E2E protected.
+        let mut ping = ZCPacket::new_with_payload(b"ping");
+        ping.fill_peer_manager_hdr(my_id, dst, PacketType::Ping as u8);
+        let ping =
+            prepare_outbound_packet(ping, dst, Some(&core.encryptor), Some(&manager)).unwrap();
+        assert!(!ping.peer_manager_header().unwrap().is_encrypted());
+
+        // Loopback from == dst == self stays on the legacy path.
+        let mut loopback = ZCPacket::new_with_payload(b"loop");
+        loopback.fill_peer_manager_hdr(my_id, my_id, PacketType::Data as u8);
+        let loopback =
+            prepare_outbound_packet(loopback, my_id, Some(&core.encryptor), Some(&manager))
+                .unwrap();
+        assert!(loopback.peer_manager_header().unwrap().is_encrypted());
+        assert!(!has_e2e_suffix_magic(&loopback));
+
+        core.clear_resources().await;
+        peer_core.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn attached_ring_is_exempt_from_e2e_even_when_both_require() {
+        let (a, _a_rx) = build_e2e_peer_for_test("e2e-attached", true);
+        let (b, _b_rx) = build_e2e_peer_for_test("e2e-attached", true);
+        a.run().await.unwrap();
+        b.run().await.unwrap();
+        let (capture_tx, mut capture_rx) = mpsc::unbounded_channel();
+        b.add_packet_process_pipeline(Box::new(CaptureDataPackets(capture_tx)))
+            .await;
+
+        let (a_tunnel, b_tunnel) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (a_res, b_res) = tokio::join!(
+            a.add_attached_ring_client_tunnel(a_tunnel),
+            b.add_attached_ring_tunnel_as_server(b_tunnel)
+        );
+        a_res.unwrap();
+        b_res.unwrap();
+
+        let a_id = a.my_peer_id();
+        let b_id = b.my_peer_id();
+        // Let the periodic policy sync run: an attached peer must neither
+        // negotiate nor install an E2E session.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(a.e2e_session_manager().active_session(b_id).is_none());
+        assert!(b.e2e_session_manager().active_session(a_id).is_none());
+        assert_eq!(a.e2e_session_manager().negotiation_total(), 0);
+        assert_eq!(b.e2e_session_manager().negotiation_total(), 0);
+        assert!(!a.e2e_session_manager().requires_protection(b_id));
+        assert!(matches!(
+            a.e2e_session_manager().outbound_mode(b_id),
+            E2eOutboundMode::Legacy
+        ));
+        assert!(a.e2e_session_manager().local_require());
+
+        // Protected-shape data still flows over the legacy encrypted path.
+        let mut packet = ZCPacket::new_with_payload(b"attached data");
+        packet.fill_peer_manager_hdr(a_id, b_id, PacketType::Data as u8);
+        a.send_msg_for_proxy(packet, b_id).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), capture_rx.recv())
+            .await
+            .expect("attached ring data must be delivered")
+            .unwrap();
+        assert_eq!(received, b"attached data");
+
+        a.clear_resources().await;
+        b.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn prepare_outbound_packet_uses_legacy_when_peer_not_required() {
+        let (core, _rx) = build_e2e_peer_for_test("e2e-legacy", false);
+        let manager = core.e2e_session_manager();
+        let my_id = core.my_peer_id();
+        let dst = my_id.wrapping_add(1);
+        let mut packet = ZCPacket::new_with_payload(b"legacy data");
+        packet.fill_peer_manager_hdr(my_id, dst, PacketType::Data as u8);
+        let prepared =
+            prepare_outbound_packet(packet, dst, Some(&core.encryptor), Some(&manager)).unwrap();
+        assert!(prepared.peer_manager_header().unwrap().is_encrypted());
+        assert!(!has_e2e_suffix_magic(&prepared));
+        assert_eq!(prepared.payload().len(), b"legacy data".len() + 28);
     }
 }

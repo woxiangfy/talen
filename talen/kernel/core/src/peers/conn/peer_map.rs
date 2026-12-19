@@ -721,9 +721,10 @@ mod tests {
                     let mut packet = ZCPacket::new_with_payload(b"business data");
                     packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
                     packet.flow_hash = flow_key.map(Into::into);
-                    let result =
-                        send_msg_internal(&peers, &foreign, &relay, None, packet, 2, p2p_only)
-                            .await;
+                    let result = send_msg_internal(
+                        &peers, &foreign, &relay, None, None, None, packet, 2, p2p_only,
+                    )
+                    .await;
                     if !direct && p2p_only {
                         assert!(matches!(result, Err(Error::PeerNoConnectionError(2))));
                         continue;

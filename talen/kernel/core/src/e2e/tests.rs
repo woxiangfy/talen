@@ -16,7 +16,8 @@ use talen_proto::{
 use super::{
     E2ePeerAdvertisement, E2eSessionHost, E2eSessionManager, E2eSessionRpcHandler,
     crypto::{RequestTranscript, compute_proof, derive_auth_key, encode_request_transcript},
-    manager::{E2eNegotiateError, E2eRole},
+    manager::{E2eNegotiateError, E2eOutboundMode, E2eRole},
+    wire::seal_packet,
 };
 use crate::{
     config::{E2eConfig, PeerId},
@@ -30,6 +31,7 @@ struct HostControls {
     drop_rpc: AtomicBool,
     deliver_but_fail_response: AtomicBool,
     can_encrypt: AtomicBool,
+    attached: AtomicBool,
     advertisement: StdMutex<E2ePeerAdvertisement>,
 }
 
@@ -77,6 +79,10 @@ impl TestHost {
     fn last_request(&self) -> Option<E2eNegotiateRequest> {
         self.controls.record_request.lock().unwrap().clone()
     }
+
+    fn set_attached(&self, attached: bool) {
+        self.controls.attached.store(attached, Ordering::Relaxed);
+    }
 }
 
 #[async_trait::async_trait]
@@ -95,6 +101,10 @@ impl E2eSessionHost for TestHost {
 
     fn e2e_config(&self) -> E2eConfig {
         self.config.lock().unwrap().clone()
+    }
+
+    fn is_attached_peer(&self, _peer_id: PeerId) -> bool {
+        self.controls.attached.load(Ordering::Relaxed)
     }
 
     async fn peer_advertisement(&self, _peer_id: PeerId) -> E2ePeerAdvertisement {
@@ -218,6 +228,38 @@ async fn remote_requirement_triggers_negotiation_and_is_learned() {
     assert!(b_state.active.is_some());
     assert!(a_state.remote_required);
     assert!(a_state.local_required == false);
+}
+
+#[tokio::test]
+async fn attached_peer_is_exempt_from_policy_and_negotiation() {
+    let (a, a_host, _b, _b_host) = pair(true, true);
+    a_host.set_attached(true);
+
+    // Attached rings are trusted local channels: never E2E enforced even
+    // when both sides declare require_e2e.
+    assert!(!a.requires_protection(2));
+    assert!(matches!(a.outbound_mode(2), E2eOutboundMode::Legacy));
+    a.sync_peer(2).await;
+    assert!(a.get_peer_state(2).is_none());
+    assert_eq!(a.negotiation_total(), 0);
+
+    // A well-shaped negotiation request from an attached peer is refused
+    // before any proof or key work.
+    let request = E2eNegotiateRequest {
+        initiator_ephemeral_pub: vec![0x11; 32],
+        initiator_nonce: vec![0x22; 16],
+        e2e_required: true,
+        initiator_proof: vec![0x33; 32],
+        session_id: vec![0x44; 16],
+        generation: 1,
+        supported_algorithms: vec!["aes-256-gcm".to_owned()],
+    };
+    assert_eq!(
+        a.handle_negotiate(2, request).unwrap_err(),
+        E2eNegotiateError::PeerUnsupported
+    );
+    assert!(a.active_session(2).is_none());
+    assert_eq!(a.negotiation_total(), 0);
 }
 
 #[tokio::test]
@@ -580,8 +622,10 @@ impl E2eSessionHost for RpcHost {
                 peer_id,
                 "relay-net".to_owned(),
             );
-        let mut ctrl = BaseController::default();
-        ctrl.timeout_ms = 3_000;
+        let ctrl = BaseController {
+            timeout_ms: 3_000,
+            ..Default::default()
+        };
         stub.negotiate(ctrl, request)
             .await
             .map_err(|error| error.to_string())
@@ -714,4 +758,126 @@ async fn negotiation_over_direct_peer_rpc() {
 #[tokio::test]
 async fn negotiation_over_relayed_peer_rpc() {
     run_relayed_rpc_negotiation(true).await;
+}
+
+const DATA_KEY: [u8; 32] = [0x42; 32];
+
+#[tokio::test]
+async fn data_plane_outbound_mode_and_inbound_open_round_trip() {
+    let (a, _a_host, b, _b_host) = pair(true, true);
+    // Declared local requirement and no session yet -> must not fall back.
+    assert!(matches!(
+        a.outbound_mode(2),
+        E2eOutboundMode::RequireNoSession
+    ));
+    assert!(a.requires_protection(2));
+
+    let a_send = a.install_test_session(2, E2eRole::Initiator, DATA_KEY, 1, true);
+    assert!(
+        matches!(a.outbound_mode(2), E2eOutboundMode::Seal(session) if session.generation() == 1)
+    );
+    let mut packet = sample_packet(b"data plane payload");
+    seal_packet(&a_send, &mut packet).unwrap();
+
+    let b_recv = b.install_test_session(1, E2eRole::Responder, DATA_KEY, 1, true);
+    let meta = b.open_inbound(1, &mut packet).unwrap();
+    assert_eq!(meta.from_peer_id, 1);
+    assert_eq!(meta.to_peer_id, 2);
+    assert_eq!(meta.packet_type, PacketType::Data as u8);
+    assert_eq!(meta.session_generation, 1);
+    assert_eq!(packet.payload(), b"data plane payload");
+    let _ = b_recv;
+}
+
+#[tokio::test]
+async fn inbound_tries_previous_session_only_within_grace_and_never_legacy() {
+    let (a, _a_host, b, _b_host) = pair(false, false);
+    let old_key = [0x11; 32];
+    let new_key = [0x22; 32];
+    let a_send = a.install_test_session(2, E2eRole::Initiator, old_key, 1, false);
+    let mut old_packet = sample_packet(b"old generation");
+    seal_packet(&a_send, &mut old_packet).unwrap();
+
+    // Active switches to generation 2 with a new key; generation 1 stays in
+    // Previous while within grace.
+    b.install_test_session(1, E2eRole::Responder, old_key, 1, false);
+    b.rotate_test_session(
+        1,
+        E2eRole::Responder,
+        new_key,
+        2,
+        false,
+        Duration::from_secs(30),
+    );
+    let opened = b.open_inbound(1, &mut old_packet).unwrap();
+    assert_eq!(opened.session_generation, 1);
+    assert_eq!(old_packet.payload(), b"old generation");
+
+    // Past the grace window Previous is no longer usable.
+    let (a2, _a2_host, b2, _b2_host) = pair(false, false);
+    let a2_send = a2.install_test_session(2, E2eRole::Initiator, old_key, 1, false);
+    let mut expired_packet = sample_packet(b"expired previous");
+    seal_packet(&a2_send, &mut expired_packet).unwrap();
+    b2.install_test_session(1, E2eRole::Responder, old_key, 1, false);
+    b2.rotate_test_session(1, E2eRole::Responder, new_key, 2, false, Duration::ZERO);
+    assert!(b2.open_inbound(1, &mut expired_packet).is_err());
+
+    // A magic packet with no session never falls back to the legacy path.
+    let (a3, _a3_host, b3, _b3_host) = pair(false, false);
+    let a3_send = a3.install_test_session(2, E2eRole::Initiator, old_key, 1, false);
+    let mut orphan = sample_packet(b"orphan");
+    seal_packet(&a3_send, &mut orphan).unwrap();
+    assert_eq!(
+        b3.open_inbound(1, &mut orphan).unwrap_err(),
+        super::wire::E2eOpenError::NoSession
+    );
+}
+
+#[tokio::test]
+async fn pending_queue_is_bounded_drained_after_install_and_expires() {
+    let (a, a_host, _b, _b_host) = pair(true, false);
+    {
+        let mut config = a_host.config.lock().unwrap();
+        config.pending_queue_max_packets = 2;
+        config.pending_queue_max_bytes = 4096;
+        config.pending_queue_ttl_ms = 60_000;
+    }
+    a.set_test_negotiating(2, true);
+    assert!(matches!(
+        a.outbound_mode(2),
+        E2eOutboundMode::RequireNoSession
+    ));
+    a.enqueue_pending(2, sample_packet(b"first")).unwrap();
+    a.enqueue_pending(2, sample_packet(b"second")).unwrap();
+    assert_eq!(a.pending_depth(2), 2);
+    assert_eq!(
+        a.enqueue_pending(2, sample_packet(b"third")).unwrap_err(),
+        "queue_overflow"
+    );
+    // No session yet -> nothing can be flushed.
+    assert!(a.take_ready_pending().is_empty());
+    assert_eq!(a.pending_depth(2), 2);
+
+    a.install_test_session(2, E2eRole::Initiator, DATA_KEY, 1, true);
+    let ready = a.take_ready_pending();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].0, 2);
+    assert_eq!(ready[0].1.len(), 2);
+    assert_eq!(ready[0].1[0].payload(), b"first");
+    assert_eq!(ready[0].1[1].payload(), b"second");
+    assert_eq!(a.pending_depth(2), 0);
+
+    // Queue disabled (max_packets = 0) rejects buffering.
+    a_host.config.lock().unwrap().pending_queue_max_packets = 0;
+    a.set_test_negotiating(3, true);
+    a.enqueue_pending(3, sample_packet(b"x")).unwrap_err();
+    a_host.config.lock().unwrap().pending_queue_max_packets = 2;
+    a_host.config.lock().unwrap().pending_queue_ttl_ms = 1;
+    a.set_test_negotiating(3, true);
+    a.enqueue_pending(3, sample_packet(b"expires")).unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    a.install_test_session(3, E2eRole::Initiator, DATA_KEY, 1, true);
+    let ready = a.take_ready_pending();
+    assert!(ready.is_empty());
+    assert_eq!(a.data_dropped_count("queue_expired"), 1);
 }
