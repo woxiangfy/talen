@@ -4574,6 +4574,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nic_filter_routes_remote_ipv6_subnet_last_address_as_unicast() {
+        check_nic_filter_destination_routing([
+            "fd00:1::1".parse().unwrap(),
+            "fd00:1::2".parse().unwrap(),
+            "fd00:2::ffff:ffff:ffff:ffff".parse().unwrap(),
+            "fd00:1::99".parse().unwrap(),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
     async fn foreign_network_stop_waits_for_inflight_admission() {
         let core = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
         let manager = core.foreign_network_manager.clone();
@@ -4728,8 +4739,10 @@ mod tests {
         for (prefix, dst, expected) in [
             (Some(64), "fd00:1::ffff:ffff:ffff:ffff", true),
             (Some(64), "fd00:2::ffff:ffff:ffff:ffff", false),
+            (Some(126), "fd00:1::3", true),
             (Some(127), "fd00:1::1", false),
             (Some(128), "fd00:1::1", false),
+            (Some(128), "fd00:1::2", false),
             (None, "fd00:1::ffff:ffff:ffff:ffff", false),
             (None, "ff02::1", true),
         ] {
