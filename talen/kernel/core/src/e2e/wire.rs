@@ -166,15 +166,18 @@ pub(crate) fn try_open_with_session(
     if !hdr.is_encrypted() {
         return Err(E2eOpenError::Format);
     }
-    if let Err(error) = session.decrypt_inbound(packet) {
-        let reason = error.to_string();
-        return Err(if reason.contains("replay") {
-            E2eOpenError::Replay
-        } else if reason.contains("no tail") {
-            E2eOpenError::Format
-        } else {
-            E2eOpenError::AuthFail
-        });
+    match session.decrypt_inbound(packet) {
+        Ok(()) => {}
+        Err(crate::tunnel::secure_datagram::SecureDatagramDecryptError::Replay) => {
+            return Err(E2eOpenError::Replay);
+        }
+        Err(crate::tunnel::secure_datagram::SecureDatagramDecryptError::NoTail) => {
+            return Err(E2eOpenError::Format);
+        }
+        Err(
+            crate::tunnel::secure_datagram::SecureDatagramDecryptError::Invalidated
+            | crate::tunnel::secure_datagram::SecureDatagramDecryptError::DecryptFailed,
+        ) => return Err(E2eOpenError::AuthFail),
     }
     let payload_len = packet.payload().len();
     if payload_len < E2E_INNER_META_LEN {

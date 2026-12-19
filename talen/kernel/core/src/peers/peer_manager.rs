@@ -1657,6 +1657,7 @@ impl PeerManagerCore {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn get_nic_channel(&self) -> HostPacketSender {
         self.nic_channel.clone()
     }
@@ -2128,7 +2129,6 @@ impl PeerManagerCore {
         self.start_peer_recv().await;
         PeerMaintenanceTasks::new(
             self.peers.clone(),
-            self.relay_peer_map.clone(),
             self.recent_traffic.clone(),
             self.foreign_network_client.clone(),
             self.context.clone(),
@@ -2492,7 +2492,6 @@ impl RecentTrafficTracker {
 
 pub(crate) struct PeerMaintenanceTasks {
     peer_map: Arc<PeerMap>,
-    relay_peer_map: Arc<RelayPeerMap>,
     recent_traffic: RecentTrafficTracker,
     foreign_network_client: Arc<ForeignNetworkClient>,
     context: ArcPeerContext,
@@ -2502,7 +2501,6 @@ pub(crate) struct PeerMaintenanceTasks {
 impl PeerMaintenanceTasks {
     pub fn new(
         peer_map: Arc<PeerMap>,
-        relay_peer_map: Arc<RelayPeerMap>,
         recent_traffic: RecentTrafficTracker,
         foreign_network_client: Arc<ForeignNetworkClient>,
         context: ArcPeerContext,
@@ -2510,7 +2508,6 @@ impl PeerMaintenanceTasks {
     ) -> Self {
         Self {
             peer_map,
-            relay_peer_map,
             recent_traffic,
             foreign_network_client,
             context,

@@ -1375,7 +1375,7 @@ impl ForeignNetworkPacketRouter {
             let is_local_delivery = to_peer_id == my_node_id;
             let is_locally_originated = from_peer_id == my_node_id;
             if is_local_delivery {
-                for mut zc_packet in zc_packet.into_batch() {
+                for zc_packet in zc_packet.into_batch() {
                     let buf_len = zc_packet.buf_len();
                     if !is_locally_originated {
                         traffic_metrics

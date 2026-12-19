@@ -102,7 +102,6 @@ pub struct PeerConn {
     origin: PeerConnectionOrigin,
 
     my_peer_id: PeerId,
-    peer_id_hint: Option<PeerId>,
     context: ArcPeerContext,
 
     #[allow(dead_code)]
@@ -163,7 +162,7 @@ impl PeerConn {
         my_peer_id: PeerId,
         context: ArcPeerContext,
         tunnel: Box<dyn Tunnel>,
-        peer_id_hint: Option<PeerId>,
+        _peer_id_hint: Option<PeerId>,
         origin: PeerConnectionOrigin,
     ) -> Self {
         let flags = context.flags();
@@ -199,7 +198,6 @@ impl PeerConn {
             origin,
 
             my_peer_id,
-            peer_id_hint,
             context,
 
             tunnel: Arc::new(Mutex::new(tunnel_owner)),
@@ -255,10 +253,6 @@ impl PeerConn {
             }
             None => false,
         }
-    }
-
-    pub(crate) fn notify_close(&self) {
-        self.close_event_notifier.notify_close();
     }
 
     /// Clone of the close notifier used to wait for connection shutdown, e.g.

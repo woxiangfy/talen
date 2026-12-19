@@ -95,17 +95,6 @@ pub fn cidr_is_subset(child: &IpCidr, parent: &IpCidr) -> bool {
     }
 }
 
-/// Check if `child` CIDR is a subset of `parent` CIDR (both as string representations).
-pub fn cidr_is_subset_str(child: &str, parent: &str) -> bool {
-    let Ok(child_cidr) = child.parse::<IpCidr>() else {
-        return false;
-    };
-    let Ok(parent_cidr) = parent.parse::<IpCidr>() else {
-        return false;
-    };
-    cidr_is_subset(&child_cidr, &parent_cidr)
-}
-
 #[derive(Debug, Clone)]
 pub struct AtomicVersion(Arc<AtomicU32>);
 

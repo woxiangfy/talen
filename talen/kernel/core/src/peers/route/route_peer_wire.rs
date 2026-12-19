@@ -41,7 +41,6 @@ type Result<T> = std::result::Result<T, WireError>;
 struct WireField<'a> {
     tag: u32,
     wire_type: WireType,
-    encoded: &'a [u8],
     length_delimited: Option<&'a [u8]>,
 }
 
@@ -50,7 +49,6 @@ fn parse_fields(message: &[u8]) -> Result<Vec<WireField<'_>>> {
     let mut fields = Vec::new();
 
     while !input.is_empty() {
-        let start = message.len() - input.len();
         let (tag, wire_type) = decode_key(&mut input)?;
         let length_delimited = if wire_type == WireType::LengthDelimited {
             let len = usize::try_from(decode_varint(&mut input)?)
@@ -65,11 +63,9 @@ fn parse_fields(message: &[u8]) -> Result<Vec<WireField<'_>>> {
             skip_field(wire_type, tag, &mut input, DecodeContext::default())?;
             None
         };
-        let end = message.len() - input.len();
         fields.push(WireField {
             tag,
             wire_type,
-            encoded: &message[start..end],
             length_delimited,
         });
     }

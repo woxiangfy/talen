@@ -26,7 +26,9 @@ use crate::{
     config::{E2eAlgorithm, E2eConfig, PeerId},
     packet::ZCPacket,
     proto::peer_rpc::{E2eNegotiateRequest, E2eNegotiateResponse},
-    tunnel::secure_datagram::{SecureDatagramDirection, SecureDatagramSession},
+    tunnel::secure_datagram::{
+        SecureDatagramDecryptError, SecureDatagramDirection, SecureDatagramSession,
+    },
 };
 
 use super::wire::{self, E2eInnerMeta, E2eOpenError};
@@ -169,7 +171,10 @@ impl E2eSession {
             .encrypt_payload(self.role.send_direction(), packet)
     }
 
-    pub fn decrypt_inbound(&self, packet: &mut crate::packet::ZCPacket) -> anyhow::Result<()> {
+    pub fn decrypt_inbound(
+        &self,
+        packet: &mut crate::packet::ZCPacket,
+    ) -> Result<(), SecureDatagramDecryptError> {
         self.session
             .decrypt_payload(self.role.recv_direction(), packet)
     }
@@ -188,8 +193,11 @@ pub struct PeerE2eRuntime {
     /// Local `[e2e] require` at the last policy sync.
     pub local_required: bool,
     /// Learned remote declaration (handshake, route flag, HMAC-covered
-    /// negotiation message). Route flags are advisory only.
+    /// negotiation message). Route flags are advisory only; an HMAC-covered
+    /// `true` survives route-flag disappearance until a new negotiation says
+    /// otherwise or the peer is removed.
     pub remote_required: bool,
+    pub learned_remote_required: Option<bool>,
     pub remote_supports_e2e: bool,
     pub must_e2e: bool,
     pub active: Option<Arc<E2eSession>>,
@@ -266,7 +274,6 @@ struct PendingRequest {
     algorithms: Vec<String>,
     request_proof: [u8; PROOF_LEN],
     attempts: u32,
-    created_at: Instant,
 }
 
 struct CachedResponse {
@@ -738,6 +745,7 @@ impl E2eSessionManager {
         let installed = session.clone();
         state.update(|runtime| {
             runtime.local_required = must_e2e;
+            runtime.learned_remote_required = Some(must_e2e);
             runtime.remote_required = must_e2e;
             runtime.remote_supports_e2e = true;
             runtime.active = Some(installed);
@@ -764,6 +772,7 @@ impl E2eSessionManager {
         let expires_at = Instant::now() + grace;
         state.update(|runtime| {
             runtime.local_required = must_e2e;
+            runtime.learned_remote_required = Some(must_e2e);
             runtime.remote_required = must_e2e;
             runtime.remote_supports_e2e = true;
             runtime.previous = runtime.active.take();
@@ -793,17 +802,17 @@ impl E2eSessionManager {
         state: &PeerE2eState,
         advertisement: E2ePeerAdvertisement,
         local_required: bool,
-        learned_remote_required: Option<bool>,
     ) {
         state.update(|runtime| {
             runtime.local_required = local_required;
             runtime.remote_supports_e2e = advertisement.remote_supports_e2e;
-            // Route/handshake advertising can turn on requirement; an
-            // explicit HMAC-covered declaration is authoritative for updates.
-            runtime.remote_required = match learned_remote_required {
-                Some(required) => required,
-                None => advertisement.remote_required,
-            };
+            // Advertisement can turn the requirement on, but an HMAC-covered
+            // learned declaration must not be silently cleared just because a
+            // route/handshake advertisement is absent or stripped. A new
+            // negotiation carrying `e2e_required = false` resets the learned
+            // value explicitly.
+            runtime.remote_required =
+                advertisement.remote_required || runtime.learned_remote_required == Some(true);
         });
     }
 
@@ -816,8 +825,7 @@ impl E2eSessionManager {
         let config = self.host.e2e_config();
         let advertisement = self.host.peer_advertisement(peer_id).await;
         let state = self.peer_state(peer_id);
-        let local_required = config.require;
-        self.update_peer_remote_flags(&state, advertisement, local_required, None);
+        self.update_peer_remote_flags(&state, advertisement, config.require);
         self.prune_expired(peer_id, &state);
         let snapshot = state.snapshot();
         if !snapshot.must_e2e {
@@ -829,7 +837,9 @@ impl E2eSessionManager {
         };
         if needs_new_session {
             let force = snapshot.active.is_some();
-            if let Err(error) = self.try_negotiate(peer_id, force).await
+            if let Err(error) = self
+                .try_negotiate_with_advertisement(peer_id, force, Some(advertisement))
+                .await
                 && !matches!(error, E2eNegotiateError::Backoff)
             {
                 tracing::debug!(peer_id, %error, "e2e negotiation attempt did not complete");
@@ -887,6 +897,16 @@ impl E2eSessionManager {
         peer_id: PeerId,
         force_rekey: bool,
     ) -> Result<(), E2eNegotiateError> {
+        self.try_negotiate_with_advertisement(peer_id, force_rekey, None)
+            .await
+    }
+
+    async fn try_negotiate_with_advertisement(
+        &self,
+        peer_id: PeerId,
+        force_rekey: bool,
+        advertisement: Option<E2ePeerAdvertisement>,
+    ) -> Result<(), E2eNegotiateError> {
         if peer_id == self.host.my_peer_id() {
             return Err(E2eNegotiateError::InvalidRequest("self peer"));
         }
@@ -897,14 +917,32 @@ impl E2eSessionManager {
         let my_peer_id = self.host.my_peer_id();
         let network_name = self.host.network_name();
         let state = self.peer_state(peer_id);
-        let advertisement = self.host.peer_advertisement(peer_id).await;
-        self.update_peer_remote_flags(&state, advertisement, config.require, None);
+        let advertisement = match advertisement {
+            Some(advertisement) => advertisement,
+            None => self.host.peer_advertisement(peer_id).await,
+        };
+        self.update_peer_remote_flags(&state, advertisement, config.require);
         let snapshot = state.snapshot();
         if !snapshot.must_e2e {
             return Ok(());
         }
         if !advertisement.remote_supports_e2e {
             return Err(E2eNegotiateError::PeerUnsupported);
+        }
+        // Cheap backoff/in-flight precheck before awaiting host queries so a
+        // peer in backoff does not pay advertisement/can_encrypt work on every
+        // periodic sync tick.
+        {
+            let now = Instant::now();
+            let controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            if controls.get(&peer_id).is_some_and(|control| {
+                control.in_flight
+                    || control
+                        .next_attempt_at
+                        .is_some_and(|next_attempt_at| now < next_attempt_at)
+            }) {
+                return Err(E2eNegotiateError::Backoff);
+            }
         }
         if !self.host.can_encrypt_to(peer_id).await {
             return Err(E2eNegotiateError::NoEncryptableChannel);
@@ -929,10 +967,15 @@ impl E2eSessionManager {
                 (Some(_), false) => return Ok(()), // already active
                 (None, _) => 1,
             };
-            if control.pending.as_ref().is_some_and(|pending| {
-                pending.generation != desired_generation
-                    || pending.created_at.elapsed() > Duration::from_secs(60)
-            }) {
+            // Reuse the pending request bytes on retry until the target
+            // generation changes. Keeping the same session_id/ephemeral key
+            // lets the responder answer idempotently even after a long outage;
+            // resetting it after a timeout would desync generations.
+            if control
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.generation != desired_generation)
+            {
                 control.pending = None;
             }
             if control.pending.is_none() {
@@ -973,7 +1016,6 @@ impl E2eSessionManager {
                     algorithms,
                     request_proof,
                     attempts: 0,
-                    created_at: now,
                 });
             }
             let pending = control.pending.as_mut().expect("pending prepared above");

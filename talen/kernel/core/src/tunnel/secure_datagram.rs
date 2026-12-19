@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::anyhow;
+use arc_swap::ArcSwapOption;
 use atomic_shim::AtomicU64;
 use hmac::{Hmac, Mac as _};
 use rand::Rng as _;
@@ -133,17 +134,21 @@ impl ReplayWindow256 {
         }
 
         if seq > self.max_seq {
-            let shift = (seq - self.max_seq) as usize;
+            // Clamp before narrowing so a large jump cannot truncate on 32-bit
+            // targets (e.g. wasm32) and shift the replay window by the wrong
+            // amount.
+            let shift = (seq - self.max_seq).min(256) as usize;
             self.shift_right(shift);
             self.max_seq = seq;
             self.set_bit(0);
             return true;
         }
 
-        let delta = (self.max_seq - seq) as usize;
+        let delta = self.max_seq - seq;
         if delta >= 256 {
             return false;
         }
+        let delta = delta as usize;
         if self.test_bit(delta) {
             return false;
         }
@@ -156,8 +161,8 @@ impl ReplayWindow256 {
             return true;
         }
 
-        let delta = (self.max_seq - seq) as usize;
-        delta < 256 && !self.test_bit(delta)
+        let delta = self.max_seq - seq;
+        delta < 256 && !self.test_bit(delta as usize)
     }
 }
 
@@ -254,6 +259,7 @@ impl SyncRxGrace {
         self.valid = false;
     }
 
+    #[allow(dead_code)]
     fn refresh(&mut self, slots: [[EpochRxSlot; 2]; 2], expires_at_ms: u64) {
         self.slots = slots;
         self.expires_at_ms = expires_at_ms;
@@ -287,6 +293,27 @@ impl Default for SecureDatagramSessionOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SecureDatagramDecryptError {
+    #[error("session invalidated")]
+    Invalidated,
+    #[error("no tail")]
+    NoTail,
+    #[error("replay rejected")]
+    Replay,
+    #[error("decrypt failed")]
+    DecryptFailed,
+}
+
+/// One-entry lock-free cache for the steady-state epoch cipher. Misses fall
+/// back to `key_cache`; hits take no mutex so the hot encrypt/decrypt paths do
+/// not touch the key cache lock per packet.
+struct FastCipher {
+    epoch: u32,
+    generation: u32,
+    cipher: Arc<dyn Encryptor>,
+}
+
 pub struct SecureDatagramSession {
     root_key: RwLock<[u8; 32]>,
     session_generation: AtomicU32,
@@ -298,6 +325,8 @@ pub struct SecureDatagramSession {
 
     rx_slots: Mutex<[[EpochRxSlot; 2]; 2]>,
     key_cache: Mutex<[[EpochKeySlot; 2]; 2]>,
+    send_fast: [ArcSwapOption<FastCipher>; 2],
+    recv_fast: [ArcSwapOption<FastCipher>; 2],
     sync_rx_grace: Mutex<SyncRxGrace>,
     sync_rx_grace_expires_at_ms: AtomicU64,
 
@@ -334,6 +363,7 @@ impl std::fmt::Debug for SecureDatagramSession {
 
 impl SecureDatagramSession {
     const EVICT_IDLE_AFTER_MS: u64 = 30_000;
+    #[allow(dead_code)]
     pub(crate) const SYNC_RX_GRACE_AFTER_MS: u64 = 5_000;
     const ROTATE_AFTER_PACKETS: u64 = 1_000_000;
     const ROTATE_AFTER_MS: u64 = 10 * 60 * 1000;
@@ -404,6 +434,8 @@ impl SecureDatagramSession {
             send_packets_since_epoch: AtomicU64::new(0),
             rx_slots: Mutex::new(rx_slots),
             key_cache: Mutex::new(key_cache),
+            send_fast: [ArcSwapOption::empty(), ArcSwapOption::empty()],
+            recv_fast: [ArcSwapOption::empty(), ArcSwapOption::empty()],
             sync_rx_grace: Mutex::new(SyncRxGrace::default()),
             sync_rx_grace_expires_at_ms: AtomicU64::new(0),
             send_cipher_algorithm,
@@ -436,6 +468,7 @@ impl SecureDatagramSession {
         out
     }
 
+    #[allow(dead_code)]
     pub fn next_sync_epoch(&self) -> u32 {
         let send_epoch = self.send_epoch.load(Ordering::Relaxed);
         let rx = self.rx_slots.lock().unwrap();
@@ -453,6 +486,7 @@ impl SecureDatagramSession {
         max_epoch.wrapping_add(1)
     }
 
+    #[allow(dead_code)]
     pub fn check_encrypt_algo_same(
         &self,
         send_algorithm: &str,
@@ -466,6 +500,7 @@ impl SecureDatagramSession {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn sync_root_key(
         &self,
         root_key: [u8; 32],
@@ -511,6 +546,9 @@ impl SecureDatagramSession {
             .lock()
             .unwrap()
             .fill([EpochKeySlot::default(), EpochKeySlot::default()]);
+        for slot in self.send_fast.iter().chain(self.recv_fast.iter()) {
+            slot.store(None);
+        }
     }
 
     fn hkdf_traffic_key(&self, epoch: u32, dir: SecureDatagramDirection) -> [u8; 32] {
@@ -542,10 +580,33 @@ impl SecureDatagramSession {
         is_send: bool,
     ) -> Arc<dyn Encryptor> {
         let dir_idx = dir.idx();
+        let fast_slot = if is_send {
+            &self.send_fast[dir_idx]
+        } else {
+            &self.recv_fast[dir_idx]
+        };
+        // Steady-state fast path: one atomic load, no mutex.
+        {
+            let cached = fast_slot.load();
+            if let Some(fast) = cached.as_ref()
+                && fast.epoch == epoch
+                && fast.generation == generation
+            {
+                return fast.cipher.clone();
+            }
+        }
+
         let mut guard = self.key_cache.lock().unwrap();
-        for slot in guard[dir_idx].iter_mut() {
+        for slot in guard[dir_idx].iter() {
             if slot.valid && slot.epoch == epoch && slot.generation == generation {
-                return slot.get_encryptor(is_send);
+                let cipher = slot.get_encryptor(is_send);
+                drop(guard);
+                fast_slot.store(Some(Arc::new(FastCipher {
+                    epoch,
+                    generation,
+                    cipher: cipher.clone(),
+                })));
+                return cipher;
             }
         }
 
@@ -553,12 +614,18 @@ impl SecureDatagramSession {
         let mut key_128 = [0u8; 16];
         key_128.copy_from_slice(&key[..16]);
 
+        let send_cipher = create_encryptor(&self.send_cipher_algorithm, key_128, key);
+        let recv_cipher = if self.send_cipher_algorithm == self.recv_cipher_algorithm {
+            send_cipher.clone()
+        } else {
+            create_encryptor(&self.recv_cipher_algorithm, key_128, key)
+        };
         let slot = EpochKeySlot {
             epoch,
             generation,
             valid: true,
-            send_cipher: Some(create_encryptor(&self.send_cipher_algorithm, key_128, key)),
-            recv_cipher: Some(create_encryptor(&self.recv_cipher_algorithm, key_128, key)),
+            send_cipher: Some(send_cipher),
+            recv_cipher: Some(recv_cipher),
         };
         key.zeroize();
         key_128.zeroize();
@@ -569,7 +636,12 @@ impl SecureDatagramSession {
         } else {
             guard[dir_idx][1] = slot;
         }
-
+        drop(guard);
+        fast_slot.store(Some(Arc::new(FastCipher {
+            epoch,
+            generation,
+            cipher: ret.clone(),
+        })));
         ret
     }
 
@@ -613,7 +685,8 @@ impl SecureDatagramSession {
         Some(tail.nonce)
     }
 
-    fn evict_old_rx_slots(rx: &mut [[EpochRxSlot; 2]; 2], now_ms: u64) {
+    fn evict_old_rx_slots(rx: &mut [[EpochRxSlot; 2]; 2], now_ms: u64) -> bool {
+        let mut changed = false;
         for dir_slots in rx.iter_mut() {
             for slot in dir_slots.iter_mut() {
                 if !slot.valid {
@@ -622,9 +695,11 @@ impl SecureDatagramSession {
                 let last = slot.last_rx_ms;
                 if last != 0 && now_ms.saturating_sub(last) > Self::EVICT_IDLE_AFTER_MS {
                     slot.clear();
+                    changed = true;
                 }
             }
         }
+        changed
     }
 
     fn epoch_in_slots(slots: &[EpochRxSlot; 2], epoch: u32) -> bool {
@@ -672,12 +747,12 @@ impl SecureDatagramSession {
     ) -> bool {
         let dir_idx = dir.idx();
         let mut rx = self.rx_slots.lock().unwrap();
-        Self::evict_old_rx_slots(&mut rx, now_ms);
+        let _ = Self::evict_old_rx_slots(&mut rx, now_ms);
         let sync_rx_grace = if self.sync_rx_grace_active(now_ms) {
             let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
             sync_rx_grace.maybe_expire(now_ms);
             if sync_rx_grace.valid {
-                Self::evict_old_rx_slots(&mut sync_rx_grace.slots, now_ms);
+                let _ = Self::evict_old_rx_slots(&mut sync_rx_grace.slots, now_ms);
                 Some(sync_rx_grace)
             } else {
                 self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
@@ -742,12 +817,12 @@ impl SecureDatagramSession {
     ) -> bool {
         let dir_idx = dir.idx();
         let mut rx = self.rx_slots.lock().unwrap();
-        Self::evict_old_rx_slots(&mut rx, now_ms);
+        let mut changed = Self::evict_old_rx_slots(&mut rx, now_ms);
         let mut sync_rx_grace = if self.sync_rx_grace_active(now_ms) {
             let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
             sync_rx_grace.maybe_expire(now_ms);
             if sync_rx_grace.valid {
-                Self::evict_old_rx_slots(&mut sync_rx_grace.slots, now_ms);
+                changed |= Self::evict_old_rx_slots(&mut sync_rx_grace.slots, now_ms);
                 Some(sync_rx_grace)
             } else {
                 self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
@@ -778,6 +853,7 @@ impl SecureDatagramSession {
                     last_rx_ms: now_ms,
                     valid: true,
                 };
+                changed = true;
             }
 
             if rx[dir_idx][0].valid && epoch == rx[dir_idx][0].epoch {
@@ -806,14 +882,21 @@ impl SecureDatagramSession {
                         last_rx_ms: now_ms,
                         valid: true,
                     };
-                    rx[dir_idx][0].window.accept(seq)
+                    rx[dir_idx][0].window.accept(seq);
+                    changed = true;
+                    true
                 }
             } else {
                 false
             }
         };
 
-        self.prune_key_cache(&rx, sync_rx_grace.as_deref());
+        // Keep the steady state lock budget at 2: only prune the key cache
+        // when the replay/epoch state actually changed. Stale entries are
+        // bounded by the fixed two-slot cache and are ignored on lookup.
+        if changed {
+            self.prune_key_cache(&rx, sync_rx_grace.as_deref());
+        }
         accepted
     }
 
@@ -875,18 +958,18 @@ impl SecureDatagramSession {
         &self,
         dir: SecureDatagramDirection,
         ciphertext_with_tail: &mut ZCPacket,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), SecureDatagramDecryptError> {
         if !self.is_valid() {
-            return Err(anyhow!("session invalidated"));
+            return Err(SecureDatagramDecryptError::Invalidated);
         }
-        let nonce_bytes =
-            Self::parse_tail(ciphertext_with_tail.payload()).ok_or_else(|| anyhow!("no tail"))?;
+        let nonce_bytes = Self::parse_tail(ciphertext_with_tail.payload())
+            .ok_or(SecureDatagramDecryptError::NoTail)?;
         let epoch = u32::from_be_bytes(nonce_bytes[..4].try_into().unwrap());
         let seq = u64::from_be_bytes(nonce_bytes[4..].try_into().unwrap());
 
         let now_ms = now_ms();
         if !self.precheck_replay(epoch, seq, dir, now_ms) {
-            return Err(anyhow!("replay rejected"));
+            return Err(SecureDatagramDecryptError::Replay);
         }
 
         let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), false);
@@ -900,11 +983,12 @@ impl SecureDatagramSession {
                     );
                 }
             }
-            return Err(e.into());
+            tracing::trace!(%e, "secure datagram decrypt failed");
+            return Err(SecureDatagramDecryptError::DecryptFailed);
         }
 
         if !self.commit_replay(epoch, seq, dir, now_ms) {
-            return Err(anyhow!("replay rejected"));
+            return Err(SecureDatagramDecryptError::Replay);
         }
         if self.options.track_decrypt_failures {
             self.record_decrypt_success(now_ms);
