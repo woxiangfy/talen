@@ -3,17 +3,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use futures::{SinkExt as _, StreamExt as _};
-use hmac::Hmac;
-use sha2::Sha256;
-use talen_proto::common::{Flags, SecureModeConfig};
-use x25519_dalek::{PublicKey, StaticSecret};
+use futures::SinkExt as _;
 
 use crate::foundation::time::{Duration, timeout};
 
 use crate::{
-    config::PeerId,
     foundation::token_bucket::{ArcByteLimiter, ByteLimiter},
     packet::{PacketType, ZCPacket},
     peers::{
@@ -21,23 +15,15 @@ use crate::{
         conn::{
             peer_conn::{PeerConn, PeerConnId},
             peer_map::PeerMap,
-            peer_session::{PeerSession, PeerSessionStore},
         },
-        context::{NetworkIdentity, NetworkSecretDigest, PeerContext},
+        context::{NetworkIdentity, PeerContext},
         create_packet_recv_chan,
         error::Error,
         recv_packet_envelope_from_chan,
         test_support::NoopPeerContext,
     },
     proto::common::TunnelInfo,
-    proto::peer_rpc::{
-        PeerConnNoiseMsg1Pb, PeerConnNoiseMsg2Pb, PeerConnNoiseMsg3Pb, PeerConnSessionActionPb,
-        PeerIdentityType, SecureAuthLevel,
-    },
-    tunnel::{
-        SplitTunnel, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
-        ring::create_ring_tunnel_pair,
-    },
+    tunnel::{SplitTunnel, Tunnel, TunnelError, ZCPacketSink, ring::create_ring_tunnel_pair},
 };
 
 struct RejectingRecvLimiter;
@@ -73,26 +59,14 @@ impl PeerConn {
     }
 }
 
-fn secure_mode_config(peer_key: u8) -> crate::proto::common::SecureModeConfig {
-    let private = StaticSecret::from([peer_key; 32]);
-    let public = PublicKey::from(&private);
-    crate::proto::common::SecureModeConfig {
-        enabled: true,
-        local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-        local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-        strict: false,
-    }
-}
-
 #[tokio::test]
 async fn peer_conn_handshake_over_memory_tunnel() {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
     let client_ctx = Arc::new(NoopPeerContext::default());
     let server_ctx = Arc::new(NoopPeerContext::default());
 
-    let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
-    let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
+    let mut client = PeerConn::new(1, client_ctx, client_tunnel);
+    let mut server = PeerConn::new(2, server_ctx, server_tunnel);
 
     let (client_ret, server_ret) = tokio::join!(
         client.do_handshake_as_client(),
@@ -151,13 +125,11 @@ async fn peer_conn_pingpong_continues_while_a_secure_relay_batch_drains() {
         1,
         Arc::new(NoopPeerContext::default()),
         wrap(client_tunnel, true, pongs[0].clone()),
-        Arc::new(PeerSessionStore::new()),
     );
     let mut server = PeerConn::new(
         2,
         Arc::new(NoopPeerContext::default()),
         wrap(server_tunnel, false, pongs[1].clone()),
-        Arc::new(PeerSessionStore::new()),
     );
     let (client_ret, server_ret) = tokio::join!(
         client.do_handshake_as_client(),
@@ -171,46 +143,23 @@ async fn peer_conn_pingpong_continues_while_a_secure_relay_batch_drains() {
     server.start_recv_loop(server_tx).await;
     client.start_pingpong();
     server.start_pingpong();
-    let session = Arc::new(PeerSession::new(
-        3,
-        [7; 32],
-        0,
-        0,
-        "aes-gcm".to_owned(),
-        "aes-gcm".to_owned(),
-        None,
-    ));
-    let endpoint = PeerSession::new(
-        1,
-        [7; 32],
-        0,
-        0,
-        "aes-gcm".to_owned(),
-        "aes-gcm".to_owned(),
-        None,
-    );
     let destination = 3;
     let packets = (0..207u32)
         .map(|sequence| {
             let mut packet = ZCPacket::new_with_payload(&vec![sequence as u8; 1200]);
             packet.mut_payload()[..4].copy_from_slice(&sequence.to_le_bytes());
             packet.fill_peer_manager_hdr(1, destination, PacketType::RpcReq as u8);
-            packet.peer_session = Some(session.clone());
             packet
         })
         .collect();
     client.send_msg(ZCPacket::batch(packets)).await.unwrap();
     timeout(Duration::from_secs(100), async {
         for sequence in 0..207u32 {
-            let mut packet = server_rx.recv().await.unwrap();
+            let packet = server_rx.recv().await.unwrap();
             assert_eq!(
                 packet.peer_manager_header().unwrap().packet_type,
                 PacketType::RpcReq as u8
             );
-            assert!(packet.peer_manager_header().unwrap().is_encrypted());
-            endpoint
-                .decrypt_payload(1, destination, &mut packet)
-                .unwrap();
             assert_eq!(packet.payload()[..4], sequence.to_le_bytes());
             assert_eq!(packet.payload()[4..], vec![sequence as u8; 1196]);
             if sequence == 100 {
@@ -230,76 +179,51 @@ async fn peer_conn_pingpong_continues_while_a_secure_relay_batch_drains() {
 
 #[tokio::test]
 async fn peer_conn_handshake_anonymizes_foreign_network_names() {
-    for (client_secure, server_secure) in [(false, false), (false, true), (true, true)] {
-        for (client_name, expected_reply) in
-            [("", "fg-"), ("foreign", "fg-foreign"), ("net", "net")]
-        {
-            let client_identity = if client_name == "net" {
-                NetworkIdentity::new(client_name.to_owned(), "secret".to_owned())
-            } else {
-                // No name or secret is required to send a valid plaintext request:
-                // the client sends a 32-byte all-zero digest without a secret.
-                NetworkIdentity::new_credential(client_name.to_owned())
-            };
-            let mut client_ctx = NoopPeerContext::new(client_identity);
-            let mut server_ctx =
-                NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()));
-            if client_secure {
-                client_ctx = client_ctx.with_secure_mode(secure_mode_config(1));
-            }
-            if server_secure {
-                server_ctx = server_ctx.with_secure_mode(secure_mode_config(2));
-            }
+    for (client_name, expected_reply) in [("", "fg-"), ("foreign", "fg-foreign"), ("net", "net")] {
+        let client_identity = if client_name == "net" {
+            NetworkIdentity::new(client_name.to_owned(), "secret".to_owned())
+        } else {
+            // No name or secret is required to send a valid plaintext request:
+            // the client sends a 32-byte all-zero digest without a secret.
+            NetworkIdentity::new_credential(client_name.to_owned())
+        };
+        let client_ctx = NoopPeerContext::new(client_identity);
+        let server_ctx =
+            NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()));
 
-            let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-            let mut client = PeerConn::new(
-                1,
-                Arc::new(client_ctx),
-                client_tunnel,
-                Arc::new(PeerSessionStore::new()),
-            );
-            let mut server = PeerConn::new(
-                2,
-                Arc::new(server_ctx),
-                server_tunnel,
-                Arc::new(PeerSessionStore::new()),
-            );
-            let (client_ret, server_ret) = timeout(Duration::from_secs(1), async {
-                tokio::join!(
-                    client.do_handshake_as_client(),
-                    server.do_handshake_as_server()
-                )
-            })
-            .await
-            .expect("memory tunnel handshake should complete");
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(1, Arc::new(client_ctx), client_tunnel);
+        let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel);
+        let (client_ret, server_ret) = timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                client.do_handshake_as_client(),
+                server.do_handshake_as_server()
+            )
+        })
+        .await
+        .expect("memory tunnel handshake should complete");
 
-            client_ret.unwrap();
-            server_ret.unwrap();
-            assert_eq!(
-                client.get_network_identity().network_name,
-                expected_reply,
-                "client_name={client_name:?}, client_secure={client_secure}, server_secure={server_secure}",
-            );
-            assert_eq!(server.get_network_identity().network_name, client_name);
-            assert_eq!(
-                !client.get_conn_info().noise_remote_static_pubkey.is_empty(),
-                client_secure,
-            );
-        }
+        client_ret.unwrap();
+        server_ret.unwrap();
+        assert_eq!(
+            client.get_network_identity().network_name,
+            expected_reply,
+            "client_name={client_name:?}",
+        );
+        assert_eq!(server.get_network_identity().network_name, client_name);
     }
 }
 
 #[tokio::test]
 async fn peer_recv_limit_drops_excess_data_without_blocking_ping() {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
     let client_ctx = Arc::new(NoopPeerContext::default());
     let server_ctx = Arc::new(LimitedPeerContext {
         limiter: Arc::new(RejectingRecvLimiter),
     });
 
-    let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
-    let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
+    let mut client = PeerConn::new(1, client_ctx, client_tunnel);
+    let mut server = PeerConn::new(2, server_ctx, server_tunnel);
 
     let (client_ret, server_ret) = tokio::join!(
         client.do_handshake_as_client(),
@@ -340,512 +264,6 @@ async fn peer_recv_limit_drops_excess_data_without_blocking_ping() {
 }
 
 #[tokio::test]
-async fn peer_conn_noise_handshake_advertises_liveness_echo() {
-    fn context(peer_key: u8) -> Arc<NoopPeerContext> {
-        Arc::new(
-            NoopPeerContext::new(NetworkIdentity {
-                network_name: "net".to_owned(),
-                network_secret: Some("secret".to_owned()),
-                network_secret_digest: None,
-            })
-            .with_secure_mode(secure_mode_config(peer_key)),
-        )
-    }
-
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = PeerConn::new(
-        1,
-        context(1),
-        client_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-    let mut server = PeerConn::new(
-        2,
-        context(2),
-        server_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-
-    client_ret.unwrap();
-    server_ret.unwrap();
-    assert_eq!(
-        client.get_conn_info().features,
-        ["liveness-echo-v1", "access-card-v1", "secure-mode"]
-    );
-    assert_eq!(
-        server.get_conn_info().features,
-        ["liveness-echo-v1", "access-card-v1", "secure-mode"]
-    );
-}
-
-fn network_key_flags() -> Flags {
-    Flags {
-        enable_encryption: true,
-        encryption_algorithm: "aes-gcm".to_owned(),
-        ..Default::default()
-    }
-}
-
-fn secure_fallback_context(peer_key: u8, strict: bool) -> Arc<NoopPeerContext> {
-    let mut secure_mode = secure_mode_config(peer_key);
-    secure_mode.strict = strict;
-    Arc::new(
-        NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()))
-            .with_flags(network_key_flags())
-            .with_secure_mode(secure_mode),
-    )
-}
-
-fn legacy_fallback_context() -> Arc<NoopPeerContext> {
-    Arc::new(
-        NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()))
-            .with_flags(network_key_flags()),
-    )
-}
-
-#[tokio::test]
-async fn peer_conn_secure_client_falls_back_to_network_key_with_legacy_server() {
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = PeerConn::new(
-        1,
-        secure_fallback_context(1, false),
-        client_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-    let mut server = PeerConn::new(
-        2,
-        legacy_fallback_context(),
-        server_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-    client_ret.unwrap();
-    server_ret.unwrap();
-
-    assert!(client.get_conn_info().noise_remote_static_pubkey.is_empty());
-    assert!(client.is_legacy_fallback_enabled());
-    assert!(!server.is_legacy_fallback_enabled());
-}
-
-#[tokio::test]
-async fn peer_conn_secure_server_falls_back_to_network_key_with_legacy_client() {
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = PeerConn::new(
-        1,
-        legacy_fallback_context(),
-        client_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-    let mut server = PeerConn::new(
-        2,
-        secure_fallback_context(2, false),
-        server_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-    client_ret.unwrap();
-    server_ret.unwrap();
-
-    assert!(server.get_conn_info().noise_remote_static_pubkey.is_empty());
-    assert!(server.is_legacy_fallback_enabled());
-    assert!(!client.is_legacy_fallback_enabled());
-}
-
-#[tokio::test]
-async fn peer_conn_credential_secure_client_does_not_fall_back() {
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = PeerConn::new(
-        1,
-        Arc::new(
-            NoopPeerContext::new(NetworkIdentity::new_credential("net".to_owned()))
-                .with_flags(network_key_flags())
-                .with_secure_mode(secure_mode_config(1)),
-        ),
-        client_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-    let mut server = PeerConn::new(
-        2,
-        legacy_fallback_context(),
-        server_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-    let err = client_ret.unwrap_err().to_string();
-    assert!(err.contains("fallback is not allowed"), "{err}");
-    server_ret.unwrap();
-}
-
-#[tokio::test]
-async fn peer_conn_secure_strict_client_sends_noise_without_legacy_probe() {
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = PeerConn::new(
-        1,
-        secure_fallback_context(1, true),
-        client_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-    let mut server = PeerConn::new(
-        2,
-        secure_fallback_context(2, false),
-        server_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-    client_ret.unwrap();
-    server_ret.unwrap();
-    assert!(!client.get_conn_info().noise_remote_static_pubkey.is_empty());
-    assert!(!client.is_legacy_fallback_enabled());
-}
-
-#[tokio::test]
-async fn peer_conn_secure_strict_server_rejects_legacy_handshake() {
-    use crate::proto::peer_rpc::HandshakeRequest;
-    use prost::Message;
-
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let (_stream, mut sink) = client_tunnel.split();
-    let mut server = PeerConn::new(
-        2,
-        secure_fallback_context(2, true),
-        server_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-    let req = HandshakeRequest {
-        magic: 0xd1e1a5e1,
-        my_peer_id: 1,
-        version: 1,
-        network_name: "net".to_owned(),
-        features: vec![
-            "liveness-echo-v1".to_owned(),
-            "access-card-v1".to_owned(),
-            "secure-mode".to_owned(),
-        ],
-        network_secret_digest: vec![0; 32],
-        ..Default::default()
-    };
-    let mut packet = ZCPacket::new_with_payload(&req.encode_to_vec());
-    packet.fill_peer_manager_hdr(1, PeerId::default(), PacketType::HandShake as u8);
-    sink.send(packet).await.unwrap();
-
-    let ret = timeout(Duration::from_secs(1), server.do_handshake_as_server())
-        .await
-        .unwrap();
-    assert!(
-        matches!(ret, Err(Error::WaitRespError(ref msg)) if msg.contains("strict")),
-        "{ret:?}"
-    );
-}
-
-#[tokio::test]
-async fn peer_conn_handshake_matches_plaintext_secret_identity() {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(NoopPeerContext::new(NetworkIdentity {
-        network_name: "net".to_string(),
-        network_secret: Some("secret".to_string()),
-        network_secret_digest: None,
-    }));
-    let server_ctx = Arc::new(NoopPeerContext::new(NetworkIdentity {
-        network_name: "net".to_string(),
-        network_secret: Some("secret".to_string()),
-        network_secret_digest: None,
-    }));
-
-    let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
-    let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-
-    client_ret.unwrap();
-    server_ret.unwrap();
-    assert!(client.matches_local_network_secret());
-    assert!(server.matches_local_network_secret());
-}
-
-/// Supplies the secret digest an initiator puts into Noise msg3, such as the
-/// empty digest produced by HMAC digest mode without a network secret.
-struct SecretDigestPeerContext {
-    inner: NoopPeerContext,
-    secret_digest: Vec<u8>,
-}
-
-impl PeerContext for SecretDigestPeerContext {
-    fn network_identity(&self) -> NetworkIdentity {
-        self.inner.network_identity()
-    }
-
-    fn flags(&self) -> Flags {
-        self.inner.flags()
-    }
-
-    fn secure_mode(&self) -> Option<SecureModeConfig> {
-        self.inner.secure_mode()
-    }
-
-    fn secret_proof(&self, challenge: &[u8]) -> Option<Hmac<Sha256>> {
-        self.inner.secret_proof(challenge)
-    }
-
-    fn secret_digest(&self, _network_identity: &NetworkIdentity) -> Vec<u8> {
-        self.secret_digest.clone()
-    }
-}
-
-/// Test-only Noise endpoint that speaks the PeerConn handshake over one end of
-/// a memory tunnel. It lets tests send msg3 fields a current PeerConn never
-/// sends, and read the msg3 a real PeerConn puts on the wire.
-struct NoiseTestPeer {
-    peer_id: PeerId,
-    hs: snow::HandshakeState,
-    stream: Pin<Box<dyn ZCPacketStream>>,
-    sink: Pin<Box<dyn ZCPacketSink>>,
-}
-
-impl NoiseTestPeer {
-    fn new(peer_id: PeerId, tunnel: Box<dyn Tunnel>, initiator: bool) -> Self {
-        let builder = snow::Builder::new("Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap())
-            .prologue(b"easytier-peerconn-noise")
-            .unwrap()
-            .local_private_key(&[0x11; 32])
-            .unwrap();
-        let hs = if initiator {
-            builder.build_initiator()
-        } else {
-            builder.build_responder()
-        }
-        .unwrap();
-        let (stream, sink) = tunnel.split();
-        Self {
-            peer_id,
-            hs,
-            stream,
-            sink,
-        }
-    }
-
-    async fn send(&mut self, msg: impl prost::Message, packet_type: PacketType, dst: PeerId) {
-        let mut noise_msg = vec![0u8; 4096];
-        let len = self
-            .hs
-            .write_message(&msg.encode_to_vec(), &mut noise_msg)
-            .unwrap();
-        let mut packet = ZCPacket::new_with_payload(&noise_msg[..len]);
-        packet.fill_peer_manager_hdr(self.peer_id, dst, packet_type as u8);
-        self.sink.send(packet).await.unwrap();
-    }
-
-    /// Returns the decoded message and the sender's peer ID.
-    async fn recv<Msg: prost::Message + Default>(
-        &mut self,
-        packet_type: PacketType,
-    ) -> (Msg, PeerId) {
-        let packet = self.stream.next().await.unwrap().unwrap();
-        assert_eq!(
-            packet.peer_manager_header().unwrap().packet_type,
-            packet_type as u8
-        );
-        let mut payload = vec![0u8; 4096];
-        let len = self
-            .hs
-            .read_message(packet.payload(), &mut payload)
-            .unwrap();
-        (
-            Msg::decode(&payload[..len]).unwrap(),
-            packet.get_src_peer_id().unwrap(),
-        )
-    }
-}
-
-/// Sends msg1 and a msg3 that carries `secret_digest` and no secret proof to a
-/// responder in network "net", then returns the responder and its result.
-async fn noise_handshake_with_msg3_secret_digest(
-    client_network_name: &str,
-    secret_digest: Vec<u8>,
-) -> (PeerConn, Result<(), Error>) {
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = NoiseTestPeer::new(1, client_tunnel, true);
-    let mut server = PeerConn::new(
-        2,
-        Arc::new(
-            NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()))
-                .with_secure_mode(secure_mode_config(2)),
-        ),
-        server_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-
-    let a_conn_id = uuid::Uuid::new_v4();
-    let initiator = async {
-        let msg1 = PeerConnNoiseMsg1Pb {
-            version: 1,
-            a_network_name: client_network_name.to_owned(),
-            a_conn_id: Some(a_conn_id.into()),
-            client_encryption_algorithm: "aes-gcm".to_owned(),
-            ..Default::default()
-        };
-        client
-            .send(msg1, PacketType::NoiseHandshakeMsg1, PeerId::default())
-            .await;
-        let (msg2, server_peer_id) = client
-            .recv::<PeerConnNoiseMsg2Pb>(PacketType::NoiseHandshakeMsg2)
-            .await;
-        let msg3 = PeerConnNoiseMsg3Pb {
-            a_conn_id_echo: Some(a_conn_id.into()),
-            b_conn_id_echo: msg2.b_conn_id,
-            secret_proof_32: None,
-            secret_digest,
-        };
-        client
-            .send(msg3, PacketType::NoiseHandshakeMsg3, server_peer_id)
-            .await;
-    };
-    let ((), server_ret) = timeout(Duration::from_secs(1), async {
-        tokio::join!(initiator, server.do_handshake_as_server())
-    })
-    .await
-    .expect("memory tunnel handshake should complete");
-
-    (server, server_ret)
-}
-
-#[tokio::test]
-async fn peer_conn_noise_responder_checks_msg3_secret_digest_length() {
-    let cases = [
-        // Released initiators send an empty digest in HMAC digest mode without
-        // a network secret. It keeps the existing "no digest" meaning.
-        (Vec::new(), Some(NetworkSecretDigest::default())),
-        (vec![7; 32], Some([7; 32])),
-        (vec![7; 31], None),
-        (vec![7; 33], None),
-    ];
-
-    for (msg3_secret_digest, expected_digest) in cases {
-        let digest_len = msg3_secret_digest.len();
-        let (server, server_ret) =
-            noise_handshake_with_msg3_secret_digest("foreign", msg3_secret_digest).await;
-
-        let Some(expected_digest) = expected_digest else {
-            let Err(Error::WaitRespError(message)) = server_ret else {
-                panic!("responder should reject a {digest_len}-byte digest: {server_ret:?}");
-            };
-            assert!(
-                message.contains("invalid network secret digest length"),
-                "unexpected responder error: {message}"
-            );
-            continue;
-        };
-
-        server_ret.unwrap();
-        let server_view = server.get_network_identity();
-        assert_eq!(server_view.network_name, "foreign");
-        assert_eq!(server_view.network_secret_digest, Some(expected_digest));
-        assert!(!server.matches_local_network_secret());
-        assert_eq!(
-            server.get_conn_info().secure_auth_level,
-            SecureAuthLevel::EncryptedUnauthenticated as i32
-        );
-        assert_eq!(
-            server.get_peer_identity_type(),
-            PeerIdentityType::Credential
-        );
-    }
-}
-
-#[tokio::test]
-async fn peer_conn_noise_empty_secret_digest_does_not_bypass_authentication() {
-    // Same network, no secret proof and an untrusted static key.
-    let (_server, server_ret) = noise_handshake_with_msg3_secret_digest("net", Vec::new()).await;
-
-    let Err(Error::WaitRespError(message)) = server_ret else {
-        panic!("responder should reject an unauthenticated peer: {server_ret:?}");
-    };
-    assert!(
-        message.contains("authentication failed"),
-        "unexpected responder error: {message}"
-    );
-}
-
-#[tokio::test]
-async fn peer_conn_noise_initiator_sends_zero_digest_without_secret_digest() {
-    // HMAC digest mode without a network secret produces an empty digest.
-    let mut client_secure_mode = secure_mode_config(1);
-    client_secure_mode.strict = true;
-    let client_ctx = SecretDigestPeerContext {
-        inner: NoopPeerContext::new(NetworkIdentity::new_credential("foreign".to_owned()))
-            .with_secure_mode(client_secure_mode),
-        secret_digest: Vec::new(),
-    };
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = PeerConn::new(
-        1,
-        Arc::new(client_ctx),
-        client_tunnel,
-        Arc::new(PeerSessionStore::new()),
-    );
-    let mut server = NoiseTestPeer::new(2, server_tunnel, false);
-
-    let responder = async {
-        let (msg1, client_peer_id) = server
-            .recv::<PeerConnNoiseMsg1Pb>(PacketType::NoiseHandshakeMsg1)
-            .await;
-        let msg2 = PeerConnNoiseMsg2Pb {
-            b_network_name: format!("fg-{}", msg1.a_network_name),
-            role_hint: 2,
-            action: PeerConnSessionActionPb::Create as i32,
-            root_key_32: Some(vec![9; 32]),
-            b_conn_id: Some(uuid::Uuid::new_v4().into()),
-            a_conn_id_echo: msg1.a_conn_id,
-            server_encryption_algorithm: "aes-gcm".to_owned(),
-            ..Default::default()
-        };
-        server
-            .send(msg2, PacketType::NoiseHandshakeMsg2, client_peer_id)
-            .await;
-        server
-            .recv::<PeerConnNoiseMsg3Pb>(PacketType::NoiseHandshakeMsg3)
-            .await
-            .0
-    };
-    let (client_ret, msg3) = timeout(Duration::from_secs(1), async {
-        tokio::join!(client.do_handshake_as_client(), responder)
-    })
-    .await
-    .expect("memory tunnel handshake should complete");
-
-    client_ret.unwrap();
-    assert_eq!(msg3.secret_digest, vec![0; 32]);
-    assert_eq!(
-        client.get_network_identity().network_secret_digest,
-        Some(NetworkSecretDigest::default())
-    );
-}
-
-#[tokio::test]
 async fn local_packet_channel_injection_has_no_attached_privilege() {
     let (sender, mut receiver) = create_packet_recv_chan();
     let mut packet = ZCPacket::new_with_payload(b"local");
@@ -861,18 +279,12 @@ async fn local_packet_channel_injection_has_no_attached_privilege() {
 
 #[tokio::test]
 async fn peer_map_forwards_packet_over_memory_tunnel() {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
     let client_ctx = Arc::new(NoopPeerContext::default());
     let server_ctx = Arc::new(NoopPeerContext::default());
 
-    let mut client_conn = PeerConn::new(
-        1,
-        client_ctx.clone(),
-        client_tunnel,
-        peer_session_store.clone(),
-    );
-    let mut server_conn = PeerConn::new(2, server_ctx.clone(), server_tunnel, peer_session_store);
+    let mut client_conn = PeerConn::new(1, client_ctx.clone(), client_tunnel);
+    let mut server_conn = PeerConn::new(2, server_ctx.clone(), server_tunnel);
 
     let (client_ret, server_ret) = tokio::join!(
         client_conn.do_handshake_as_client(),
@@ -902,23 +314,16 @@ async fn peer_map_forwards_packet_over_memory_tunnel() {
 
 #[tokio::test]
 async fn peer_channel_uses_admission_origin_instead_of_packet_header() {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
     let client_ctx = Arc::new(NoopPeerContext::default());
     let server_ctx = Arc::new(NoopPeerContext::default());
 
-    let mut client_conn = PeerConn::new(
-        1,
-        client_ctx.clone(),
-        client_tunnel,
-        peer_session_store.clone(),
-    );
+    let mut client_conn = PeerConn::new(1, client_ctx.clone(), client_tunnel);
     let mut server_conn = PeerConn::new_with_peer_id_hint_and_origin(
         2,
         server_ctx.clone(),
         server_tunnel,
         None,
-        peer_session_store,
         PeerConnectionOrigin::Attached,
     );
     let (client_ret, server_ret) = tokio::join!(
@@ -965,32 +370,15 @@ async fn peer_channel_uses_admission_origin_instead_of_packet_header() {
 
 #[tokio::test]
 async fn peer_map_reselects_cached_connection_after_close() {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel_a, server_tunnel_a) = create_ring_tunnel_pair();
     let (client_tunnel_b, server_tunnel_b) = create_ring_tunnel_pair();
     let client_ctx = Arc::new(NoopPeerContext::default());
     let server_ctx = Arc::new(NoopPeerContext::default());
 
-    let mut client_conn_a = PeerConn::new(
-        1,
-        client_ctx.clone(),
-        client_tunnel_a,
-        peer_session_store.clone(),
-    );
-    let mut server_conn_a = PeerConn::new(
-        2,
-        server_ctx.clone(),
-        server_tunnel_a,
-        peer_session_store.clone(),
-    );
-    let mut client_conn_b = PeerConn::new(
-        1,
-        client_ctx.clone(),
-        client_tunnel_b,
-        peer_session_store.clone(),
-    );
-    let mut server_conn_b =
-        PeerConn::new(2, server_ctx.clone(), server_tunnel_b, peer_session_store);
+    let mut client_conn_a = PeerConn::new(1, client_ctx.clone(), client_tunnel_a);
+    let mut server_conn_a = PeerConn::new(2, server_ctx.clone(), server_tunnel_a);
+    let mut client_conn_b = PeerConn::new(1, client_ctx.clone(), client_tunnel_b);
+    let mut server_conn_b = PeerConn::new(2, server_ctx.clone(), server_tunnel_b);
 
     let (client_a_ret, server_a_ret, client_b_ret, server_b_ret) = tokio::join!(
         client_conn_a.do_handshake_as_client(),
@@ -1126,15 +514,9 @@ async fn card_auth_handshake_pair(
     client_ctx: CardAuthTestContext,
     server_ctx: CardAuthTestContext,
 ) -> (PeerConn, PeerConn) {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = PeerConn::new(
-        1,
-        Arc::new(client_ctx),
-        client_tunnel,
-        peer_session_store.clone(),
-    );
-    let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel, peer_session_store);
+    let mut client = PeerConn::new(1, Arc::new(client_ctx), client_tunnel);
+    let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel);
     let (client_ret, server_ret) = tokio::join!(
         client.do_handshake_as_client(),
         server.do_handshake_as_server()
@@ -1426,7 +808,6 @@ async fn card_auth_survives_lost_response_with_challenge_retry() {
         ..Default::default()
     };
 
-    let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
     let dropped = Arc::new(AtomicUsize::new(0));
     let dropped_for_transform = dropped.clone();
@@ -1442,13 +823,8 @@ async fn card_auth_survives_lost_response_with_challenge_retry() {
         }),
     );
     let server_rejects = server_ctx.reject_reasons.clone();
-    let mut client = PeerConn::new(
-        1,
-        Arc::new(client_ctx),
-        client_tunnel,
-        peer_session_store.clone(),
-    );
-    let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel, peer_session_store);
+    let mut client = PeerConn::new(1, Arc::new(client_ctx), client_tunnel);
+    let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel);
     let (client_hs, server_hs) = tokio::join!(
         client.do_handshake_as_client(),
         server.do_handshake_as_server()
@@ -1492,7 +868,6 @@ async fn card_auth_discards_response_with_mismatched_challenge_echo() {
         ..Default::default()
     };
 
-    let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
     let corrupted = Arc::new(AtomicUsize::new(0));
     let corrupted_for_transform = corrupted.clone();
@@ -1519,13 +894,8 @@ async fn card_auth_discards_response_with_mismatched_challenge_echo() {
         }),
     );
     let server_rejects = server_ctx.reject_reasons.clone();
-    let mut client = PeerConn::new(
-        1,
-        Arc::new(client_ctx),
-        client_tunnel,
-        peer_session_store.clone(),
-    );
-    let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel, peer_session_store);
+    let mut client = PeerConn::new(1, Arc::new(client_ctx), client_tunnel);
+    let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel);
     let (client_hs, server_hs) = tokio::join!(
         client.do_handshake_as_client(),
         server.do_handshake_as_server()

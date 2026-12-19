@@ -10,9 +10,6 @@ mod shared_virtual_nic;
 mod ipv6_test;
 
 #[cfg(target_os = "linux")]
-mod credential_tests;
-
-#[cfg(target_os = "linux")]
 #[cfg(feature = "upnp")]
 mod upnp_test;
 

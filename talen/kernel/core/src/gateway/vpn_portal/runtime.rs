@@ -56,7 +56,6 @@ pub struct PortalRuntimeConfig {
 pub struct PortalSession {
     pub client_name: String,
     pub endpoint: watch::Receiver<String>,
-    pub identity_private_key: [u8; 32],
     pub from_client: mpsc::Receiver<Vec<u8>>,
     pub to_client: mpsc::Sender<Vec<u8>>,
 }
@@ -522,7 +521,6 @@ impl PortalModule {
                 name: client.name.clone(),
                 virtual_ip: client.virtual_ip,
                 groups: client.groups.clone(),
-                identity_private_key: session.identity_private_key,
             },
         )
         .await
@@ -934,7 +932,6 @@ mod tests {
         },
         peers::peer_manager::PeerManagerCore,
     };
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
     use std::{
         future::pending,
         sync::{
@@ -943,7 +940,6 @@ mod tests {
         },
     };
     use tokio::sync::{Notify, mpsc};
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     #[derive(Default)]
     struct RecordingEvents(std::sync::Mutex<Vec<CoreEvent>>);
@@ -1241,29 +1237,7 @@ mod tests {
     }
 
     fn network_runtime() -> (Arc<PeerManagerCore>, CoreRuntimeConfigStore) {
-        network_runtime_with_secure_mode(false)
-    }
-
-    fn secure_network_runtime() -> (Arc<PeerManagerCore>, CoreRuntimeConfigStore) {
-        network_runtime_with_secure_mode(true)
-    }
-
-    fn network_runtime_with_secure_mode(
-        secure_mode: bool,
-    ) -> (Arc<PeerManagerCore>, CoreRuntimeConfigStore) {
         let store = runtime_config();
-        if secure_mode {
-            let private = StaticSecret::from([42; 32]);
-            let public = PublicKey::from(&private);
-            store.update_peer_with(|peer| {
-                peer.runtime.secure_mode = Some(crate::proto::common::SecureModeConfig {
-                    enabled: true,
-                    local_private_key: Some(BASE64_STANDARD.encode(private.to_bytes())),
-                    local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-                    strict: false,
-                });
-            });
-        }
         let snapshot = store.snapshot();
         let runtime = snapshot.peer.runtime.clone();
         let mut portable = crate::peers::peer_manager::PortablePeerManagerConfig::new(runtime);
@@ -1277,13 +1251,11 @@ mod tests {
         let peer = Arc::new(
             PeerManagerCore::new(
                 portable,
-                Vec::new(),
                 store.clone(),
                 Arc::new(()),
                 packet_sender,
                 public_ipv6_runtime,
                 Arc::new(()),
-                None,
                 None,
                 Arc::new(()),
             )
@@ -1363,25 +1335,6 @@ mod tests {
         validate_clients(&config, runtime_config.snapshot().as_ref()).unwrap();
     }
 
-    #[test]
-    fn portal_session_debug_redacts_identity_private_key() {
-        let identity_private_key = [173u8; 32];
-        let (_to_runtime, from_client) = mpsc::channel(1);
-        let (to_client, _from_runtime) = mpsc::channel(1);
-        let (_endpoint_sender, endpoint) = tokio::sync::watch::channel("portal://alice".to_owned());
-        let session = PortalSession {
-            client_name: "alice".to_owned(),
-            endpoint,
-            identity_private_key,
-            from_client,
-            to_client,
-        };
-
-        let rendered = format!("{session:?}");
-        assert!(!rendered.contains("identity_private_key"));
-        assert!(!rendered.contains(&format!("{identity_private_key:?}")));
-    }
-
     #[tokio::test]
     async fn portal_session_publishes_virtual_ip_before_first_client_packet() {
         let (peer_manager, runtime_config) = network_runtime();
@@ -1404,7 +1357,6 @@ mod tests {
         let session = PortalSession {
             client_name: "alice".to_owned(),
             endpoint,
-            identity_private_key: [173u8; 32],
             from_client,
             to_client,
         };
@@ -1506,7 +1458,7 @@ mod tests {
 
     #[tokio::test]
     async fn portal_session_cancellation_runs_complete_cleanup() {
-        let (peer_manager, runtime_config) = secure_network_runtime();
+        let (peer_manager, runtime_config) = network_runtime();
         peer_manager.run().await.unwrap();
         let config = PortalRuntimeConfig {
             clients: vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
@@ -1522,13 +1474,9 @@ mod tests {
         let (_to_runtime, from_client) = mpsc::channel(1);
         let (to_client, _from_runtime) = mpsc::channel(1);
         let (_endpoint_sender, endpoint) = tokio::sync::watch::channel("portal://alice".to_owned());
-        let identity_private_key = [174u8; 32];
-        let identity_public_key =
-            *PublicKey::from(&StaticSecret::from(identity_private_key)).as_bytes();
         let session = PortalSession {
             client_name: "alice".to_owned(),
             endpoint,
-            identity_private_key,
             from_client,
             to_client,
         };
@@ -1563,12 +1511,6 @@ mod tests {
         })
         .await
         .expect("portal session did not become online");
-        assert!(
-            peer_manager
-                .credential_manager()
-                .is_pubkey_trusted(&identity_public_key)
-        );
-
         cancel.cancel();
         if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
             .await
@@ -1588,11 +1530,6 @@ mod tests {
             !peer_manager
                 .get_peer_map()
                 .has_direct_attached_peer(attached_peer_id)
-        );
-        assert!(
-            !peer_manager
-                .credential_manager()
-                .is_pubkey_trusted(&identity_public_key)
         );
         {
             let events = events.0.lock().unwrap();
@@ -1680,7 +1617,6 @@ mod tests {
         let session = PortalSession {
             client_name: "alice".to_owned(),
             endpoint,
-            identity_private_key: [175u8; 32],
             from_client,
             to_client,
         };

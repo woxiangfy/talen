@@ -131,37 +131,3 @@ impl TestConfigPatcher {
         talen_core::management::apply_config_patch(&self.core, patch, None).await
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use talen_core::config::{
-        normalize_secure_mode_config,
-        toml::{ConfigLoader as _, TomlConfig},
-    };
-
-    use super::*;
-
-    #[tokio::test]
-    async fn composition_preserves_secure_admin_identity() {
-        let config = TomlConfig::default();
-        config.set_secure_mode(Some(
-            normalize_secure_mode_config(crate::proto::common::SecureModeConfig {
-                enabled: true,
-                ..Default::default()
-            })
-            .unwrap(),
-        ));
-
-        let instance = TestInstance::new_with_process_runtime(config, CoreProcessRuntime::new());
-
-        assert_eq!(
-            instance
-                .get_global_ctx()
-                .config
-                .get_network_identity()
-                .network_secret
-                .as_deref(),
-            Some("")
-        );
-    }
-}

@@ -28,7 +28,6 @@ use crate::{
             PeerRuntimeSnapshot,
         },
         runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
-        toml::ManagedCredentialConfig,
     },
     events::CoreEventSink,
     foundation::task::ExternalTaskSignal,
@@ -56,13 +55,11 @@ use super::{
     conn::{
         peer_conn::{PeerConn, PeerConnId},
         peer_map::{PeerMap, direct_peer_info},
-        peer_session::PeerSessionStore,
     },
     context::{
         ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity, PeerContext,
         PeerPacketPolicy, PeerStunInfoSource,
     },
-    credential_manager::{CredentialManager, CredentialStorage},
     error::Error,
     foreign_network::client::ForeignNetworkClient,
     foreign_network::{ForeignNetworkEntryInfo, ForeignNetworkManager, ForeignNetworkRpcRegistrar},
@@ -83,7 +80,7 @@ use super::{
 };
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
 use crate::proto::peer_rpc::{
-    ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, GetIpListResponse, PeerIdentityType,
+    ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, GetIpListResponse,
     PeerInfoForGlobalMap, RouteForeignNetworkInfos, RouteForeignNetworkSummary,
 };
 
@@ -120,8 +117,6 @@ struct RpcTransport {
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
 
     encryptor: Arc<dyn Encryptor>,
-    is_secure_mode_enabled: bool,
-    secure_fallback_allowed: bool,
 }
 
 impl RpcTransport {
@@ -129,8 +124,6 @@ impl RpcTransport {
         my_peer_id: PeerId,
         peers: Weak<PeerMap>,
         encryptor: Arc<dyn Encryptor>,
-        is_secure_mode_enabled: bool,
-        secure_fallback_allowed: bool,
     ) -> Arc<Self> {
         let (peer_rpc_tspt_sender, peer_rpc_tspt_recv) = mpsc::unbounded_channel();
         Arc::new(Self {
@@ -139,8 +132,6 @@ impl RpcTransport {
             packet_recv: Mutex::new(peer_rpc_tspt_recv),
             peer_rpc_tspt_sender,
             encryptor,
-            is_secure_mode_enabled,
-            secure_fallback_allowed,
         })
     }
 
@@ -167,16 +158,7 @@ impl PeerRpcManagerTransport for RpcTransport {
             .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
             // if dst is directly connected, it's must not public server
             .unwrap_or(!peers.has_peer(dst_peer_id));
-        let dst_is_confirmed_legacy = route_info
-            .and_then(|x| x.feature_flag)
-            .is_some_and(|flags| !flags.secure_mode);
-        let should_encrypt_with_network_key = !is_dst_peer_public_server
-            && if self.is_secure_mode_enabled {
-                self.secure_fallback_allowed && dst_is_confirmed_legacy
-            } else {
-                true
-            };
-        if should_encrypt_with_network_key {
+        if !is_dst_peer_public_server {
             msg.try_for_each_packet_mut(|packet| self.encryptor.encrypt(packet))
                 .with_context(|| "encrypt failed")?;
         }
@@ -385,54 +367,21 @@ impl RouteAlgoInst {
     }
 }
 
-fn network_secret_digest_is_empty(network: &NetworkIdentity) -> bool {
-    network
-        .network_secret_digest
-        .as_ref()
-        .is_none_or(|d| d.iter().all(|b| *b == 0))
-}
-
 pub(crate) async fn add_new_peer_conn(
     peer_map: &PeerMap,
     local_identity: &NetworkIdentity,
-    local_secure_mode: bool,
     access_card: Option<Arc<AccessCardManager>>,
     mut peer_conn: PeerConn,
 ) -> Result<PeerId, Error> {
     let peer_identity = peer_conn.get_network_identity();
-    let conn_info = peer_conn.get_conn_info();
-    let peer_secure_mode = !conn_info.noise_remote_static_pubkey.is_empty();
 
-    if local_secure_mode != peer_secure_mode {
-        let allowed_legacy_fallback =
-            local_secure_mode && !peer_secure_mode && peer_conn.is_legacy_fallback_enabled();
-        if !allowed_legacy_fallback {
-            return Err(Error::SecretKeyError(
-                "same-network peers must use the same secure mode".to_string(),
-            ));
-        }
-    }
-
-    // For credential nodes, network_secret_digest is either None or all-zeros
-    // (all-zeros when received over the wire via handshake).
-    // In this case, only compare network_name.
-    let my_digest_empty = network_secret_digest_is_empty(local_identity);
-    let peer_digest_empty = network_secret_digest_is_empty(&peer_identity);
-
-    let identity_ok = if my_digest_empty || peer_digest_empty {
-        // Credential node: only check network_name
-        local_identity.network_name == peer_identity.network_name
-    } else {
-        local_identity == &peer_identity
-    };
-
-    if !identity_ok {
+    if local_identity != &peer_identity {
         return Err(Error::SecretKeyError(
             "network identity not match".to_string(),
         ));
     }
 
-    // Access-card admission (plan 5.1): after identity/secure-mode checks,
+    // Access-card admission (plan 5.1): after identity checks,
     // before PeerMap registration. Attached-ring channels are exempt.
     // Always invoke the auth phase for non-exempt connections, even without a
     // local card store, so a remote `card_auth_required` fails fast instead of
@@ -488,38 +437,6 @@ fn tasks_spawn_binding_cleanup(
         }
         manager.on_conn_closed(peer_id, conn_id);
     });
-}
-
-pub(crate) async fn close_untrusted_credential_peers<F>(
-    peer_map: &PeerMap,
-    network_name: &str,
-    mut is_pubkey_trusted: F,
-) where
-    F: FnMut(&[u8], &str) -> bool + Send,
-{
-    for peer_id in peer_map.list_peers() {
-        if !matches!(
-            peer_map.get_peer_identity_type(peer_id),
-            Some(PeerIdentityType::Credential)
-        ) {
-            continue;
-        }
-        let Some(peer) = peer_map.get_peer_by_id(peer_id) else {
-            continue;
-        };
-        let Some(pubkey) = peer.get_peer_public_key() else {
-            continue;
-        };
-
-        if is_pubkey_trusted(&pubkey, network_name) {
-            continue;
-        }
-
-        tracing::warn!(?peer_id, "closing untrusted credential peer");
-        if let Err(e) = peer_map.close_peer(peer_id).await {
-            tracing::warn!(?e, ?peer_id, "failed to close untrusted credential peer");
-        }
-    }
 }
 
 struct NicPacketProcessor {
@@ -840,7 +757,6 @@ pub struct PeerManagerCore {
     peer_connection_admission: PeerConnectionAdmission,
     outbound_packet_router: PeerOutboundPacketRouter,
     recent_traffic: RecentTrafficTracker,
-    peer_session_store: Arc<PeerSessionStore>,
     encryptor: Arc<dyn Encryptor + 'static>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
@@ -848,7 +764,6 @@ pub struct PeerManagerCore {
     context: Arc<CorePeerContext>,
     runtime_config: CoreRuntimeConfigStore,
     runtime_config_update: Mutex<()>,
-    is_secure_mode_enabled: bool,
     route: ArcRoute,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     network_name: String,
@@ -887,13 +802,11 @@ impl PeerManagerCore {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mut config: PortablePeerManagerConfig,
-        managed_credentials: Vec<ManagedCredentialConfig>,
         runtime_config: CoreRuntimeConfigStore,
         stun_info_source: Arc<dyn PeerStunInfoSource>,
         nic_channel: HostPacketSender,
         public_ipv6_runtime: Arc<CorePublicIpv6Runtime>,
         events: Arc<dyn CoreEventSink>,
-        credential_storage: Option<Arc<dyn CredentialStorage>>,
         access_card_storage: Option<Arc<dyn AccessCardStorage>>,
         foreign_rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
     ) -> anyhow::Result<Self> {
@@ -933,24 +846,7 @@ impl PeerManagerCore {
                 .as_ref()
                 .is_some_and(|digest| digest.iter().any(|byte| *byte != 0))
         {
-            anyhow::bail!("digest-only local identity requires credential key capabilities");
-        }
-        let is_secure_mode_enabled = runtime
-            .secure_mode
-            .as_ref()
-            .is_some_and(|secure| secure.enabled);
-        let is_credential_peer = runtime.network_identity.network_secret.is_none();
-        if is_credential_peer && !is_secure_mode_enabled {
-            anyhow::bail!("credential peer identity requires secure mode and a local keypair");
-        }
-        runtime.feature_flags.is_credential_peer = is_credential_peer;
-        if let Some(secure) = runtime.secure_mode.as_ref().filter(|secure| secure.enabled) {
-            let private_key = secure.private_key()?;
-            let public_key = secure.public_key()?;
-            let derived_public = x25519_dalek::PublicKey::from(&private_key);
-            if derived_public.as_bytes() != public_key.as_bytes() {
-                anyhow::bail!("secure mode public key does not match its private key");
-            }
+            anyhow::bail!("network_secret_digest without a network_secret is not supported");
         }
         let data_compress_algo = CompressorAlgo::try_from(flags.data_compress_algo())?;
         data_compress_algo.ensure_available()?;
@@ -997,14 +893,9 @@ impl PeerManagerCore {
             CorePeerContextAdapters {
                 stun_info_source: Some(stun_info_source),
                 events,
-                credential_storage,
                 access_card_storage,
             },
         ));
-        context
-            .credential_manager()
-            .install_initial_managed_credentials(&managed_credentials)
-            .map_err(anyhow::Error::msg)?;
         let peer_manager = Self::assemble(
             config.route_algo,
             my_peer_id,
@@ -1012,7 +903,6 @@ impl PeerManagerCore {
             public_ipv6_runtime,
             nic_channel,
             encryptor,
-            is_secure_mode_enabled,
             data_compress_algo,
             config.exit_nodes,
             config.foreign_context_default_flags,
@@ -1030,7 +920,6 @@ impl PeerManagerCore {
         public_ipv6_runtime: Arc<dyn PublicIpv6Runtime>,
         nic_channel: HostPacketSender,
         encryptor: Arc<dyn Encryptor + 'static>,
-        is_secure_mode_enabled: bool,
         data_compress_algo: CompressorAlgo,
         exit_nodes: Vec<IpAddr>,
         foreign_context_default_flags: Flags,
@@ -1045,17 +934,8 @@ impl PeerManagerCore {
             context.clone(),
             my_peer_id,
         ));
-        let peer_session_store = Arc::new(PeerSessionStore::new());
 
-        let secure_fallback_allowed =
-            crate::peers::context::legacy_fallback_encryptor(context.as_ref()).is_some();
-        let rpc_tspt = RpcTransport::new(
-            my_peer_id,
-            Arc::downgrade(&peers),
-            encryptor.clone(),
-            is_secure_mode_enabled,
-            secure_fallback_allowed,
-        );
+        let rpc_tspt = RpcTransport::new(my_peer_id, Arc::downgrade(&peers), encryptor.clone());
         let peer_rpc_mgr = Arc::new(super::peer_rpc::PeerRpcManager::new_with_stats_manager(
             rpc_tspt.clone(),
             stats_manager.clone(),
@@ -1073,7 +953,6 @@ impl PeerManagerCore {
             foreign_rpc_registrar,
             core_context.clone(),
             foreign_context_default_flags,
-            peer_session_store.clone(),
             packet_send.clone(),
             Arc::downgrade(&peers),
         ));
@@ -1167,7 +1046,6 @@ impl PeerManagerCore {
             Some(foreign_network_client.clone()),
             context.clone(),
             my_peer_id,
-            peer_session_store.clone(),
         );
         let recent_traffic = RecentTrafficTracker::new(my_peer_id);
         let peer_connection_admission = PeerConnectionAdmission::new(
@@ -1176,7 +1054,6 @@ impl PeerManagerCore {
             peers.clone(),
             foreign_network_client.clone(),
             foreign_network_manager.clone(),
-            peer_session_store.clone(),
             recent_traffic.clone(),
         );
         let route = route_algo_inst.route_arc();
@@ -1194,7 +1071,6 @@ impl PeerManagerCore {
             recent_traffic.clone(),
             traffic_metrics.clone(),
             acl_filter.clone(),
-            is_secure_mode_enabled,
             self_tx_counters.self_tx_packets.clone(),
             self_tx_counters.self_tx_bytes.clone(),
             self_tx_counters.compress_tx_bytes_before.clone(),
@@ -1218,7 +1094,6 @@ impl PeerManagerCore {
             peer_connection_admission,
             outbound_packet_router,
             recent_traffic,
-            peer_session_store,
             encryptor,
             data_compress_algo,
             exit_nodes,
@@ -1226,7 +1101,6 @@ impl PeerManagerCore {
             runtime_config: core_context.runtime_config_store(),
             runtime_config_update: Mutex::new(()),
             context: core_context,
-            is_secure_mode_enabled,
             route,
             traffic_metrics,
             network_name,
@@ -1236,10 +1110,6 @@ impl PeerManagerCore {
 
     pub fn my_peer_id(&self) -> PeerId {
         self.my_peer_id
-    }
-
-    pub(crate) fn credential_manager(&self) -> Arc<CredentialManager> {
-        self.context.credential_manager()
     }
 
     pub fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
@@ -1259,70 +1129,13 @@ impl PeerManagerCore {
         closed
     }
 
-    pub(crate) fn register_ephemeral_credential(
-        &self,
-        public_key: [u8; 32],
-        groups: Vec<String>,
-    ) -> anyhow::Result<uuid::Uuid> {
-        let credential_id = self
-            .credential_manager()
-            .register_ephemeral_credential(public_key, groups)
-            .map_err(anyhow::Error::msg)?;
-        self.notify_credential_changed();
-        Ok(credential_id)
-    }
-
-    pub(crate) async fn update_ephemeral_credential_groups(
-        &self,
-        credential_id: uuid::Uuid,
-        groups: Vec<String>,
-    ) -> Option<bool> {
-        let changed = self
-            .credential_manager()
-            .update_ephemeral_credential_groups(credential_id, groups)?;
-        if changed {
-            self.notify_credential_changed();
-            self.route.refresh_acl_groups().await;
-        }
-        Some(changed)
-    }
-
-    pub(crate) fn revoke_ephemeral_credential(&self, credential_id: uuid::Uuid) -> bool {
-        let revoked = self
-            .credential_manager()
-            .revoke_ephemeral_credential(credential_id);
-        if revoked {
-            self.notify_credential_changed();
-        }
-        revoked
-    }
-
-    pub(crate) async fn revoke_ephemeral_credential_and_refresh(
-        &self,
-        credential_id: uuid::Uuid,
-    ) -> bool {
-        let revoked = self.revoke_ephemeral_credential(credential_id);
-        if revoked {
-            self.route.refresh_acl_groups().await;
-        }
-        revoked
-    }
-
     pub fn stats_manager(&self) -> Arc<StatsManager> {
         self.context.stats_manager()
-    }
-
-    pub fn can_manage_credentials(&self) -> bool {
-        self.context.network_identity().network_secret.is_some()
     }
 
     pub(crate) fn set_avoid_relay_data_preference(&self, avoid_relay_data: bool) {
         self.context
             .set_avoid_relay_data_preference(avoid_relay_data);
-    }
-
-    pub fn notify_credential_changed(&self) {
-        self.context.issue_credential_changed();
     }
 
     pub async fn list_peer_snapshots(&self) -> Vec<PeerSnapshot> {
@@ -1418,10 +1231,9 @@ impl PeerManagerCore {
 
     pub async fn list_foreign_network_infos(
         &self,
-        include_trusted_keys: bool,
     ) -> std::collections::HashMap<String, ForeignNetworkEntryInfo> {
         self.foreign_network_manager
-            .list_foreign_network_infos(include_trusted_keys)
+            .list_foreign_network_infos()
             .await
     }
 
@@ -1544,20 +1356,10 @@ impl PeerManagerCore {
         configured_groups: &[String],
     ) -> anyhow::Result<()> {
         let source = source.snapshot();
-        let credential_peer = self.context.feature_flags().is_credential_peer;
-        let acl = if credential_peer {
-            source.services.acl.for_credential_peer()
-        } else {
-            source.services.acl.clone()
-        };
-        let (declarations, memberships, missing_group) = if credential_peer {
-            (Vec::new(), Vec::new(), None)
-        } else {
-            let declarations = source.peer.acl_group_declarations.clone();
-            let memberships = matching_group_memberships(&declarations, configured_groups);
-            let missing_group = first_missing_group(&memberships, configured_groups);
-            (declarations, memberships, missing_group)
-        };
+        let acl = source.services.acl.clone();
+        let declarations = source.peer.acl_group_declarations.clone();
+        let memberships = matching_group_memberships(&declarations, configured_groups);
+        let missing_group = first_missing_group(&memberships, configured_groups);
         let current = self.runtime_config.snapshot();
         if current.services.acl == acl
             && current.peer.acl_group_declarations == declarations
@@ -1677,9 +1479,6 @@ impl PeerManagerCore {
         }
     }
 
-    pub fn get_peer_session_store(&self) -> Arc<PeerSessionStore> {
-        self.peer_session_store.clone()
-    }
     pub(crate) fn get_nic_channel(&self) -> HostPacketSender {
         self.nic_channel.clone()
     }
@@ -2004,8 +1803,6 @@ impl PeerManagerCore {
 
     async fn start_peer_recv(&self) {
         let packet_recv = self.packet_recv.lock().await.take().unwrap();
-        let is_credential_node =
-            self.context.network_identity().network_secret.is_none() && self.is_secure_mode_enabled;
         let router = PeerPacketRouter::new(
             packet_recv,
             self.my_peer_id,
@@ -2018,9 +1815,7 @@ impl PeerManagerCore {
             self.data_compress_algo,
             self.acl_filter.clone(),
             self.context.clone(),
-            self.is_secure_mode_enabled,
             self.route.clone(),
-            is_credential_node,
             self.traffic_metrics.clone(),
             self.context.stats_manager(),
             self.network_name.clone(),
@@ -2054,7 +1849,6 @@ impl PeerManagerCore {
             self.relay_peer_map.clone(),
             self.recent_traffic.clone(),
             self.foreign_network_client.clone(),
-            self.peer_session_store.clone(),
             self.context.clone(),
             self.traffic_metrics.clone(),
         )
@@ -2129,7 +1923,6 @@ pub(crate) struct PeerConnectionAdmission {
     peers: Arc<PeerMap>,
     foreign_network_client: Arc<ForeignNetworkClient>,
     foreign_network_manager: Arc<ForeignNetworkManager>,
-    peer_session_store: Arc<PeerSessionStore>,
     recent_traffic: RecentTrafficTracker,
     reserved_my_peer_id_map: DashMap<String, PeerId>,
 }
@@ -2141,7 +1934,6 @@ impl PeerConnectionAdmission {
         peers: Arc<PeerMap>,
         foreign_network_client: Arc<ForeignNetworkClient>,
         foreign_network_manager: Arc<ForeignNetworkManager>,
-        peer_session_store: Arc<PeerSessionStore>,
         recent_traffic: RecentTrafficTracker,
     ) -> Self {
         Self {
@@ -2150,7 +1942,6 @@ impl PeerConnectionAdmission {
             peers,
             foreign_network_client,
             foreign_network_manager,
-            peer_session_store,
             recent_traffic,
             reserved_my_peer_id_map: DashMap::new(),
         }
@@ -2167,7 +1958,6 @@ impl PeerConnectionAdmission {
             self.context.clone(),
             tunnel,
             peer_id_hint,
-            self.peer_session_store.clone(),
             origin,
         );
         peer.do_handshake_as_client().await?;
@@ -2182,21 +1972,9 @@ impl PeerConnectionAdmission {
             ));
         }
         if is_local_network {
-            let local_secure_mode = self
-                .context
-                .secure_mode()
-                .as_ref()
-                .map(|cfg| cfg.enabled)
-                .unwrap_or(false);
             let access_card = self.context.access_card_manager();
-            let peer_id = add_new_peer_conn(
-                self.peers.as_ref(),
-                &local_identity,
-                local_secure_mode,
-                access_card,
-                peer,
-            )
-            .await?;
+            let peer_id =
+                add_new_peer_conn(self.peers.as_ref(), &local_identity, access_card, peer).await?;
             self.recent_traffic.clear(peer_id);
         } else {
             self.foreign_network_client.add_new_peer_conn(peer).await?;
@@ -2224,7 +2002,6 @@ impl PeerConnectionAdmission {
             self.context.clone(),
             tunnel,
             None,
-            self.peer_session_store.clone(),
             origin,
         );
         let mut reserved_peer_id_network_name = None;
@@ -2279,16 +2056,7 @@ impl PeerConnectionAdmission {
         }
         let peer_id = conn.get_peer_id();
         let conn_id = conn.get_conn_id();
-        let trusted_foreign_credential =
-            matches!(conn.get_peer_identity_type(), PeerIdentityType::Credential)
-                && self
-                    .foreign_network_manager
-                    .is_existing_credential_pubkey_trusted(
-                        &peer_network_name,
-                        &conn.get_conn_info().noise_remote_static_pubkey,
-                    );
-        let foreign_network_allowed =
-            conn.matches_local_network_secret() || trusted_foreign_credential;
+        let foreign_network_allowed = conn.matches_local_network_secret();
 
         if !is_local_network && self.context.flags().private_mode && !foreign_network_allowed {
             self.release_reserved_peer_id(&peer_network_name);
@@ -2298,16 +2066,9 @@ impl PeerConnectionAdmission {
         }
 
         let add_peer_ret = if is_local_network {
-            let local_secure_mode = self
-                .context
-                .secure_mode()
-                .as_ref()
-                .map(|cfg| cfg.enabled)
-                .unwrap_or(false);
             match add_new_peer_conn(
                 self.peers.as_ref(),
                 &local_identity,
-                local_secure_mode,
                 self.context.access_card_manager(),
                 conn,
             )
@@ -2452,7 +2213,6 @@ pub(crate) struct PeerMaintenanceTasks {
     relay_peer_map: Arc<RelayPeerMap>,
     recent_traffic: RecentTrafficTracker,
     foreign_network_client: Arc<ForeignNetworkClient>,
-    peer_session_store: Arc<PeerSessionStore>,
     context: ArcPeerContext,
     traffic_metrics: Arc<TrafficMetricRecorder>,
 }
@@ -2463,7 +2223,6 @@ impl PeerMaintenanceTasks {
         relay_peer_map: Arc<RelayPeerMap>,
         recent_traffic: RecentTrafficTracker,
         foreign_network_client: Arc<ForeignNetworkClient>,
-        peer_session_store: Arc<PeerSessionStore>,
         context: ArcPeerContext,
         traffic_metrics: Arc<TrafficMetricRecorder>,
     ) -> Self {
@@ -2472,7 +2231,6 @@ impl PeerMaintenanceTasks {
             relay_peer_map,
             recent_traffic,
             foreign_network_client,
-            peer_session_store,
             context,
             traffic_metrics,
         }
@@ -2480,10 +2238,7 @@ impl PeerMaintenanceTasks {
 
     pub async fn spawn_into(self, tasks: &Mutex<JoinSet<()>>) {
         self.spawn_clean_peer_without_conn_routine(tasks).await;
-        self.spawn_relay_session_gc_routine(tasks).await;
         self.spawn_recent_traffic_gc_routine(tasks).await;
-        self.spawn_peer_session_gc_routine(tasks).await;
-        self.spawn_credential_gc_routine(tasks).await;
         self.spawn_access_card_gc_routine(tasks).await;
         self.spawn_traffic_metrics_gc_routine(tasks).await;
     }
@@ -2530,16 +2285,6 @@ impl PeerMaintenanceTasks {
         });
     }
 
-    async fn spawn_relay_session_gc_routine(&self, tasks: &Mutex<JoinSet<()>>) {
-        let relay_peer_map = self.relay_peer_map.clone();
-        tasks.lock().await.spawn(async move {
-            loop {
-                relay_peer_map.evict_idle_sessions(std::time::Duration::from_secs(60));
-                crate::foundation::time::sleep(std::time::Duration::from_secs(30)).await;
-            }
-        });
-    }
-
     async fn spawn_recent_traffic_gc_routine(&self, tasks: &Mutex<JoinSet<()>>) {
         let recent_traffic = self.recent_traffic.clone();
         let peers = self.peer_map.clone();
@@ -2554,39 +2299,6 @@ impl PeerMaintenanceTasks {
                     }
                 });
                 crate::foundation::time::sleep(std::time::Duration::from_secs(30)).await;
-            }
-        });
-    }
-
-    async fn spawn_peer_session_gc_routine(&self, tasks: &Mutex<JoinSet<()>>) {
-        let peer_session_store = self.peer_session_store.clone();
-        tasks.lock().await.spawn(async move {
-            loop {
-                crate::foundation::time::sleep(std::time::Duration::from_secs(60)).await;
-                peer_session_store.evict_unused_sessions();
-            }
-        });
-    }
-
-    async fn spawn_credential_gc_routine(&self, tasks: &Mutex<JoinSet<()>>) {
-        let context = self.context.clone();
-        let peer_map = self.peer_map.clone();
-        tasks.lock().await.spawn(async move {
-            loop {
-                if context.network_identity().network_secret.is_some() {
-                    if context.remove_expired_credentials() {
-                        context.issue_credential_changed();
-                    }
-
-                    let network_name = context.network_name();
-                    close_untrusted_credential_peers(
-                        peer_map.as_ref(),
-                        &network_name,
-                        |pubkey, network_name| context.is_pubkey_trusted(pubkey, network_name),
-                    )
-                    .await;
-                }
-                crate::foundation::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
     }
@@ -2626,16 +2338,13 @@ pub(crate) async fn try_compress_and_encrypt(
     compress_algo: CompressorAlgo,
     encryptor: &Arc<dyn Encryptor + 'static>,
     msg: &mut ZCPacket,
-    secure_mode_enabled: bool,
 ) -> Result<(), Error> {
     let compressor = DefaultCompressor {};
     compressor
         .compress(msg, compress_algo)
         .await
         .with_context(|| "compress failed")?;
-    if !secure_mode_enabled {
-        encryptor.encrypt(msg).with_context(|| "encrypt failed")?;
-    }
+    encryptor.encrypt(msg).with_context(|| "encrypt failed")?;
     Ok(())
 }
 
@@ -2670,7 +2379,6 @@ pub(crate) struct PeerOutboundPacketRouter {
     recent_traffic: RecentTrafficTracker,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     acl_filter: Arc<AclFilter>,
-    is_secure_mode_enabled: bool,
     counters: PeerOutboundPacketRouterCounters,
     send_congestion_log: std::sync::Mutex<SendCongestionLog>,
 }
@@ -2691,7 +2399,6 @@ impl PeerOutboundPacketRouter {
         recent_traffic: RecentTrafficTracker,
         traffic_metrics: Arc<TrafficMetricRecorder>,
         acl_filter: Arc<AclFilter>,
-        is_secure_mode_enabled: bool,
         self_tx_packets: CounterHandle,
         self_tx_bytes: CounterHandle,
         compress_tx_bytes_before: CounterHandle,
@@ -2713,7 +2420,6 @@ impl PeerOutboundPacketRouter {
             recent_traffic,
             traffic_metrics,
             acl_filter,
-            is_secure_mode_enabled,
             counters: PeerOutboundPacketRouterCounters {
                 self_tx_packets,
                 self_tx_bytes,
@@ -2857,13 +2563,7 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-        )
-        .await?;
+        try_compress_and_encrypt(self.data_compress_algo, &self.encryptor, &mut msg).await?;
 
         self.counters
             .compress_tx_bytes_after
@@ -3055,13 +2755,7 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-        )
-        .await?;
+        try_compress_and_encrypt(self.data_compress_algo, &self.encryptor, &mut msg).await?;
 
         self.counters
             .compress_tx_bytes_after
@@ -3210,10 +2904,7 @@ pub(crate) struct PeerPacketRouter {
     compress_algo: CompressorAlgo,
     acl_filter: Arc<AclFilter>,
     context: ArcPeerContext,
-    secure_mode_enabled: bool,
-    secure_fallback_allowed: bool,
     route: ArcRoute,
-    is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
     counters: PeerPacketRouterCounters,
@@ -3233,9 +2924,7 @@ impl PeerPacketRouter {
         compress_algo: CompressorAlgo,
         acl_filter: Arc<AclFilter>,
         context: ArcPeerContext,
-        secure_mode_enabled: bool,
         route: ArcRoute,
-        is_credential_node: bool,
         traffic_metrics: Arc<TrafficMetricRecorder>,
         stats_mgr: Arc<StatsManager>,
         network_name: String,
@@ -3245,8 +2934,6 @@ impl PeerPacketRouter {
         compress_tx_bytes_after: CounterHandle,
     ) -> Self {
         let label_set = LabelSet::new().with_label_type(LabelType::NetworkName(network_name));
-        let secure_fallback_allowed =
-            crate::peers::context::legacy_fallback_encryptor(context.as_ref()).is_some();
         Self {
             packet_recv,
             my_peer_id,
@@ -3259,10 +2946,7 @@ impl PeerPacketRouter {
             compress_algo,
             acl_filter,
             context,
-            secure_mode_enabled,
-            secure_fallback_allowed,
             route,
-            is_credential_node,
             traffic_metrics,
             stats_mgr: stats_mgr.clone(),
             counters: PeerPacketRouterCounters {
@@ -3366,17 +3050,6 @@ impl PeerPacketRouter {
                 return;
             }
 
-            // Step 10b: credential nodes don't forward handshake packets
-            if self.is_credential_node
-                && (packet_type == PacketType::HandShake as u8
-                    || packet_type == PacketType::NoiseHandshakeMsg1 as u8
-                    || packet_type == PacketType::NoiseHandshakeMsg2 as u8
-                    || packet_type == PacketType::NoiseHandshakeMsg3 as u8)
-            {
-                tracing::debug!("credential node dropping forwarded handshake packet");
-                return;
-            }
-
             if hdr.forward_counter > 2 && hdr.is_latency_first() {
                 tracing::trace!(?hdr, "set_latency_first false because too many hop");
                 hdr.set_latency_first(false);
@@ -3398,13 +3071,8 @@ impl PeerPacketRouter {
                     || packet_type == PacketType::KcpSrc as u8
                     || packet_type == PacketType::KcpDst as u8
                 {
-                    let _ = try_compress_and_encrypt(
-                        self.compress_algo,
-                        &self.encryptor,
-                        &mut ret,
-                        self.secure_mode_enabled,
-                    )
-                    .await;
+                    let _ = try_compress_and_encrypt(self.compress_algo, &self.encryptor, &mut ret)
+                        .await;
                 }
 
                 self.counters
@@ -3460,45 +3128,9 @@ impl PeerPacketRouter {
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
         let from_peer_id = header.from_peer_id.get();
-        let is_encrypted = header.is_encrypted();
-        if packet_type == PacketType::RelayHandshake as u8
-            || packet_type == PacketType::RelayHandshakeAck as u8
-        {
-            let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
+        if let Err(e) = self.encryptor.decrypt(&mut ret) {
+            tracing::error!(?e, "decrypt failed");
             return;
-        }
-        if !self.secure_mode_enabled {
-            if let Err(e) = self.encryptor.decrypt(&mut ret) {
-                tracing::error!(?e, "decrypt failed");
-                return;
-            }
-        } else if is_encrypted {
-            // A confirmed legacy peer always uses the network-key cipher on
-            // relayed packets, even if a stale Noise session from before a
-            // rollback is still cached.
-            let use_legacy_fallback = self.secure_fallback_allowed
-                && self
-                    .relay_peer_map
-                    .is_peer_confirmed_legacy(from_peer_id)
-                    .await;
-            if use_legacy_fallback {
-                if let Err(e) = self.encryptor.decrypt(&mut ret) {
-                    tracing::warn!(?from_peer_id, ?e, "legacy network-key decrypt failed");
-                    return;
-                }
-            } else {
-                match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        tracing::error!("secure session not found");
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::error!(?e, "secure decrypt failed");
-                        return;
-                    }
-                }
-            }
         }
 
         self.counters.self_rx_bytes.add(buf_len as u64);
@@ -3753,16 +3385,6 @@ impl RouteInterface for PeerManagerRouteInterface {
         }
     }
 
-    async fn get_peer_public_key(&self, peer_id: PeerId) -> Option<Vec<u8>> {
-        let peer_map = self.peers.upgrade()?;
-        peer_map.get_peer_public_key(peer_id)
-    }
-
-    async fn get_peer_identity_type(&self, peer_id: PeerId) -> Option<PeerIdentityType> {
-        let peer_map = self.peers.upgrade()?;
-        peer_map.get_peer_identity_type(peer_id)
-    }
-
     async fn list_foreign_networks(&self) -> ForeignNetworkRouteInfoMap {
         let ret = ForeignNetworkRouteInfoMap::new();
         let Some(foreign_network_manager) = self.foreign_network_manager.upgrade() else {
@@ -3880,10 +3502,8 @@ mod tests {
         time::Duration,
     };
 
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
     use dashmap::DashMap;
     use quanta::Instant;
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     use super::*;
     use crate::{
@@ -3891,7 +3511,7 @@ mod tests {
         config::{CoreConfig, IpPrefix, NetworkIdentity, NodeConfig, ProxyNetworkConfig},
         host::packet::{HostPacketSender, host_packet_channel},
         peers::context::{PeerContext, PeerEvent},
-        peers::route::{RouteInterfaceBox, RoutePeerIdentity},
+        peers::route::RouteInterfaceBox,
         proto::common::{PeerFeatureFlag, StunInfo},
         proto::peer_rpc::RoutePeerInfo,
     };
@@ -3910,13 +3530,11 @@ mod tests {
             let stun_info_source = Arc::new(RuntimeConfigStunInfoSource(runtime_config.clone()));
             Self::new(
                 config,
-                Vec::new(),
                 runtime_config,
                 stun_info_source,
                 nic_channel,
                 public_ipv6_runtime,
                 Arc::new(()),
-                None,
                 None,
                 Arc::new(()),
             )
@@ -4097,19 +3715,7 @@ mod tests {
             },
             stun_info: StunInfo::default(),
             feature_flags: PeerFeatureFlag::default(),
-            secure_mode: None,
             host_routing: HostRoutingPolicy::default(),
-        }
-    }
-
-    fn credential_secure_mode() -> crate::proto::common::SecureModeConfig {
-        let private = StaticSecret::from([7; 32]);
-        let public = PublicKey::from(&private);
-        crate::proto::common::SecureModeConfig {
-            enabled: true,
-            local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-            local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-            strict: false,
         }
     }
 
@@ -4132,7 +3738,7 @@ mod tests {
         assert_eq!(core.context.network_name(), "portable-net");
         assert_ne!(core.context.instance_id(), uuid::Uuid::nil());
         assert_eq!(core.data_compress_algo, CompressorAlgo::None);
-        assert!(core.list_foreign_network_infos(false).await.is_empty());
+        assert!(core.list_foreign_network_infos().await.is_empty());
 
         core.run().await.unwrap();
         let route = core.route_algo_inst.ospf_route().unwrap();
@@ -4528,13 +4134,11 @@ mod tests {
 
         let core = PeerManagerCore::new(
             config,
-            Vec::new(),
             runtime_config,
             Arc::new(()),
             packet_tx,
             public_ipv6_runtime,
             events.clone(),
-            None,
             None,
             Arc::new(()),
         )
@@ -4574,83 +4178,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn credential_peer_policy_sync_excludes_group_material() {
-        let mut runtime = portable_runtime_config("portable-net");
-        runtime.network_identity.network_secret = None;
-        runtime.network_identity.network_secret_digest = None;
-        runtime.secure_mode = Some(credential_secure_mode());
-        let core = Arc::new(build_portable_for_test(runtime).unwrap());
-
-        let acl = crate::proto::acl::Acl {
-            acl_v1: Some(crate::proto::acl::AclV1 {
-                chains: Vec::new(),
-                group: Some(crate::proto::acl::GroupInfo {
-                    declares: vec![crate::proto::acl::GroupIdentity {
-                        group_name: "ops".to_owned(),
-                        group_secret: "ops-secret".to_owned(),
-                    }],
-                    members: vec!["ops".to_owned()],
-                }),
-            }),
-        };
-        let mut services = CoreRuntimeConfig::default();
-        services.acl.acl = Some(acl.clone());
-        let mut source_peer = core.runtime_config.snapshot().peer.as_ref().clone();
-        source_peer.set_acl_groups(Some(&acl));
-        let source = CoreRuntimeConfigStore::new(services, Arc::new(source_peer));
-
-        core.follow_network_policy(source.clone(), vec!["ops".to_owned()])
-            .await
-            .unwrap();
-
-        let applied = core.runtime_config.snapshot();
-        assert!(applied.peer.acl_group_declarations.is_empty());
-        assert!(applied.peer.peer_group_memberships.is_empty());
-        assert!(
-            applied
-                .services
-                .acl
-                .acl
-                .as_ref()
-                .unwrap()
-                .acl_v1
-                .as_ref()
-                .unwrap()
-                .group
-                .is_none()
-        );
-
-        source.update_services(|services| {
-            services.acl.tcp_whitelist = vec!["22".to_owned()];
-        });
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let applied = core.runtime_config.snapshot();
-                if applied.services.acl.tcp_whitelist == ["22"] {
-                    assert!(
-                        applied
-                            .services
-                            .acl
-                            .acl
-                            .as_ref()
-                            .unwrap()
-                            .acl_v1
-                            .as_ref()
-                            .unwrap()
-                            .group
-                            .is_none()
-                    );
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        core.clear_resources().await;
-    }
-
-    #[tokio::test]
     async fn node_snapshot_exposes_normalized_runtime_state() {
         let instance_id = uuid::Uuid::from_u128(0x00112233445566778899aabbccddeeff);
         let mut runtime = portable_runtime_config("portable-net");
@@ -4685,79 +4212,6 @@ mod tests {
                 "portable-node".to_owned(),
                 Some("10.20.0.91/16".parse::<cidr::Ipv4Inet>().unwrap().into()),
             )
-        );
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_auth_uses_managed_credentials() {
-        let admin_a = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
-        let admin_b = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
-        let generated = admin_a.credential_manager().generate_credential(
-            vec!["guest".to_owned()],
-            false,
-            Vec::new(),
-            Duration::from_secs(3600),
-        );
-        let private_bytes: [u8; 32] = BASE64_STANDARD
-            .decode(generated.secret)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let public_key = PublicKey::from(&StaticSecret::from(private_bytes));
-
-        assert!(
-            admin_a
-                .context
-                .is_pubkey_trusted(public_key.as_bytes(), "portable-net")
-        );
-        assert!(
-            !admin_a
-                .context
-                .is_pubkey_trusted(public_key.as_bytes(), "other")
-        );
-        let trusted = admin_a.context.trusted_credential_pubkeys("secret");
-        assert_eq!(trusted.len(), 1);
-
-        let propagated_key = trusted[0].credential.as_ref().unwrap().pubkey.clone();
-        admin_b.context.update_trusted_keys(
-            std::collections::HashMap::from([(
-                propagated_key.clone(),
-                crate::peers::context::TrustedKeyMetadata {
-                    source: crate::peers::context::TrustedKeySource::OspfCredential,
-                    expiry_unix: None,
-                },
-            )]),
-            "portable-net",
-        );
-        assert!(
-            admin_b
-                .context
-                .is_pubkey_trusted(&propagated_key, "portable-net")
-        );
-        assert!(admin_b.context.is_pubkey_trusted_with_source(
-            &propagated_key,
-            "portable-net",
-            crate::peers::context::TrustedKeySource::OspfCredential,
-        ));
-        assert!(!admin_b.context.is_pubkey_trusted_with_source(
-            &propagated_key,
-            "portable-net",
-            crate::peers::context::TrustedKeySource::OspfNode,
-        ));
-
-        assert!(
-            admin_a
-                .credential_manager()
-                .revoke_credential(&generated.credential_id)
-                .unwrap()
-        );
-        admin_b
-            .context
-            .update_trusted_keys(std::collections::HashMap::new(), "portable-net");
-        assert!(
-            !admin_b
-                .context
-                .is_pubkey_trusted(&propagated_key, "portable-net")
         );
     }
 
@@ -4842,10 +4296,6 @@ mod tests {
             None
         }
 
-        async fn get_peer_identity(&self, _peer_id: PeerId) -> Option<RoutePeerIdentity> {
-            None
-        }
-
         async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
             quanta::Instant::now()
         }
@@ -4919,45 +4369,6 @@ mod tests {
         let mut digest_mismatch = portable_runtime_config("portable-net");
         digest_mismatch.network_identity.network_secret_digest = Some([1; 32]);
         assert!(build_portable_for_test(digest_mismatch).is_err());
-
-        let mut secure_without_keys = portable_runtime_config("portable-net");
-        secure_without_keys.secure_mode = Some(crate::proto::common::SecureModeConfig {
-            enabled: true,
-            ..Default::default()
-        });
-        assert!(build_portable_for_test(secure_without_keys).is_err());
-
-        let mut mismatched_keys = portable_runtime_config("portable-net");
-        mismatched_keys.secure_mode = Some(credential_secure_mode());
-        mismatched_keys
-            .secure_mode
-            .as_mut()
-            .unwrap()
-            .local_public_key = Some(BASE64_STANDARD.encode([9; 32]));
-        assert!(build_portable_for_test(mismatched_keys).is_err());
-
-        let mut credential_without_secure_mode = portable_runtime_config("portable-net");
-        credential_without_secure_mode
-            .network_identity
-            .network_secret = None;
-        credential_without_secure_mode
-            .network_identity
-            .network_secret_digest = None;
-        assert!(build_portable_for_test(credential_without_secure_mode).is_err());
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_accepts_credential_client_config() {
-        let mut runtime = portable_runtime_config("portable-net");
-        runtime.network_identity.network_secret = None;
-        runtime.network_identity.network_secret_digest = None;
-        runtime.secure_mode = Some(credential_secure_mode());
-
-        let core = build_portable_for_test(runtime).unwrap();
-        assert!(core.context.feature_flags().is_credential_peer);
-        assert!(core.context.network_identity().network_secret.is_none());
-        assert!(core.is_secure_mode_enabled);
-        core.clear_resources().await;
     }
 
     #[tokio::test]
@@ -5140,11 +4551,6 @@ mod tests {
             PacketType::Ping,
             PacketType::Pong,
             PacketType::HandShake,
-            PacketType::NoiseHandshakeMsg1,
-            PacketType::NoiseHandshakeMsg2,
-            PacketType::NoiseHandshakeMsg3,
-            PacketType::RelayHandshake,
-            PacketType::RelayHandshakeAck,
         ] {
             assert!(!is_relay_data_packet(packet_type as u8));
         }

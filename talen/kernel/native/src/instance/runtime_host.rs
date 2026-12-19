@@ -222,12 +222,9 @@ mod tests {
         let runtime_host = runtime_host(global_ctx.clone());
         let mut events = runtime_host.subscribe_event();
 
-        global_ctx.issue_event(GlobalCtxEvent::CredentialChanged);
+        global_ctx.issue_event(GlobalCtxEvent::PeerAdded(7));
 
-        assert_eq!(
-            events.try_recv().unwrap(),
-            GlobalCtxEvent::CredentialChanged
-        );
+        assert_eq!(events.try_recv().unwrap(), GlobalCtxEvent::PeerAdded(7));
     }
 
     #[cfg(feature = "web-client")]

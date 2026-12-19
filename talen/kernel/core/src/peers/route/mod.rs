@@ -21,8 +21,8 @@ use crate::{
     proto::{
         core_peer::peer::{ListPublicIpv6InfoResponse, Route as CoreRoute},
         peer_rpc::{
-            ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, PeerIdentityType,
-            RouteForeignNetworkInfos, RouteForeignNetworkSummary, RoutePeerInfo,
+            ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, RouteForeignNetworkInfos,
+            RouteForeignNetworkSummary, RoutePeerInfo,
         },
     },
 };
@@ -32,29 +32,6 @@ pub enum NextHopPolicy {
     #[default]
     LeastHop,
     LeastCost,
-}
-
-pub struct RoutePeerIdentity {
-    pub peer_id: PeerId,
-    pub noise_static_pubkey: Option<[u8; 32]>,
-    pub is_credential_peer: bool,
-    /// Explicit secure-mode capability from the route feature flags.
-    /// `None` means the feature flags are not converged yet, not legacy.
-    pub secure_mode: Option<bool>,
-}
-
-impl From<&RoutePeerInfo> for RoutePeerIdentity {
-    fn from(info: &RoutePeerInfo) -> Self {
-        Self {
-            peer_id: info.peer_id,
-            noise_static_pubkey: info.noise_static_pubkey.as_slice().try_into().ok(),
-            is_credential_peer: info
-                .feature_flag
-                .as_ref()
-                .is_some_and(|flags| flags.is_credential_peer),
-            secure_mode: info.feature_flag.as_ref().map(|flags| flags.secure_mode),
-        }
-    }
 }
 
 pub type ForeignNetworkRouteInfoMap =
@@ -68,12 +45,6 @@ pub trait RouteInterface {
         false
     }
     async fn close_peer(&self, _peer_id: PeerId) {}
-    async fn get_peer_public_key(&self, _peer_id: PeerId) -> Option<Vec<u8>> {
-        None
-    }
-    async fn get_peer_identity_type(&self, _peer_id: PeerId) -> Option<PeerIdentityType> {
-        None
-    }
     async fn list_foreign_networks(&self) -> ForeignNetworkRouteInfoMap {
         DashMap::new()
     }
@@ -189,8 +160,6 @@ pub trait Route {
 
     async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;
 
-    async fn get_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity>;
-
     async fn get_peer_info_last_update_time(&self) -> Instant;
 
     fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>>;
@@ -250,10 +219,6 @@ impl Route for DisabledRoute {
     }
 
     async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
-        panic!("mock route")
-    }
-
-    async fn get_peer_identity(&self, _peer_id: PeerId) -> Option<RoutePeerIdentity> {
         panic!("mock route")
     }
 

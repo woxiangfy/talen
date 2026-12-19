@@ -9,17 +9,15 @@ use std::{
     sync::Arc,
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use parking_lot::Mutex as StdMutex;
-use tokio::{runtime::Handle, sync::Mutex, task::JoinHandle};
+use tokio::{runtime::Handle, sync::Mutex};
 use tokio_util::sync::CancellationToken;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::{
     config::{
         IpPrefix, PeerId,
         peers::PeerRuntimeSnapshot,
-        runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfig, CoreRuntimeConfigStore},
+        runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
     },
     host::packet::{HostPacket, HostPacketReceiver, host_packet_channel},
     packet::ZCPacket,
@@ -37,9 +35,6 @@ pub struct AttachedPeerConfig {
     pub name: String,
     pub virtual_ip: cidr::Ipv4Inet,
     pub groups: Vec<String>,
-    /// Identity key supplied by the caller. It stays stable for one attached
-    /// runtime; replacing the runtime may deliberately rotate the identity.
-    pub identity_private_key: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -57,105 +52,8 @@ struct CleanupPause {
     finished: tokio::sync::Notify,
 }
 
-struct AttachedCredentialRegistration {
-    network_peer_manager: Arc<PeerManagerCore>,
-    credential_id: Option<uuid::Uuid>,
-    policy_task: Option<JoinHandle<()>>,
-}
-
-impl AttachedCredentialRegistration {
-    fn register(
-        network_peer_manager: Arc<PeerManagerCore>,
-        network_runtime_config: CoreRuntimeConfigStore,
-        public_key: [u8; 32],
-        configured_groups: Vec<String>,
-    ) -> anyhow::Result<Self> {
-        let mut peer_changes = network_runtime_config.subscribe_peer_runtime_changes();
-        let groups = effective_credential_groups(
-            network_runtime_config.snapshot().as_ref(),
-            &configured_groups,
-        );
-        let credential_id =
-            network_peer_manager.register_ephemeral_credential(public_key, groups)?;
-        let task_peer_manager = network_peer_manager.clone();
-        let policy_task = tokio::spawn(async move {
-            while peer_changes.changed().await.is_ok() {
-                let _ = peer_changes.borrow_and_update();
-                let groups = effective_credential_groups(
-                    network_runtime_config.snapshot().as_ref(),
-                    &configured_groups,
-                );
-                if task_peer_manager
-                    .update_ephemeral_credential_groups(credential_id, groups)
-                    .await
-                    .is_none()
-                {
-                    return;
-                }
-            }
-        });
-        Ok(Self {
-            network_peer_manager,
-            credential_id: Some(credential_id),
-            policy_task: Some(policy_task),
-        })
-    }
-
-    async fn close(mut self) {
-        if let Some(policy_task) = self.policy_task.take() {
-            policy_task.abort();
-            let _ = policy_task.await;
-        }
-        if let Some(credential_id) = self.credential_id.take() {
-            self.network_peer_manager
-                .revoke_ephemeral_credential_and_refresh(credential_id)
-                .await;
-        }
-    }
-
-    fn revoke(&mut self) {
-        if let Some(credential_id) = self.credential_id.take() {
-            self.network_peer_manager
-                .revoke_ephemeral_credential(credential_id);
-        }
-    }
-}
-
-impl Drop for AttachedCredentialRegistration {
-    fn drop(&mut self) {
-        if let Some(policy_task) = self.policy_task.take() {
-            policy_task.abort();
-        }
-        self.revoke();
-    }
-}
 struct AttachedCleanupResources {
     connections: AttachedConnections,
-    credential_registration: Option<AttachedCredentialRegistration>,
-}
-
-fn effective_credential_groups(
-    network: &CoreInstanceRuntimeConfig,
-    configured_groups: &[String],
-) -> Vec<String> {
-    network
-        .peer
-        .acl_group_declarations
-        .iter()
-        .filter(|declaration| configured_groups.contains(&declaration.group_name))
-        .map(|declaration| declaration.group_name.clone())
-        .collect()
-}
-
-fn build_attached_services(
-    network: &CoreRuntimeConfig,
-    credential_peer: bool,
-) -> CoreRuntimeConfig {
-    let mut services = network.clone();
-    if credential_peer {
-        services.acl = services.acl.for_credential_peer();
-    }
-    services
 }
 
 /// One complete EasyTier peer connected to another manager in process.
@@ -183,17 +81,8 @@ impl AttachedPeerRuntime {
     ) -> anyhow::Result<Arc<Self>> {
         let runtime_handle = Handle::current();
         let network = network_runtime_config.snapshot();
-        let (peer_snapshot, credential_public_key) = build_peer_snapshot(&network, &config)?;
-        let credential_registration = match credential_public_key {
-            Some(public_key) => Some(AttachedCredentialRegistration::register(
-                network_peer_manager.clone(),
-                network_runtime_config.clone(),
-                public_key,
-                config.groups.clone(),
-            )?),
-            None => None,
-        };
-        let services = build_attached_services(&network.services, credential_public_key.is_some());
+        let peer_snapshot = build_peer_snapshot(&network, &config)?;
+        let services = network.services.clone();
         let runtime_config = CoreRuntimeConfigStore::new(services, Arc::new(peer_snapshot.clone()));
         let (packet_sender, packet_receiver) = host_packet_channel();
         let public_ipv6_runtime =
@@ -206,13 +95,11 @@ impl AttachedPeerRuntime {
                 exit_nodes: Vec::new(),
                 foreign_context_default_flags: flags,
             },
-            Vec::new(),
             runtime_config,
             Arc::new(()),
             packet_sender,
             public_ipv6_runtime,
             Arc::new(()),
-            None,
             None,
             Arc::new(()),
         )?;
@@ -268,10 +155,7 @@ impl AttachedPeerRuntime {
             network_peer_manager,
             peer_manager,
             packet_receiver: Mutex::new(packet_receiver),
-            cleanup_resources: StdMutex::new(Some(AttachedCleanupResources {
-                connections,
-                credential_registration,
-            })),
+            cleanup_resources: StdMutex::new(Some(AttachedCleanupResources { connections })),
             cleanup_done: CancellationToken::new(),
             runtime_handle,
             closed: CancellationToken::new(),
@@ -282,14 +166,6 @@ impl AttachedPeerRuntime {
 
     pub fn peer_id(&self) -> PeerId {
         self.peer_manager.my_peer_id()
-    }
-    #[cfg(test)]
-    fn credential_id(&self) -> Option<uuid::Uuid> {
-        self.cleanup_resources
-            .lock()
-            .as_ref()
-            .and_then(|resources| resources.credential_registration.as_ref())
-            .and_then(|registration| registration.credential_id)
     }
 
     /// Receives one packet addressed to the attached peer after routing and ACL.
@@ -323,10 +199,7 @@ impl AttachedPeerRuntime {
         let Some(resources) = self.cleanup_resources.lock().take() else {
             return;
         };
-        let AttachedCleanupResources {
-            connections,
-            credential_registration,
-        } = resources;
+        let AttachedCleanupResources { connections } = resources;
         let network_peer_manager = self.network_peer_manager.clone();
         let peer_manager = self.peer_manager.clone();
         let cleanup_done = self.cleanup_done.clone().drop_guard();
@@ -334,22 +207,15 @@ impl AttachedPeerRuntime {
         let cleanup_pause = self.cleanup_pause.lock().clone();
         self.runtime_handle.spawn(async move {
             let _cleanup_done = cleanup_done;
-            let connection_cleanup = async move {
-                #[cfg(test)]
-                if let Some(pause) = cleanup_pause.as_ref() {
-                    pause.started.notify_one();
-                    pause.resume.notified().await;
-                }
-                cleanup(network_peer_manager, peer_manager, connections).await;
-                #[cfg(test)]
-                if let Some(pause) = cleanup_pause {
-                    pause.finished.notify_one();
-                }
-            };
-            if let Some(credential_registration) = credential_registration {
-                tokio::join!(connection_cleanup, credential_registration.close());
-            } else {
-                connection_cleanup.await;
+            #[cfg(test)]
+            if let Some(pause) = cleanup_pause.as_ref() {
+                pause.started.notify_one();
+                pause.resume.notified().await;
+            }
+            cleanup(network_peer_manager, peer_manager, connections).await;
+            #[cfg(test)]
+            if let Some(pause) = cleanup_pause {
+                pause.finished.notify_one();
             }
         });
     }
@@ -387,7 +253,7 @@ fn ipv4_destination(payload: &[u8]) -> anyhow::Result<Ipv4Addr> {
 fn build_peer_snapshot(
     network: &CoreInstanceRuntimeConfig,
     config: &AttachedPeerConfig,
-) -> anyhow::Result<(PeerRuntimeSnapshot, Option<[u8; 32]>)> {
+) -> anyhow::Result<PeerRuntimeSnapshot> {
     network
         .peer
         .runtime
@@ -429,33 +295,10 @@ fn build_peer_snapshot(
     snapshot.flags.relay_all_peer_rpc = false;
     snapshot.flags.disable_relay_data = true;
     snapshot.flags.p2p_only = false;
-    snapshot.pinned_peers.clear();
     snapshot.avoid_relay_data_preference = true;
     snapshot.peer_group_memberships.clear();
 
-    let credential_public_key = if snapshot
-        .runtime
-        .secure_mode
-        .as_ref()
-        .is_some_and(|secure| secure.enabled)
-    {
-        let private = StaticSecret::from(config.identity_private_key);
-        let public = PublicKey::from(&private);
-        snapshot.runtime.network_identity.network_secret = None;
-        snapshot.runtime.network_identity.network_secret_digest = None;
-        snapshot.hmac_secret_digest = false;
-        snapshot.acl_group_declarations.clear();
-        snapshot.runtime.secure_mode = Some(crate::proto::common::SecureModeConfig {
-            enabled: true,
-            local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-            local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-            strict: false,
-        });
-        Some(*public.as_bytes())
-    } else {
-        None
-    };
-    Ok((snapshot, credential_public_key))
+    Ok(snapshot)
 }
 
 async fn cleanup(
@@ -536,23 +379,6 @@ mod tests {
     fn peer_manager_with_acl(
         tcp_whitelist: Vec<String>,
     ) -> (Arc<PeerManagerCore>, CoreRuntimeConfigStore) {
-        peer_manager_with_acl_and_secure(tcp_whitelist, false)
-    }
-
-    fn peer_manager_with_acl_and_secure(
-        tcp_whitelist: Vec<String>,
-        secure_mode_enabled: bool,
-    ) -> (Arc<PeerManagerCore>, CoreRuntimeConfigStore) {
-        let secure_mode = secure_mode_enabled.then(|| {
-            let private = StaticSecret::from([99u8; 32]);
-            let public = PublicKey::from(&private);
-            crate::proto::common::SecureModeConfig {
-                enabled: true,
-                local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-                local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-                strict: false,
-            }
-        });
         let runtime = PeerRuntimeConfig {
             core: CoreConfig {
                 node: NodeConfig {
@@ -574,7 +400,6 @@ mod tests {
             ),
             stun_info: StunInfo::default(),
             feature_flags: PeerFeatureFlag::default(),
-            secure_mode,
             host_routing: HostRoutingPolicy::default(),
         };
         let mut portable = PortablePeerManagerConfig::new(runtime);
@@ -608,13 +433,11 @@ mod tests {
         let peer_manager = Arc::new(
             PeerManagerCore::new(
                 portable,
-                Vec::new(),
                 store.clone(),
                 Arc::new(()),
                 packet_sender,
                 public_ipv6_runtime,
                 Arc::new(()),
-                None,
                 None,
                 Arc::new(()),
             )
@@ -637,12 +460,6 @@ mod tests {
             address: address.into(),
             prefix_len: 24,
         });
-        if let Some(secure) = snapshot.runtime.secure_mode.as_mut() {
-            let private = StaticSecret::from([address.octets()[3]; 32]);
-            secure.local_private_key = Some(BASE64_STANDARD.encode(private.as_bytes()));
-            secure.local_public_key =
-                Some(BASE64_STANDARD.encode(PublicKey::from(&private).as_bytes()));
-        }
         let flags = snapshot.flags.clone();
         let store =
             CoreRuntimeConfigStore::new(CoreRuntimeConfig::default(), Arc::new(snapshot.clone()));
@@ -656,13 +473,11 @@ mod tests {
                     exit_nodes: Vec::new(),
                     foreign_context_default_flags: flags,
                 },
-                Vec::new(),
                 store,
                 Arc::new(()),
                 sender,
                 public_ipv6,
                 Arc::new(()),
-                None,
                 None,
                 Arc::new(()),
             )
@@ -679,8 +494,8 @@ mod tests {
         (peer, receiver)
     }
 
-    async fn check_attached_peer_exit_nodes(secure: bool) {
-        let (network, store) = peer_manager_with_acl_and_secure(Vec::new(), secure);
+    async fn check_attached_peer_exit_nodes() {
+        let (network, store) = peer_manager_with_acl(Vec::new());
         network.run().await.unwrap();
         let first_ip = Ipv4Addr::new(10, 82, 0, 10);
         let second_ip = Ipv4Addr::new(10, 82, 0, 11);
@@ -695,7 +510,6 @@ mod tests {
                 name: "exit-node-client".to_owned(),
                 virtual_ip: attached_ipv4(client_ip),
                 groups: vec!["ops".to_owned()],
-                identity_private_key: [2; 32],
             },
         )
         .await
@@ -790,12 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn attached_peer_inherits_exit_nodes_and_updates() {
-        check_attached_peer_exit_nodes(false).await;
-    }
-
-    #[tokio::test]
-    async fn secure_attached_peer_inherits_exit_nodes_and_updates() {
-        check_attached_peer_exit_nodes(true).await;
+        check_attached_peer_exit_nodes().await;
     }
 
     async fn wait_for_route(
@@ -874,8 +683,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secure_attached_peer_updates_groups_with_declarations() {
-        let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
+    async fn attached_peer_updates_groups_with_declarations() {
+        let (network_peer_manager, store) = peer_manager_with_acl(Vec::new());
         network_peer_manager.run().await.unwrap();
         let attached = AttachedPeerRuntime::connect(
             network_peer_manager.clone(),
@@ -884,7 +693,6 @@ mod tests {
                 name: "group-update".to_owned(),
                 virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 2)),
                 groups: vec!["ops".to_owned(), "audit".to_owned()],
-                identity_private_key: [2; 32],
             },
         )
         .await
@@ -899,37 +707,6 @@ mod tests {
         wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &["audit", "ops"]).await;
 
         store.update_peer_with(|peer| peer.acl_group_declarations.clear());
-
-        wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &[]).await;
-        attached.close().await;
-        network_peer_manager.clear_resources().await;
-    }
-
-    #[tokio::test]
-    async fn ephemeral_credential_group_update_refreshes_route() {
-        let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
-        network_peer_manager.run().await.unwrap();
-        let attached = AttachedPeerRuntime::connect(
-            network_peer_manager.clone(),
-            store,
-            AttachedPeerConfig {
-                name: "direct-group-update".to_owned(),
-                virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 2)),
-                groups: vec!["ops".to_owned()],
-                identity_private_key: [5; 32],
-            },
-        )
-        .await
-        .unwrap();
-        wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &["ops"]).await;
-        let credential_id = attached.credential_id().unwrap();
-
-        assert_eq!(
-            network_peer_manager
-                .update_ephemeral_credential_groups(credential_id, Vec::new())
-                .await,
-            Some(true)
-        );
 
         wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &[]).await;
         attached.close().await;
@@ -968,88 +745,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_credential_registration_revokes_credential() {
-        let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
-        let credential_public_key = *PublicKey::from(&StaticSecret::from([4; 32])).as_bytes();
-
-        let registration = AttachedCredentialRegistration::register(
-            network_peer_manager.clone(),
-            store,
-            credential_public_key,
-            vec!["ops".to_owned()],
-        )
-        .unwrap();
-        assert!(
-            network_peer_manager
-                .credential_manager()
-                .is_pubkey_trusted(&credential_public_key)
-        );
-
-        drop(registration);
-
-        assert!(
-            !network_peer_manager
-                .credential_manager()
-                .is_pubkey_trusted(&credential_public_key)
-        );
-    }
-
-    #[tokio::test]
-    async fn secure_attached_runtime_removes_admin_and_group_secrets() {
-        let (_network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
-        let network = store.snapshot();
-        let config = AttachedPeerConfig {
-            name: "sanitized".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 2)),
-            groups: vec!["ops".to_owned()],
-            identity_private_key: [3; 32],
-        };
-
-        let (snapshot, credential_public_key) =
-            build_peer_snapshot(network.as_ref(), &config).unwrap();
-        let services = build_attached_services(&network.services, credential_public_key.is_some());
-
-        assert!(credential_public_key.is_some());
-        assert!(snapshot.runtime.network_identity.network_secret.is_none());
-        assert!(
-            snapshot
-                .runtime
-                .network_identity
-                .network_secret_digest
-                .is_none()
-        );
-        assert!(snapshot.peer_group_memberships.is_empty());
-        assert!(snapshot.acl_group_declarations.is_empty());
-        assert!(
-            services
-                .acl
-                .acl
-                .as_ref()
-                .unwrap()
-                .acl_v1
-                .as_ref()
-                .unwrap()
-                .group
-                .is_none()
-        );
-        assert!(
-            network
-                .services
-                .acl
-                .acl
-                .as_ref()
-                .unwrap()
-                .acl_v1
-                .as_ref()
-                .unwrap()
-                .group
-                .is_some()
-        );
-    }
-
-    #[tokio::test]
     async fn attached_peer_uses_its_own_cidr_when_host_uses_dhcp() {
-        let (_network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
+        let (_network_peer_manager, store) = peer_manager_with_acl(Vec::new());
         store.update_peer_with(|peer| peer.runtime.core.routes.ipv4 = None);
         store.update_services(|services| services.dhcp_ipv4 = true);
         let network = store.snapshot();
@@ -1057,10 +754,9 @@ mod tests {
             name: "wireguard-client".to_owned(),
             virtual_ip: "10.90.0.2/16".parse().unwrap(),
             groups: vec!["ops".to_owned()],
-            identity_private_key: [3; 32],
         };
 
-        let (snapshot, _) = build_peer_snapshot(network.as_ref(), &config).unwrap();
+        let snapshot = build_peer_snapshot(network.as_ref(), &config).unwrap();
 
         assert_eq!(
             snapshot.runtime.core.routes.ipv4,
@@ -1069,52 +765,6 @@ mod tests {
                 prefix_len: 16,
             })
         );
-    }
-
-    #[tokio::test]
-    async fn secure_attached_peer_uses_credential_identity_and_granted_groups() {
-        let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
-        network_peer_manager.run().await.unwrap();
-        let identity_private_key = [1; 32];
-        let credential_public_key =
-            *PublicKey::from(&StaticSecret::from(identity_private_key)).as_bytes();
-        assert!(
-            !network_peer_manager
-                .credential_manager()
-                .is_pubkey_trusted(&credential_public_key)
-        );
-
-        let attached = AttachedPeerRuntime::connect(
-            network_peer_manager.clone(),
-            store,
-            AttachedPeerConfig {
-                name: "credential".to_owned(),
-                virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 2)),
-                groups: vec!["ops".to_owned()],
-                identity_private_key,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            network_peer_manager
-                .credential_manager()
-                .is_pubkey_trusted(&credential_public_key)
-        );
-
-        assert!(
-            !attached.peer_manager.can_manage_credentials(),
-            "Secure-Mode attached peer retained administrator credentials"
-        );
-        wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &["ops"]).await;
-
-        attached.close().await;
-        assert!(
-            !network_peer_manager
-                .credential_manager()
-                .is_pubkey_trusted(&credential_public_key)
-        );
-        network_peer_manager.clear_resources().await;
     }
 
     #[tokio::test]
@@ -1139,7 +789,6 @@ mod tests {
                 name: "first".to_owned(),
                 virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 2)),
                 groups: vec!["ops".to_owned()],
-                identity_private_key: [1; 32],
             },
         )
         .await
@@ -1151,7 +800,6 @@ mod tests {
                 name: "second".to_owned(),
                 virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 3)),
                 groups: Vec::new(),
-                identity_private_key: [2; 32],
             },
         )
         .await
@@ -1225,7 +873,6 @@ mod tests {
                 name: "reconnected".to_owned(),
                 virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 4)),
                 groups: vec!["ops".to_owned()],
-                identity_private_key: [3; 32],
             },
         )
         .await
@@ -1246,7 +893,6 @@ mod tests {
     async fn cancelled_close_can_be_awaited_again() {
         let (network_peer_manager, store) = peer_manager();
         network_peer_manager.run().await.unwrap();
-        let identity_private_key = [6; 32];
         let attached = AttachedPeerRuntime::connect(
             network_peer_manager.clone(),
             store,
@@ -1254,7 +900,6 @@ mod tests {
                 name: "cancelled-close".to_owned(),
                 virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 4)),
                 groups: Vec::new(),
-                identity_private_key,
             },
         )
         .await
@@ -1321,7 +966,6 @@ mod tests {
                 name: "closed-receiver".to_owned(),
                 virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 4)),
                 groups: Vec::new(),
-                identity_private_key: [3; 32],
             },
         )
         .await
@@ -1353,7 +997,6 @@ mod tests {
                 name: "dropped".to_owned(),
                 virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 4)),
                 groups: Vec::new(),
-                identity_private_key: [3; 32],
             },
         )
         .await
@@ -1376,69 +1019,6 @@ mod tests {
             false,
         )
         .await;
-        network_peer_manager.clear_resources().await;
-    }
-
-    #[tokio::test]
-    async fn dropping_secure_attached_peer_refreshes_route_trust_before_disconnect() {
-        let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
-        network_peer_manager.run().await.unwrap();
-        let identity_private_key = [7; 32];
-        let credential_public_key =
-            *PublicKey::from(&StaticSecret::from(identity_private_key)).as_bytes();
-        let attached = AttachedPeerRuntime::connect(
-            network_peer_manager.clone(),
-            store,
-            AttachedPeerConfig {
-                name: "dropped-secure".to_owned(),
-                virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 5)),
-                groups: vec!["ops".to_owned()],
-                identity_private_key,
-            },
-        )
-        .await
-        .unwrap();
-        let peer_id = attached.peer_id();
-        wait_for_route(
-            &network_peer_manager,
-            peer_id,
-            Ipv4Addr::new(10, 82, 0, 5),
-            true,
-        )
-        .await;
-        wait_for_acl_groups(&network_peer_manager, peer_id, &["ops"]).await;
-
-        let pause = Arc::new(CleanupPause::default());
-        *attached.cleanup_pause.lock() = Some(pause.clone());
-        drop(attached);
-        pause.started.notified().await;
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while network_peer_manager
-                .credential_manager()
-                .is_pubkey_trusted(&credential_public_key)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("dropped attached credential remained trusted");
-        wait_for_route(
-            &network_peer_manager,
-            peer_id,
-            Ipv4Addr::new(10, 82, 0, 5),
-            false,
-        )
-        .await;
-        assert!(
-            !network_peer_manager
-                .get_peer_map()
-                .has_direct_attached_peer(peer_id),
-            "credential revocation did not refresh route trust before cleanup resumed"
-        );
-
-        pause.resume.notify_one();
-        pause.finished.notified().await;
         network_peer_manager.clear_resources().await;
     }
 }

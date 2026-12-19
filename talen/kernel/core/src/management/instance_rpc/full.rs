@@ -1,25 +1,23 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use talen_proto::{
     api::{
         config::ConfigRpc,
         instance::{
-            AccessCardManageRpc, AccessCardView, AclManageRpc, ConnectorManageRpc, CredentialInfo,
-            CredentialManageRpc, GenerateCredentialRequest, GenerateCredentialResponse,
+            AccessCardManageRpc, AccessCardView, AclManageRpc, ConnectorManageRpc,
             GetAclStatsRequest, GetAclStatsResponse, GetPrometheusStatsRequest,
             GetPrometheusStatsResponse, GetStatsRequest, GetStatsResponse, GetVpnPortalInfoRequest,
             GetVpnPortalInfoResponse, GetWhitelistRequest, GetWhitelistResponse,
             ImportOutboundAccessCardRequest, ImportOutboundAccessCardResponse,
-            IssueAccessCardRequest, IssueAccessCardResponse, ListCredentialsRequest,
-            ListCredentialsResponse, ListIssuedAccessCardsRequest, ListIssuedAccessCardsResponse,
-            ListMappedListenerRequest, ListMappedListenerResponse, ListOutboundAccessCardsRequest,
-            ListOutboundAccessCardsResponse, ListPortForwardRequest, ListPortForwardResponse,
-            MappedListener, MappedListenerManageRpc, MetricSnapshot, OutboundAccessCardView,
-            PeerManageRpc, PortForwardManageRpc, RemoveOutboundAccessCardRequest,
+            IssueAccessCardRequest, IssueAccessCardResponse, ListIssuedAccessCardsRequest,
+            ListIssuedAccessCardsResponse, ListMappedListenerRequest, ListMappedListenerResponse,
+            ListOutboundAccessCardsRequest, ListOutboundAccessCardsResponse,
+            ListPortForwardRequest, ListPortForwardResponse, MappedListener,
+            MappedListenerManageRpc, MetricSnapshot, OutboundAccessCardView, PeerManageRpc,
+            PortForwardManageRpc, RemoveOutboundAccessCardRequest,
             RemoveOutboundAccessCardResponse, RevokeAccessCardRequest, RevokeAccessCardResponse,
-            RevokeCredentialRequest, RevokeCredentialResponse, StatsRpc, UpdateAccessCardRequest,
-            UpdateAccessCardResponse, UpsertCredentialRequest, UpsertCredentialResponse,
-            VpnPortalClientInfo, VpnPortalClientState, VpnPortalInfo, VpnPortalRpc,
+            StatsRpc, UpdateAccessCardRequest, UpdateAccessCardResponse, VpnPortalClientInfo,
+            VpnPortalClientState, VpnPortalInfo, VpnPortalRpc,
         },
     },
     common::PortForwardConfigPb,
@@ -37,12 +35,7 @@ use crate::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, InstanceManager},
     },
-    peers::{
-        access_card_manager::CardState,
-        credential_manager::{
-            CredentialCreateOptions, CredentialInfo as CoreCredentialInfo, CredentialUpsertOptions,
-        },
-    },
+    peers::access_card_manager::CardState,
 };
 
 use super::InstanceManagementRpc;
@@ -96,9 +89,6 @@ where
         "api.instance.StatsRpcService" => {
             StatsRpc::json_call_method(&rpc, ctrl, method_name, payload).await
         }
-        "api.instance.CredentialManageRpcService" => {
-            CredentialManageRpc::json_call_method(&rpc, ctrl, method_name, payload).await
-        }
         "api.instance.AccessCardManageRpcService" => {
             AccessCardManageRpc::json_call_method(&rpc, ctrl, method_name, payload).await
         }
@@ -109,18 +99,6 @@ where
             service_name.to_owned(),
             service_name.to_owned(),
         )),
-    }
-}
-
-fn credential_info_to_api(info: CoreCredentialInfo) -> CredentialInfo {
-    CredentialInfo {
-        credential_id: info.credential_id,
-        groups: info.groups,
-        allow_relay: info.allow_relay,
-        expiry_unix: info.expiry_unix,
-        allowed_proxy_cidrs: info.allowed_proxy_cidrs,
-        reusable: info.reusable,
-        public_key_fingerprint: info.public_key_fingerprint,
     }
 }
 
@@ -318,86 +296,6 @@ where
             prometheus_text: self
                 .instance(request.instance.as_ref())?
                 .prometheus_metrics(),
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl<F, H> CredentialManageRpc for InstanceManagementRpc<F>
-where
-    F: InstanceFactory<Instance = CoreInstance<H>>,
-    H: CoreInstanceHost,
-{
-    type Controller = BaseController;
-
-    async fn generate_credential(
-        &self,
-        _: BaseController,
-        request: GenerateCredentialRequest,
-    ) -> rpc_types::error::Result<GenerateCredentialResponse> {
-        if request.ttl_seconds <= 0 {
-            return Err(anyhow::anyhow!("ttl_seconds must be positive").into());
-        }
-        let generated = self
-            .instance(request.instance.as_ref())?
-            .generate_credential(CredentialCreateOptions {
-                groups: request.groups,
-                allow_relay: request.allow_relay,
-                allowed_proxy_cidrs: request.allowed_proxy_cidrs,
-                ttl: Duration::from_secs(request.ttl_seconds as u64),
-                credential_id: request.credential_id,
-                reusable: request.reusable.unwrap_or(true),
-            })?;
-        Ok(GenerateCredentialResponse {
-            credential_id: generated.credential_id,
-            credential_secret: generated.secret,
-            expiry_unix: generated.expiry_unix,
-        })
-    }
-
-    async fn upsert_credential(
-        &self,
-        _: BaseController,
-        request: UpsertCredentialRequest,
-    ) -> rpc_types::error::Result<UpsertCredentialResponse> {
-        let changed = self
-            .instance(request.instance.as_ref())?
-            .upsert_credential(CredentialUpsertOptions {
-                credential_id: request.credential_id,
-                credential_secret: request.credential_secret,
-                groups: request.groups,
-                allow_relay: request.allow_relay,
-                allowed_proxy_cidrs: request.allowed_proxy_cidrs,
-                expiry_unix: request.expiry_unix,
-                reusable: request.reusable.unwrap_or(true),
-            })?;
-        Ok(UpsertCredentialResponse { changed })
-    }
-
-    async fn revoke_credential(
-        &self,
-        _: BaseController,
-        request: RevokeCredentialRequest,
-    ) -> rpc_types::error::Result<RevokeCredentialResponse> {
-        Ok(RevokeCredentialResponse {
-            success: self
-                .instance(request.instance.as_ref())?
-                .revoke_credential(&request.credential_id)?,
-        })
-    }
-
-    async fn list_credentials(
-        &self,
-        _: BaseController,
-        request: ListCredentialsRequest,
-    ) -> rpc_types::error::Result<ListCredentialsResponse> {
-        Ok(ListCredentialsResponse {
-            credentials: self
-                .instance(request.instance.as_ref())?
-                .credential_snapshots()
-                .into_iter()
-                .map(credential_info_to_api)
-                .collect(),
         })
     }
 }

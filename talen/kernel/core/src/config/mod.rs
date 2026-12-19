@@ -49,7 +49,6 @@ use std::{
 };
 
 use anyhow::Context as _;
-use base64::{Engine as _, prelude::BASE64_STANDARD};
 use optionize::Optionizable;
 use serde::{Deserialize, Serialize};
 use talen_proto::{CollectionExt, common as common_pb, core_config as pb};
@@ -100,44 +99,6 @@ impl MappedListenerPolicy {
             })
             .collect()
     }
-}
-
-/// Completes and validates the portable secure-mode key configuration.
-pub fn normalize_secure_mode_config(
-    mut config: common_pb::SecureModeConfig,
-) -> anyhow::Result<common_pb::SecureModeConfig> {
-    if config.strict && !config.enabled {
-        anyhow::bail!("secure_mode.strict requires secure_mode.enabled = true");
-    }
-    if !config.enabled {
-        return Ok(config);
-    }
-
-    let private_key = if config.local_private_key.is_none() {
-        let private = x25519_dalek::StaticSecret::random_from_rng(&mut rand::rng());
-        config.local_private_key = Some(BASE64_STANDARD.encode(private.as_bytes()));
-        private
-    } else {
-        config.private_key()?
-    };
-    let generated_public_key = x25519_dalek::PublicKey::from(&private_key);
-    let generated_public_key = BASE64_STANDARD.encode(generated_public_key.as_bytes());
-
-    match config.local_public_key.as_ref() {
-        None => config.local_public_key = Some(generated_public_key),
-        Some(configured_public_key) => {
-            config.public_key()?;
-            if configured_public_key != &generated_public_key {
-                anyhow::bail!(
-                    "local public key {} does not match generated public key {}",
-                    configured_public_key,
-                    generated_public_key
-                );
-            }
-        }
-    }
-
-    Ok(config)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,8 +569,6 @@ fn uuid_from_bytes(bytes: [u8; 16]) -> common_pb::Uuid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::prelude::BASE64_STANDARD;
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     fn digest(network_name: &str, network_secret: &str) -> NetworkSecretDigest {
         let mut digest = [0u8; 32];
@@ -715,98 +674,6 @@ mod tests {
                 .to_string()
                 .contains("mapped listener port is missing")
         );
-    }
-
-    #[test]
-    fn secure_mode_normalization_generates_missing_key_pair() {
-        let normalized = normalize_secure_mode_config(common_pb::SecureModeConfig {
-            enabled: true,
-            local_private_key: None,
-            local_public_key: None,
-            strict: false,
-        })
-        .unwrap();
-
-        let private_key = normalized.private_key().unwrap();
-        let public_key = normalized.public_key().unwrap();
-        assert_eq!(public_key, PublicKey::from(&private_key));
-    }
-
-    #[test]
-    fn secure_mode_normalization_preserves_existing_key_configuration() {
-        let private_key = StaticSecret::from([7; 32]);
-        let public_key = PublicKey::from(&private_key);
-        let config = common_pb::SecureModeConfig {
-            enabled: true,
-            local_private_key: Some(BASE64_STANDARD.encode(private_key.as_bytes())),
-            local_public_key: Some(BASE64_STANDARD.encode(public_key.as_bytes())),
-            strict: false,
-        };
-
-        assert_eq!(
-            normalize_secure_mode_config(config.clone()).unwrap(),
-            config
-        );
-    }
-
-    #[test]
-    fn secure_mode_normalization_rejects_mismatched_public_key() {
-        let private_key = StaticSecret::from([7; 32]);
-        let other_public_key = PublicKey::from(&StaticSecret::from([9; 32]));
-        let error = normalize_secure_mode_config(common_pb::SecureModeConfig {
-            enabled: true,
-            local_private_key: Some(BASE64_STANDARD.encode(private_key.as_bytes())),
-            local_public_key: Some(BASE64_STANDARD.encode(other_public_key.as_bytes())),
-            strict: false,
-        })
-        .unwrap_err()
-        .to_string();
-
-        assert!(
-            error.contains("does not match generated public key"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn disabled_secure_mode_does_not_validate_keys() {
-        let config = common_pb::SecureModeConfig {
-            enabled: false,
-            local_private_key: Some("not-base64".to_string()),
-            local_public_key: Some("not-base64".to_string()),
-            strict: false,
-        };
-
-        assert_eq!(
-            normalize_secure_mode_config(config.clone()).unwrap(),
-            config
-        );
-    }
-
-    #[test]
-    fn secure_mode_strict_requires_enabled() {
-        let error = normalize_secure_mode_config(common_pb::SecureModeConfig {
-            enabled: false,
-            strict: true,
-            ..Default::default()
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("secure_mode.strict"), "{error}");
-    }
-
-    #[test]
-    fn secure_mode_normalization_preserves_strict_flag() {
-        let normalized = normalize_secure_mode_config(common_pb::SecureModeConfig {
-            enabled: true,
-            strict: true,
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(normalized.enabled);
-        assert!(normalized.strict);
-        assert!(normalized.local_private_key.is_some());
-        assert!(normalized.local_public_key.is_some());
     }
 
     #[test]

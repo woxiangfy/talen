@@ -249,9 +249,6 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
                 );
             }
         }
-        GlobalCtxEvent::CredentialChanged => {
-            event!(info, "[{}] credential changed", instance_id);
-        }
     }
 }
 
@@ -268,7 +265,7 @@ mod tests {
         let (sender, events) = broadcast::channel(1);
         let task = tokio::spawn(log_events(Uuid::new_v4(), events));
 
-        sender.send(GlobalCtxEvent::CredentialChanged).unwrap();
+        sender.send(GlobalCtxEvent::PeerAdded(7)).unwrap();
         drop(sender);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await

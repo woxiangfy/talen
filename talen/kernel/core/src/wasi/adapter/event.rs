@@ -36,7 +36,6 @@ fn event_kind(event: &CoreEvent) -> &'static str {
         CoreEvent::PeerRemoved(_) => "peer_removed",
         CoreEvent::PeerConnAdded(_) => "peer_connection_added",
         CoreEvent::PeerConnRemoved(_) => "peer_connection_removed",
-        CoreEvent::CredentialChanged => "credential_changed",
         CoreEvent::ManualConnecting { .. } => "connecting",
         CoreEvent::ManualConnectError { .. } => "connect_error",
         CoreEvent::ListenerPlanFailed { .. } => "listener_plan_failed",

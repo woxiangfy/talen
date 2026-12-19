@@ -21,9 +21,7 @@ use crate::{
     },
     proto::{
         core_peer::peer::{PeerConnInfo, Route as CoreRoute},
-        peer_rpc::{
-            DirectConnectedPeerInfo, PeerIdentityType, PeerInfoForGlobalMap, RoutePeerInfo,
-        },
+        peer_rpc::{DirectConnectedPeerInfo, PeerInfoForGlobalMap, RoutePeerInfo},
     },
     tunnel::TunnelError,
 };
@@ -34,7 +32,7 @@ use super::{
 };
 use crate::peers::{
     PacketRecvChan,
-    route::{ArcRoute, NextHopPolicy, RoutePeerIdentity},
+    route::{ArcRoute, NextHopPolicy},
 };
 
 pub struct PeerMap {
@@ -292,18 +290,6 @@ impl PeerMap {
         None
     }
 
-    pub(crate) async fn get_route_peer_identity(
-        &self,
-        peer_id: PeerId,
-    ) -> Option<RoutePeerIdentity> {
-        for route in self.routes.read().await.iter() {
-            if let Some(identity) = route.get_peer_identity(peer_id).await {
-                return Some(identity);
-            }
-        }
-        None
-    }
-
     pub async fn get_origin_my_peer_id(
         &self,
         network_name: &str,
@@ -354,16 +340,6 @@ impl PeerMap {
     pub async fn get_peer_default_conn_id(&self, peer_id: PeerId) -> Option<PeerConnId> {
         self.get_peer_by_id(peer_id)
             .map(|p| p.get_default_conn_id())
-    }
-
-    pub fn get_peer_identity_type(&self, peer_id: PeerId) -> Option<PeerIdentityType> {
-        self.get_peer_by_id(peer_id)
-            .and_then(|p| p.get_peer_identity_type())
-    }
-
-    pub fn get_peer_public_key(&self, peer_id: PeerId) -> Option<Vec<u8>> {
-        self.get_peer_by_id(peer_id)
-            .and_then(|p| p.get_peer_public_key())
     }
 
     pub async fn close_peer_conn(
@@ -533,7 +509,6 @@ mod tests {
     use crate::{
         packet::{FlowKey, PacketType},
         peers::{
-            conn::peer_session::PeerSessionStore,
             context::PeerContext,
             create_packet_recv_chan,
             foreign_network::client::ForeignNetworkClient,
@@ -543,7 +518,6 @@ mod tests {
             route::{Route, RouteInterfaceBox},
             test_support::NoopPeerContext,
         },
-        proto::common::PeerFeatureFlag,
         tunnel::ring::create_ring_tunnel_pair,
     };
     use std::time::Duration;
@@ -566,9 +540,8 @@ mod tests {
     async fn connection_pair() -> (PeerConn, PeerConn) {
         let (left, right) = create_ring_tunnel_pair();
         let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
-        let sessions = Arc::new(PeerSessionStore::new());
-        let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
-        let mut server = PeerConn::new(2, context, right, sessions);
+        let mut client = PeerConn::new(1, context.clone(), left);
+        let mut server = PeerConn::new(2, context, right);
         let (sent, received) = tokio::join!(
             client.do_handshake_as_client(),
             server.do_handshake_as_server_ext(|_, _| Ok(())),
@@ -682,10 +655,6 @@ mod tests {
             self.0.clone()
         }
 
-        async fn get_peer_identity(&self, _peer_id: PeerId) -> Option<RoutePeerIdentity> {
-            self.0.as_ref().map(RoutePeerIdentity::from)
-        }
-
         async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
             quanta::Instant::now()
         }
@@ -696,43 +665,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_identity_uses_the_first_peer_record_even_if_its_key_is_invalid() {
-        let (sender, _receiver) = create_packet_recv_chan();
-        let peers = PeerMap::new(sender, Arc::new(NoopPeerContext::default()), 1);
-        for (pubkey, is_credential_peer) in [(vec![2; 32], false), (vec![3; 31], true)] {
-            let info = RoutePeerInfo {
-                peer_id: 2,
-                noise_static_pubkey: pubkey,
-                feature_flag: Some(PeerFeatureFlag {
-                    is_credential_peer,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            peers.add_route(Arc::new(TestRelayRoute(Some(info)))).await;
-        }
-        peers.add_route(Arc::new(TestRelayRoute(None))).await;
-
-        let identity = peers.get_route_peer_identity(2).await.unwrap();
-        assert_eq!(identity.peer_id, 2);
-        assert!(identity.is_credential_peer);
-        assert!(identity.noise_static_pubkey.is_none());
-    }
-
-    #[tokio::test]
     async fn empty_peer_uses_relay_before_periodic_cleanup() {
         let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
         let (sender, _receiver) = create_packet_recv_chan();
         let peers = Arc::new(PeerMap::new(sender.clone(), context.clone(), 1));
         let foreign = Arc::new(ForeignNetworkClient::new(context.clone(), sender, 1));
-        let sessions = Arc::new(PeerSessionStore::new());
-        let relay = new_relay_peer_map(
-            peers.clone(),
-            Some(foreign.clone()),
-            context.clone(),
-            1,
-            sessions.clone(),
-        );
+        let relay = new_relay_peer_map(peers.clone(), Some(foreign.clone()), context.clone(), 1);
         peers.add_route(Arc::new(TestRelayRoute(None))).await;
 
         let (sender, mut receiver) = create_packet_recv_chan();
@@ -740,8 +678,8 @@ mod tests {
         let mut direct_conn_ids = Vec::new();
         for peer_id in [2, 3] {
             let (left, right) = create_ring_tunnel_pair();
-            let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
-            let mut server = PeerConn::new(peer_id, context.clone(), right, sessions.clone());
+            let mut client = PeerConn::new(1, context.clone(), left);
+            let mut server = PeerConn::new(peer_id, context.clone(), right);
             let (left, right) = tokio::join!(
                 client.do_handshake_as_client(),
                 server.do_handshake_as_server_ext(|_, _| Ok(())),

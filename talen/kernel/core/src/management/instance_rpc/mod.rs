@@ -9,7 +9,6 @@ use talen_proto::{
         ListGlobalForeignNetworkResponse, ListPeerRequest, ListPeerResponse,
         ListPublicIpv6InfoRequest, ListPublicIpv6InfoResponse, ListRouteRequest, ListRouteResponse,
         NodeInfo, PeerInfo, PeerManageRpc, ShowNodeInfoRequest, ShowNodeInfoResponse,
-        TrustedKeyInfoPb, TrustedKeySourcePb,
         list_global_foreign_network_response::OneForeignNetwork,
     },
     rpc_types::{self, controller::BaseController},
@@ -24,7 +23,7 @@ use crate::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, InstanceManager},
     },
-    peers::{context::TrustedKeySource, foreign_network::ForeignNetworkEntryInfo},
+    peers::foreign_network::ForeignNetworkEntryInfo,
 };
 
 use super::resolve_instance;
@@ -382,18 +381,6 @@ fn foreign_network_info_to_api(info: ForeignNetworkEntryInfo) -> ForeignNetworkE
                 ..Default::default()
             })
             .collect(),
-        trusted_keys: info
-            .trusted_keys
-            .into_iter()
-            .map(|key| TrustedKeyInfoPb {
-                pubkey: key.pubkey,
-                source: match key.source {
-                    TrustedKeySource::OspfNode => TrustedKeySourcePb::OspfNode.into(),
-                    TrustedKeySource::OspfCredential => TrustedKeySourcePb::OspfCredential.into(),
-                },
-                expiry_unix: key.expiry_unix,
-            })
-            .collect(),
     }
 }
 
@@ -508,7 +495,7 @@ where
         Ok(ListForeignNetworkResponse {
             foreign_networks: self
                 .instance(request.instance.as_ref())?
-                .foreign_network_snapshots(request.include_trusted_keys)
+                .foreign_network_snapshots()
                 .await
                 .into_iter()
                 .map(|(network_name, info)| (network_name, foreign_network_info_to_api(info)))

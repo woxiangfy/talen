@@ -44,6 +44,7 @@ hickory-server = "0.25.2"
 # Keep HMAC/SHA2 on digest 0.10, shared by stun_codec 0.4 and snow 0.10.
 # Upgrade this crypto family together when those upstream constraints move.
 hmac = "0.12.1"
+hkdf = "0.12.4"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }

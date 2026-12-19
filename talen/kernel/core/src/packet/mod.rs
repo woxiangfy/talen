@@ -22,8 +22,6 @@ use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 use zerocopy::byteorder::*;
 
-use crate::peers::conn::peer_session::PeerSession;
-
 type DefaultEndian = LittleEndian;
 
 const fn max(a: usize, b: usize) -> usize {
@@ -108,11 +106,9 @@ pub enum PacketType {
     KcpDst = 12,
     QuicSrc = 16,
     QuicDst = 17,
-    NoiseHandshakeMsg1 = 13,
-    NoiseHandshakeMsg2 = 14,
-    NoiseHandshakeMsg3 = 15,
-    RelayHandshake = 20,
-    RelayHandshakeAck = 21,
+    // 13-15 (NoiseHandshakeMsg1-3) and 20-21 (RelayHandshake/Ack) were removed
+    // with the secure_mode ecosystem; the numbers stay reserved and must not be
+    // reused.
     // Access-card authentication, see peers/access_card_manager.rs.
     CardAuthChallenge = 22,
     CardAuthResponse = 23,
@@ -578,8 +574,6 @@ pub struct ZCPacket {
     /// Box the Vec header so ordinary packets only carry one extra pointer.
     #[allow(clippy::box_collection)]
     batch: Option<Box<Vec<ZCPacket>>>,
-    /// A locally selected relay session; encryption is deferred to the writer.
-    pub(crate) peer_session: Option<std::sync::Arc<PeerSession>>,
 }
 
 impl std::fmt::Debug for ZCPacket {
@@ -589,7 +583,6 @@ impl std::fmt::Debug for ZCPacket {
             .field("packet_type", &self.packet_type)
             .field("flow_hash", &self.flow_hash)
             .field("batch", &self.batch)
-            .field("peer_session", &self.peer_session.is_some())
             .finish()
     }
 }
@@ -669,7 +662,6 @@ impl ZCPacket {
             packet_type: ZCPacketType::NIC,
             flow_hash: None,
             batch: None,
-            peer_session: None,
         }
     }
 
@@ -679,7 +671,6 @@ impl ZCPacket {
             packet_type,
             flow_hash: None,
             batch: None,
-            peer_session: None,
         }
     }
 
@@ -935,7 +926,6 @@ impl ZCPacket {
             let mut packet = Self::new_from_buf(buf, target_packet_type);
             packet.flow_hash = self.flow_hash;
             packet.batch = self.batch.take();
-            packet.peer_session = self.peer_session.take();
             return packet;
         }
 

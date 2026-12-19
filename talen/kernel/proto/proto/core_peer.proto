@@ -26,11 +26,13 @@ message PeerConnInfo {
   bool is_client = 8;
   string network_name = 9;
   bool is_closed = 10;
-  bytes noise_local_static_pubkey = 11;
-  bytes noise_remote_static_pubkey = 12;
-  peer_rpc.SecureAuthLevel secure_auth_level = 13;
-  peer_rpc.PeerIdentityType peer_identity_type = 14;
   PeerConnFecStats fec = 15;
+
+  // 11-14 (noise_local/remote_static_pubkey, secure_auth_level,
+  // peer_identity_type) removed with the secure_mode ecosystem.
+  reserved 11 to 14;
+  reserved "noise_local_static_pubkey", "noise_remote_static_pubkey",
+    "secure_auth_level", "peer_identity_type";
 }
 
 

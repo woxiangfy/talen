@@ -5183,6 +5183,7 @@ dependencies = [
  "futures",
  "guarden",
  "hickory-proto",
+ "hkdf",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",

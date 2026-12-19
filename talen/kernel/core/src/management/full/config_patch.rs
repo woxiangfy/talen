@@ -1,7 +1,6 @@
 use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Context as _;
-use optionize::Optionized as _;
 use talen_proto::api::config::{
     self, AclPatch, ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, Patchable,
     PortForwardPatch, ProxyNetworkPatch, RoutePatch, UrlPatch, VpnPortalClientPatch,
@@ -15,7 +14,6 @@ use crate::{
         toml::{ConfigLoader as _, TomlConfig},
     },
     instance::{CoreInstance, CoreInstanceConfig, CoreInstanceHost, CoreInstanceState},
-    peers::credential_manager::CredentialManager,
 };
 
 #[async_trait::async_trait]
@@ -42,15 +40,11 @@ where
     let candidate = config.detached_snapshot();
     let parsed_prefix =
         parse_ipv6_public_addr_prefix_patch(patch.ipv6_public_addr_prefix.as_deref())?;
-    // Take the credential set out first so the host-facing copy below never
-    // clones secret material.
-    let mut patch = patch;
-    let managed_credentials = patch.managed_credentials.take();
-    let patch_for_host = patch_without_managed_credentials(&patch);
+    let patch_for_host = patch.clone();
 
     // Preserve the existing ordered partial-commit contract: earlier valid
     // sub-patches remain applied if a later sub-patch fails.
-    let patch_result: anyhow::Result<(bool, bool)> = async {
+    let patch_result: anyhow::Result<bool> = async {
         if !patch.port_forwards.is_empty() {
             patch_port_forwards(&candidate, patch.port_forwards)?;
             // Port forwards have fallible host resources. Reserve them before the
@@ -131,8 +125,6 @@ where
             candidate.set_ipv6_public_addr_prefix(prefix);
             provider_config_changed = true;
         }
-        let mut managed_credentials_changed = false;
-
         // Runs last so client validation sees the fully patched candidate,
         // including routes and the node IPv4 set earlier in this request.
         if !patch.vpn_portal_clients.is_empty() {
@@ -177,55 +169,7 @@ where
             config.replace_from_snapshot(&candidate);
         }
 
-        if let Some(managed) = &managed_credentials {
-            // Managed credential patch transaction: validate and reserve →
-            // persist → install. The reservation prevents base or ephemeral
-            // credential mutations from invalidating the replacement while
-            // the durable write is in flight, without holding a synchronous
-            // lock across the await. Dropping the replacement before install
-            // releases the reservation.
-            //
-            // Accepted consistency limits:
-            //
-            // 1. A persistence implementation may finish its write after this
-            //    RPC future is cancelled. The reservation is then released and
-            //    the running instance keeps its previous credentials even if
-            //    the durable file contains the replacement. A retry, controller
-            //    reconcile, or restart is required to converge; until then a
-            //    removed credential may remain trusted by the running instance.
-            //
-            // 2. This instance operation is not serialized with a process-level
-            //    instance overwrite. The built-in web reconciler serializes its
-            //    own actions, but independently concurrent admin RPCs are
-            //    last-writer-wins and may leave the running instance and durable
-            //    file on different config generations. A restart aligns runtime
-            //    with the file; controller reconcile is required to restore its
-            //    desired generation.
-            let credential_manager = instance.credential_manager();
-            let entries = managed
-                .entries
-                .iter()
-                .map(|credential| credential.clone().upgrade())
-                .collect::<Result<Vec<_>, _>>()?;
-            let replacement = credential_manager
-                .validate_managed_credentials(&entries)
-                .map_err(anyhow::Error::msg)?;
-            candidate.set_managed_credentials(entries);
-            validate_candidate(instance, &candidate)?;
-            // When durable storage is configured, persist before installing
-            // secret authority so a successful replacement survives restart.
-            if let Some(persistence) = persistence {
-                persistence
-                    .persist(instance.instance_id(), &candidate)
-                    .await?;
-            }
-            config.replace_from_snapshot(&candidate);
-            managed_credentials_changed =
-                CredentialManager::install_managed_credentials(replacement);
-        } else {
-            validate_persist_and_commit_candidate(instance, &config, &candidate, persistence)
-                .await?;
-        }
+        validate_persist_and_commit_candidate(instance, &config, &candidate, persistence).await?;
         let normalized = validate_candidate(instance, &candidate)?;
         let runtime = runtime_config_from_normalized(&normalized);
         if patch_for_host != InstanceConfigPatch::default() {
@@ -233,21 +177,18 @@ where
                 .instance_runtime
                 .synchronize_config(&patch_for_host, &runtime);
         }
-        Ok((provider_config_changed, managed_credentials_changed))
+        Ok(provider_config_changed)
     }
     .await;
 
     instance
         .update_runtime_config_under_operation(runtime_config_from_toml(instance, &config)?)
         .await?;
-    let (provider_config_changed, managed_credentials_changed) = patch_result?;
+    let provider_config_changed = patch_result?;
     if patch_for_host != InstanceConfigPatch::default() {
         instance
             .instance_runtime
             .publish_config_patch(patch_for_host);
-    }
-    if managed_credentials_changed {
-        instance.notify_credential_changed();
     }
     #[cfg(feature = "public-ipv6-provider")]
     if provider_config_changed && instance.state() == CoreInstanceState::Running {
@@ -276,12 +217,6 @@ fn patch_dns(
     crate::config::dns::compile_dns(&dns)?;
     candidate.set_dns(Some(dns));
     Ok(())
-}
-
-fn patch_without_managed_credentials(patch: &InstanceConfigPatch) -> InstanceConfigPatch {
-    let mut patch = patch.clone();
-    patch.managed_credentials = None;
-    patch
 }
 
 fn validate_candidate<H>(
@@ -384,27 +319,6 @@ fn trace_patchables<T: Debug>(patches: &[Patchable<T>]) {
             }
             None => tracing::warn!("ignored invalid configuration patch action"),
         }
-    }
-}
-
-#[cfg(test)]
-mod managed_credential_tests {
-    use talen_proto::api::manage::ManagedCredentialSet;
-
-    use super::*;
-
-    #[test]
-    fn event_patch_drops_managed_credential_secrets() {
-        let patch = InstanceConfigPatch {
-            managed_credentials: Some(ManagedCredentialSet::default()),
-            ..Default::default()
-        };
-
-        assert!(
-            patch_without_managed_credentials(&patch)
-                .managed_credentials
-                .is_none()
-        );
     }
 }
 

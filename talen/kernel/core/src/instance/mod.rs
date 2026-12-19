@@ -76,7 +76,6 @@ use crate::{
     peers::{
         admission::{PeerAcceptedTunnelHandler, RawAcceptedTransportHandler},
         context::PeerStunInfoSource,
-        credential_manager::CredentialStorage,
         peer_manager::{PeerManagerCore, PortablePeerManagerConfig},
         public_ipv6::{CorePublicIpv6Runtime, PublicIpv6Host},
     },
@@ -209,16 +208,6 @@ pub struct CoreInstanceConfig {
     pub connectivity: CoreConnectivityConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpn_portal: Option<PortalRuntimeConfig>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub managed_credentials: Vec<crate::config::toml::ManagedCredentialConfig>,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PeerRelaySessionSnapshot {
-    pub has_state: bool,
-    pub has_session: bool,
 }
 
 fn proxy_cidr_snapshot(config: &CoreInstanceRuntimeConfig) -> ProxyCidrSnapshot {
@@ -306,7 +295,6 @@ where
     pub packet_egress: Arc<dyn PacketEgressHost>,
     pub instance_runtime: Arc<dyn InstanceRuntimeHost>,
     pub events: Arc<dyn CoreEventSink>,
-    pub credential_storage: Option<Arc<dyn CredentialStorage>>,
     pub access_card_storage: Option<Arc<dyn AccessCardStorage>>,
     #[cfg(feature = "wrapped-transport")]
     pub wrapped_transports: WrappedTransportEngines,
@@ -368,7 +356,6 @@ where
             packet_egress,
             instance_runtime: Arc::new(()),
             events: Arc::new(()),
-            credential_storage: None,
             access_card_storage: None,
             #[cfg(feature = "wrapped-transport")]
             wrapped_transports: WrappedTransportEngines::default(),
@@ -552,13 +539,11 @@ where
         };
         let peer_manager = Arc::new(PeerManagerCore::new(
             config.peer,
-            config.managed_credentials,
             runtime_config.clone(),
             peer_stun,
             packet_tx,
             public_ipv6_runtime.clone(),
             events.clone(),
-            adapters.credential_storage.take(),
             adapters.access_card_storage.take(),
             foreign_rpc_registrar,
         )?);
@@ -582,7 +567,6 @@ where
             packet_egress,
             instance_runtime,
             events,
-            credential_storage: _,
             access_card_storage: _,
             #[cfg(feature = "wrapped-transport")]
             wrapped_transports,

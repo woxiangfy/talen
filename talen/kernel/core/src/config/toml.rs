@@ -6,15 +6,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use super::{DhcpConfig, normalize_secure_mode_config};
+use super::DhcpConfig;
 pub use super::{EncryptionAlgorithm, gateway::PortForwardConfig};
-use anyhow::Context;
 #[cfg(feature = "rich-config-errors")]
 use ariadne::{CharSet, Config as AriadneConfig, IndexType, Label, Report, ReportKind, Source};
 use optionize::Optionizable;
 use serde::{Deserialize, Serialize};
 
-use crate::proto::{acl::Acl, common::SecureModeConfig};
+use crate::proto::acl::Acl;
 
 pub const DEFAULT_ET_DNS_ZONE: &str = "et.net.";
 
@@ -147,23 +146,10 @@ pub trait ConfigLoader: Send + Sync {
     fn get_stun_servers_v6(&self) -> Option<Vec<String>>;
     fn set_stun_servers_v6(&self, servers: Option<Vec<String>>);
 
-    fn get_secure_mode(&self) -> Option<SecureModeConfig>;
-    fn set_secure_mode(&self, secure_mode: Option<SecureModeConfig>);
-
-    fn get_credential_file(&self) -> Option<std::path::PathBuf> {
-        None
-    }
-    fn set_credential_file(&self, _path: Option<std::path::PathBuf>) {}
-
     fn get_access_control(&self) -> Option<AccessControlConfig> {
         None
     }
     fn set_access_control(&self, _access_control: Option<AccessControlConfig>) {}
-
-    fn get_managed_credentials(&self) -> Vec<ManagedCredentialConfig> {
-        Vec::new()
-    }
-    fn set_managed_credentials(&self, _credentials: Vec<ManagedCredentialConfig>) {}
 
     fn get_network_config_source(&self) -> ConfigSource {
         ConfigSource::User
@@ -304,8 +290,7 @@ impl NetworkIdentity {
         super::NetworkIdentity::new(network_name, network_secret).into()
     }
 
-    /// Create a NetworkIdentity for a credential node (no network_secret).
-    /// The node identifies by network_name only and authenticates via credential keypair.
+    /// Create a NetworkIdentity without a network_secret.
     pub fn new_credential(network_name: String) -> Self {
         super::NetworkIdentity::new_credential(network_name).into()
     }
@@ -398,52 +383,6 @@ pub struct VpnPortalClientConfig {
     pub groups: Vec<String>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-#[optionize::optionized]
-#[cfg_attr(any(feature = "web-client", feature = "browser-config"), optionize(object = talen_proto::api::manage::ManagedCredentialConfig))]
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedCredentialConfig {
-    #[optionize(flatten)]
-    pub credential_id: String,
-    #[optionize(flatten)]
-    pub credential_secret: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[optionize(flatten)]
-    pub groups: Vec<String>,
-    #[serde(default)]
-    #[optionize(flatten)]
-    pub allow_relay: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[optionize(flatten)]
-    pub allowed_proxy_cidrs: Vec<String>,
-    #[optionize(flatten)]
-    pub expiry_unix: i64,
-    #[serde(default = "default_true")]
-    // The mapped field is `Option<bool>` (the protocol spells it `optional bool`),
-    // so this document default does not describe it.
-    #[optionize(attrs(.., -serde), default = |_| default_true())]
-    pub reusable: bool,
-}
-
-impl std::fmt::Debug for ManagedCredentialConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ManagedCredentialConfig")
-            .field("credential_id", &self.credential_id)
-            .field("credential_secret", &"<redacted>")
-            .field("groups", &self.groups)
-            .field("allow_relay", &self.allow_relay)
-            .field("allowed_proxy_cidrs", &self.allowed_proxy_cidrs)
-            .field("expiry_unix", &self.expiry_unix)
-            .field("reusable", &self.reusable)
-            .finish()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[cfg_attr(feature = "config-write", derive(Serialize))]
 struct Config {
@@ -475,8 +414,6 @@ struct Config {
 
     port_forward: Option<Vec<PortForwardConfig>>,
 
-    secure_mode: Option<SecureModeConfig>,
-
     #[serde(default)]
     flags: FlagsPatch,
 
@@ -488,10 +425,7 @@ struct Config {
     tcp_stun_servers: Option<Vec<String>>,
     stun_servers_v6: Option<Vec<String>>,
 
-    credential_file: Option<PathBuf>,
     access_control: Option<AccessControlConfig>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    managed_credentials: Vec<ManagedCredentialConfig>,
     source: Option<ConfigSourceConfig>,
 }
 
@@ -575,14 +509,6 @@ impl TomlConfig {
             *secret = REDACTED.to_owned();
         }
         if let Some(private_key) = config
-            .secure_mode
-            .as_mut()
-            .and_then(|secure_mode| secure_mode.local_private_key.as_mut())
-            && !private_key.is_empty()
-        {
-            *private_key = REDACTED.to_owned();
-        }
-        if let Some(private_key) = config
             .vpn_portal_config
             .as_mut()
             .and_then(|portal| portal.wireguard_private_key.as_mut())
@@ -601,11 +527,6 @@ impl TomlConfig {
                 if !declaration.group_secret.is_empty() {
                     declaration.group_secret = REDACTED.to_owned();
                 }
-            }
-        }
-        for credential in &mut config.managed_credentials {
-            if !credential.credential_secret.is_empty() {
-                credential.credential_secret = REDACTED.to_owned();
             }
         }
     }
@@ -631,43 +552,20 @@ impl TomlConfig {
         })
     }
 
-    fn new_from_config(mut config: Config) -> Result<Self, anyhow::Error> {
+    fn new_from_config(config: Config) -> Result<Self, anyhow::Error> {
         if let Some(dns) = &config.dns {
             super::dns::compile_dns(dns)?;
         }
-        config.secure_mode = config
-            .secure_mode
-            .take()
-            .map(normalize_secure_mode_config)
-            .transpose()
-            .context("failed to normalize [secure_mode] config")?;
-        let has_network_identity = config.network_identity.is_some();
 
         let config = TomlConfig {
             config: Arc::new(Mutex::new(config)),
         };
 
         let old_ns = config.get_network_identity();
-
-        // Detect credential mode: secure_mode enabled + no network_secret in TOML
-        let is_credential = has_network_identity
-            && config
-                .get_secure_mode()
-                .map(|sm| sm.enabled)
-                .unwrap_or(false)
-            && old_ns
-                .network_secret
-                .as_deref()
-                .is_none_or(|s| s.is_empty());
-
-        if is_credential {
-            config.set_network_identity(NetworkIdentity::new_credential(old_ns.network_name));
-        } else {
-            config.set_network_identity(NetworkIdentity::new(
-                old_ns.network_name,
-                old_ns.network_secret.unwrap_or_default(),
-            ));
-        }
+        config.set_network_identity(NetworkIdentity::new(
+            old_ns.network_name,
+            old_ns.network_secret.unwrap_or_default(),
+        ));
 
         Ok(config)
     }
@@ -1073,36 +971,12 @@ impl ConfigLoader for TomlConfig {
         self.config.lock().unwrap().stun_servers_v6 = servers;
     }
 
-    fn get_secure_mode(&self) -> Option<SecureModeConfig> {
-        self.config.lock().unwrap().secure_mode.clone()
-    }
-
-    fn set_secure_mode(&self, secure_mode: Option<SecureModeConfig>) {
-        self.config.lock().unwrap().secure_mode = secure_mode;
-    }
-
-    fn get_credential_file(&self) -> Option<PathBuf> {
-        self.config.lock().unwrap().credential_file.clone()
-    }
-
-    fn set_credential_file(&self, path: Option<PathBuf>) {
-        self.config.lock().unwrap().credential_file = path;
-    }
-
     fn get_access_control(&self) -> Option<AccessControlConfig> {
         self.config.lock().unwrap().access_control.clone()
     }
 
     fn set_access_control(&self, access_control: Option<AccessControlConfig>) {
         self.config.lock().unwrap().access_control = access_control;
-    }
-
-    fn get_managed_credentials(&self) -> Vec<ManagedCredentialConfig> {
-        self.config.lock().unwrap().managed_credentials.clone()
-    }
-
-    fn set_managed_credentials(&self, credentials: Vec<ManagedCredentialConfig>) {
-        self.config.lock().unwrap().managed_credentials = credentials;
     }
 
     fn get_network_config_source(&self) -> ConfigSource {
@@ -1323,10 +1197,6 @@ wireguard_listen = "0.0.0.0:51820"
 network_name = "network-a"
 network_secret = "network-secret"
 
-[secure_mode]
-enabled = true
-local_private_key = "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
-
 [vpn_portal_config]
 wireguard_listen = "0.0.0.0:51820"
 wireguard_private_key = "wireguard-private-key"
@@ -1347,7 +1217,6 @@ group_secret = "group-secret"
 
         let dumped = config.dump();
         assert!(dumped.contains("network-secret"));
-        assert!(dumped.contains("YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="));
         assert!(dumped.contains("wireguard-private-key"));
         assert!(dumped.contains("group-secret"));
         assert_eq!(
@@ -1359,40 +1228,9 @@ group_secret = "group-secret"
 
         let redacted = config.dump_redacted();
         assert!(!redacted.contains("network-secret"));
-        assert!(!redacted.contains("YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="));
         assert!(!redacted.contains("wireguard-private-key"));
         assert!(!redacted.contains("group-secret"));
-        assert_eq!(redacted.matches("<redacted>").count(), 4);
-    }
-
-    #[cfg(feature = "config-write")]
-    #[test]
-    fn managed_credentials_round_trip_and_redact_secret() {
-        let config = TomlConfig::new_from_str(
-            r#"
-[[managed_credentials]]
-credential_id = "managed-a"
-credential_secret = "private-key-material"
-groups = ["ops"]
-allow_relay = true
-allowed_proxy_cidrs = ["10.0.0.0/24"]
-expiry_unix = 2000000000
-"#,
-        )
-        .unwrap();
-
-        let dumped = config.dump();
-        let restored = TomlConfig::new_from_str(&dumped).unwrap();
-        assert_eq!(
-            restored.get_managed_credentials(),
-            config.get_managed_credentials()
-        );
-        assert!(dumped.contains("private-key-material"));
-
-        let redacted = config.dump_redacted();
-        assert!(!redacted.contains("private-key-material"));
-        assert!(redacted.contains("<redacted>"));
-        assert!(!TomlConfig::default().dump().contains("managed_credentials"));
+        assert_eq!(redacted.matches("<redacted>").count(), 3);
     }
 
     #[test]
@@ -1402,24 +1240,6 @@ expiry_unix = 2000000000
 
         let configured = TomlConfig::new_from_str("hostname = \"node\\u0007-name\"").unwrap();
         assert_eq!(configured.get_hostname(), "node-name");
-    }
-
-    #[test]
-    fn credential_mode_does_not_synthesize_a_network_secret() {
-        let config = TomlConfig::new_from_str(
-            r#"
-[network_identity]
-network_name = "credential-network"
-
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
-
-        let identity = config.get_network_identity();
-        assert_eq!(identity.network_name, "credential-network");
-        assert_eq!(identity.network_secret, None);
     }
 
     #[cfg(feature = "config-write")]
@@ -1451,7 +1271,6 @@ source = "web"
 mod compatibility_tests {
     use super::*;
     use crate::proto::common::CompressionAlgoPb;
-    use base64::{Engine as _, prelude::BASE64_STANDARD};
 
     #[test]
     fn socket_mark_config_file_roundtrip_none_some_and_zero() {
@@ -1712,152 +1531,6 @@ tcp_stun_servers = []
 
         let loaded = TomlConfigLoader::new_from_str(&dumped).unwrap();
         assert_eq!(loaded.get_network_config_source(), ConfigSource::Web);
-    }
-
-    #[cfg(feature = "config-write")]
-    #[test]
-    fn test_toml_credential_mode_omits_network_secret() {
-        for network_secret in ["", r#"network_secret = """#] {
-            let config = TomlConfigLoader::new_from_str(&format!(
-                r#"
-[network_identity]
-network_name = "credential-network"
-{network_secret}
-
-[secure_mode]
-enabled = true
-"#
-            ))
-            .unwrap();
-
-            let identity = config.get_network_identity();
-            assert_eq!(identity.network_name, "credential-network");
-            assert_eq!(identity.network_secret, None);
-            assert_eq!(identity.network_secret_digest, None);
-            assert!(!config.dump().contains("network_secret"));
-        }
-    }
-
-    #[test]
-    fn test_toml_secure_mode_without_network_identity_uses_default_secret() {
-        let config = TomlConfigLoader::new_from_str(
-            r#"
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
-
-        let identity = config.get_network_identity();
-        assert_eq!(identity.network_name, "default");
-        assert_eq!(identity.network_secret.as_deref(), Some(""));
-        assert!(identity.network_secret_digest.is_some());
-    }
-
-    #[test]
-    fn test_toml_secure_mode_generates_keypair_when_keys_missing() {
-        let config = TomlConfigLoader::new_from_str(
-            r#"
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
-
-        let secure_mode = config.get_secure_mode().unwrap();
-        let private_key = secure_mode.private_key().unwrap();
-        let public_key = secure_mode.public_key().unwrap();
-        assert_eq!(
-            x25519_dalek::PublicKey::from(&private_key).as_bytes(),
-            public_key.as_bytes()
-        );
-    }
-
-    #[test]
-    fn test_toml_secure_mode_derives_public_key_from_private_key() {
-        let private = x25519_dalek::StaticSecret::random_from_rng(&mut rand::rng());
-        let config = TomlConfigLoader::new_from_str(&format!(
-            r#"
-[secure_mode]
-enabled = true
-local_private_key = "{}"
-"#,
-            BASE64_STANDARD.encode(private.as_bytes())
-        ))
-        .unwrap();
-
-        let secure_mode = config.get_secure_mode().unwrap();
-        let private_key = secure_mode.private_key().unwrap();
-        assert_eq!(private_key.as_bytes(), private.as_bytes());
-        assert_eq!(
-            secure_mode.public_key().unwrap().as_bytes(),
-            x25519_dalek::PublicKey::from(&private).as_bytes()
-        );
-    }
-
-    #[test]
-    fn test_toml_secure_mode_rejects_mismatched_keypair() {
-        let private = x25519_dalek::StaticSecret::random_from_rng(&mut rand::rng());
-        let other_public = x25519_dalek::PublicKey::from(
-            &x25519_dalek::StaticSecret::random_from_rng(&mut rand::rng()),
-        );
-        let error = TomlConfigLoader::new_from_str(&format!(
-            r#"
-[secure_mode]
-enabled = true
-local_private_key = "{}"
-local_public_key = "{}"
-"#,
-            BASE64_STANDARD.encode(private.as_bytes()),
-            BASE64_STANDARD.encode(other_public.as_bytes())
-        ))
-        .unwrap_err();
-        let error = format!("{error:#}");
-
-        assert!(
-            error.contains("failed to normalize [secure_mode] config"),
-            "{error}"
-        );
-        assert!(
-            error.contains("does not match generated public key"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn test_toml_secure_mode_disabled_keeps_keys_unset() {
-        let config = TomlConfigLoader::new_from_str(
-            r#"
-[secure_mode]
-enabled = false
-"#,
-        )
-        .unwrap();
-
-        let secure_mode = config.get_secure_mode().unwrap();
-        assert!(!secure_mode.enabled);
-        assert_eq!(secure_mode.local_private_key, None);
-        assert_eq!(secure_mode.local_public_key, None);
-    }
-
-    #[cfg(feature = "config-write")]
-    #[test]
-    fn test_toml_secure_mode_keypair_survives_roundtrip() {
-        let config = TomlConfigLoader::new_from_str(
-            r#"
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
-
-        let dumped = config.dump();
-        let restored = TomlConfigLoader::new_from_str(&dumped).unwrap();
-
-        assert_eq!(
-            config.get_secure_mode().unwrap(),
-            restored.get_secure_mode().unwrap()
-        );
     }
 
     #[test]

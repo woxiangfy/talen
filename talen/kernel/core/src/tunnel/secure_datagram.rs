@@ -795,12 +795,7 @@ impl SecureDatagramSession {
 
     fn is_control_packet(packet: &ZCPacket) -> bool {
         packet.peer_manager_header().is_some_and(|header| {
-            header.packet_type == PacketType::NoiseHandshakeMsg1 as u8
-                || header.packet_type == PacketType::NoiseHandshakeMsg2 as u8
-                || header.packet_type == PacketType::NoiseHandshakeMsg3 as u8
-                || header.packet_type == PacketType::RelayHandshake as u8
-                || header.packet_type == PacketType::RelayHandshakeAck as u8
-                || header.packet_type == PacketType::Ping as u8
+            header.packet_type == PacketType::Ping as u8
                 || header.packet_type == PacketType::Pong as u8
         })
     }

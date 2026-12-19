@@ -1,22 +1,18 @@
 use std::{
-    collections::HashMap,
     net::IpAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-use arc_swap::ArcSwap;
 use cidr::{Ipv4Cidr, Ipv4Inet, Ipv6Cidr, Ipv6Inet};
-use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use talen_proto::{
     acl::Acl,
-    common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo, TunnelInfo},
-    peer_rpc::{PeerGroupInfo, TrustedCredentialPubkeyProof},
+    common::{Flags, PeerFeatureFlag, StunInfo},
+    peer_rpc::PeerGroupInfo,
 };
 use tokio::sync::Semaphore;
 
@@ -29,19 +25,17 @@ use crate::{
         RouteConfig, TrafficConfig,
     },
     events::{CoreEvent, CoreEventSink},
-    foundation::small_map_shard_amount,
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
         access_card_manager::{AccessCardManager, AccessCardStorage},
         conn::fec::PeerConnFecMetrics,
-        credential_manager::{CredentialManager, CredentialStorage},
-        util::shrink_dashmap,
         whitelist::check_network_in_relay_whitelist,
     },
     tunnel::mpsc::NETWORK_QUEUE_SLOTS,
 };
 
+#[allow(dead_code)]
 pub(crate) const SECRET_PROOF_PREFIX: &[u8] = b"easytier secret proof";
 const PEER_EVENT_CAPACITY: usize = 100;
 
@@ -77,11 +71,9 @@ pub struct PeerRuntimeSnapshotInput {
     pub network_identity: NetworkIdentity,
     pub stun_info: StunInfo,
     pub flags: Flags,
-    pub secure_mode: Option<SecureModeConfig>,
     pub host_routing: HostRoutingPolicy,
     pub acl: Option<Acl>,
     pub easytier_version: String,
-    pub pinned_peers: Vec<(url::Url, Option<String>)>,
     pub ospf_update_my_foreign_network_interval_sec: u64,
     pub max_direct_conns_per_peer_in_foreign_network: usize,
     pub hmac_secret_digest: bool,
@@ -127,11 +119,9 @@ impl PeerRuntimeSnapshot {
             network_identity,
             stun_info,
             flags,
-            secure_mode,
             host_routing,
             acl,
             easytier_version,
-            pinned_peers,
             ospf_update_my_foreign_network_interval_sec,
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
@@ -146,7 +136,6 @@ impl PeerRuntimeSnapshot {
             need_p2p: flags.need_p2p,
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
-            secure_mode: secure_mode.as_ref().is_some_and(|config| config.enabled),
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
@@ -183,13 +172,11 @@ impl PeerRuntimeSnapshot {
                 network_identity,
                 stun_info,
                 feature_flags,
-                secure_mode,
                 host_routing,
             },
             easytier_version,
             avoid_relay_data_preference,
             flags,
-            pinned_peers,
             peer_group_memberships,
             acl_group_declarations,
             ospf_update_my_foreign_network_interval_sec,
@@ -263,7 +250,6 @@ impl PeerPublicIpv6State for () {}
 pub(crate) struct CorePeerContextAdapters {
     pub stun_info_source: Option<Arc<dyn PeerStunInfoSource>>,
     pub events: Arc<dyn CoreEventSink>,
-    pub credential_storage: Option<Arc<dyn CredentialStorage>>,
     pub access_card_storage: Option<Arc<dyn AccessCardStorage>>,
 }
 
@@ -276,13 +262,10 @@ pub(crate) struct CorePeerContext {
     public_ipv6_state: Arc<dyn PeerPublicIpv6State>,
     limiter_state: Mutex<CoreLimiterState>,
     stats_manager: Arc<StatsManager>,
-    credentials: Arc<CredentialManager>,
     access_cards: Option<Arc<AccessCardManager>>,
-    trusted_keys: Arc<TrustedKeyMapManager>,
     send_queue_slots: Arc<Semaphore>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
-    legacy_fallback_warned: Mutex<std::collections::HashSet<PeerId>>,
 }
 
 impl CorePeerContext {
@@ -318,11 +301,6 @@ impl CorePeerContext {
     ) -> Self {
         let avoid_relay_data_preference =
             AtomicBool::new(config.snapshot().peer.avoid_relay_data_preference);
-        let credentials = Arc::new(
-            adapters
-                .credential_storage
-                .map_or_else(CredentialManager::new, CredentialManager::from_storage),
-        );
         let access_cards = adapters
             .access_card_storage
             .map(|storage| Arc::new(AccessCardManager::from_storage(storage)));
@@ -333,13 +311,10 @@ impl CorePeerContext {
             public_ipv6_state,
             limiter_state: Mutex::new(CoreLimiterState::default()),
             stats_manager,
-            credentials,
             access_cards,
-            trusted_keys: Arc::new(TrustedKeyMapManager::new()),
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
-            legacy_fallback_warned: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -353,10 +328,6 @@ impl CorePeerContext {
 
     pub fn stats_manager(&self) -> Arc<StatsManager> {
         self.stats_manager.clone()
-    }
-
-    pub fn credential_manager(&self) -> Arc<CredentialManager> {
-        self.credentials.clone()
     }
 
     pub fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
@@ -426,115 +397,6 @@ fn config_ipv6(value: &IpPrefix) -> Option<Ipv6Inet> {
     Ipv6Inet::new(address, value.prefix_len).ok()
 }
 
-/// Source of a trusted public key propagated by the OSPF route layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrustedKeySource {
-    OspfNode,
-    OspfCredential,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct TrustedKeyMetadata {
-    pub source: TrustedKeySource,
-    pub expiry_unix: Option<i64>,
-}
-
-impl TrustedKeyMetadata {
-    pub fn is_expired(&self) -> bool {
-        if let Some(expiry) = self.expiry_unix {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-            return now >= expiry;
-        }
-        false
-    }
-}
-
-pub(crate) type TrustedKeyMap = HashMap<Vec<u8>, TrustedKeyMetadata>;
-
-pub(crate) struct TrustedKeyMapManager {
-    network_trusted_keys: DashMap<String, ArcSwap<TrustedKeyMap>>,
-}
-
-impl TrustedKeyMapManager {
-    pub fn new() -> Self {
-        Self {
-            network_trusted_keys: DashMap::with_shard_amount(small_map_shard_amount()),
-        }
-    }
-
-    pub fn update_trusted_keys(&self, network_name: &str, trusted_keys: TrustedKeyMap) {
-        match self.network_trusted_keys.entry(network_name.to_string()) {
-            dashmap::Entry::Vacant(entry) => {
-                entry.insert(ArcSwap::new(Arc::new(trusted_keys)));
-            }
-            dashmap::Entry::Occupied(entry) => {
-                entry.get().store(Arc::new(trusted_keys));
-            }
-        }
-    }
-
-    pub fn remove_trusted_keys(&self, network_name: &str) {
-        self.network_trusted_keys.remove(network_name);
-        shrink_dashmap(&self.network_trusted_keys, None);
-    }
-
-    pub fn verify_trusted_key(&self, pubkey: &[u8], network_name: &str) -> bool {
-        self.verify_trusted_key_with_source(pubkey, network_name, None)
-    }
-
-    pub fn verify_trusted_key_with_source(
-        &self,
-        pubkey: &[u8],
-        network_name: &str,
-        source: Option<TrustedKeySource>,
-    ) -> bool {
-        let Some(trusted_keys) = self
-            .network_trusted_keys
-            .get(network_name)
-            .map(|v| v.load_full())
-        else {
-            return false;
-        };
-
-        let Some(metadata) = trusted_keys.get(&pubkey.to_vec()) else {
-            return false;
-        };
-
-        if let Some(source) = source {
-            metadata.source == source && !metadata.is_expired()
-        } else {
-            !metadata.is_expired()
-        }
-    }
-
-    pub fn list_trusted_keys(&self, network_name: &str) -> Vec<(Vec<u8>, TrustedKeyMetadata)> {
-        let Some(trusted_keys) = self
-            .network_trusted_keys
-            .get(network_name)
-            .map(|v| v.load_full())
-        else {
-            return Vec::new();
-        };
-
-        let mut items = trusted_keys
-            .iter()
-            .filter(|(_, metadata)| !metadata.is_expired())
-            .map(|(pubkey, metadata)| (pubkey.clone(), metadata.clone()))
-            .collect::<Vec<_>>();
-        items.sort_by(|left, right| left.0.cmp(&right.0));
-        items
-    }
-}
-
-impl Default for TrustedKeyMapManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Runtime dependency interface for the peers module.
 ///
 /// `PeerContext` is intentionally scoped to `easytier-core::peers`; other core
@@ -586,10 +448,6 @@ pub(crate) trait PeerContext: Send + Sync {
 
     fn disable_relay_data(&self) -> bool {
         self.packet_policy().disable_relay_data
-    }
-
-    fn secure_mode(&self) -> Option<SecureModeConfig> {
-        None
     }
 
     /// Per-node access-card admission policy; `None` disables card auth.
@@ -657,12 +515,6 @@ pub(crate) trait PeerContext: Send + Sync {
         PeerFeatureFlag::default()
     }
 
-    /// Returns true only the first time a peer is downgraded to the
-    /// network-key legacy fallback, so callers can warn once per peer.
-    fn note_legacy_fallback(&self, _peer_id: PeerId) -> bool {
-        true
-    }
-
     fn set_avoid_relay_data_preference(&self, _avoid_relay_data: bool) -> bool {
         false
     }
@@ -703,54 +555,13 @@ pub(crate) trait PeerContext: Send + Sync {
         Vec::new()
     }
 
-    fn pinned_remote_static_pubkey(&self, _tunnel_info: Option<&TunnelInfo>) -> Option<String> {
-        None
-    }
-
-    fn secret_proof(&self, _challenge: &[u8]) -> Option<Hmac<Sha256>> {
-        None
-    }
-
+    #[allow(dead_code)]
     fn secret_digest(&self, network_identity: &NetworkIdentity) -> Vec<u8> {
         network_identity
             .secret_digest()
             .unwrap_or_default()
             .to_vec()
     }
-
-    fn is_pubkey_trusted(&self, _pubkey: &[u8], _network_name: &str) -> bool {
-        false
-    }
-
-    fn is_pubkey_trusted_with_source(
-        &self,
-        _pubkey: &[u8],
-        _network_name: &str,
-        _source: TrustedKeySource,
-    ) -> bool {
-        false
-    }
-
-    fn list_trusted_keys(&self, _network_name: &str) -> Vec<(Vec<u8>, TrustedKeyMetadata)> {
-        Vec::new()
-    }
-
-    fn trusted_credential_pubkeys(
-        &self,
-        _network_secret: &str,
-    ) -> Vec<TrustedCredentialPubkeyProof> {
-        Vec::new()
-    }
-
-    fn remove_expired_credentials(&self) -> bool {
-        false
-    }
-
-    fn issue_credential_changed(&self) {}
-
-    fn update_trusted_keys(&self, _keys: TrustedKeyMap, _network_name: &str) {}
-
-    fn remove_trusted_keys(&self, _network_name: &str) {}
 
     fn record_control_tx(&self, _network_name: &str, _bytes: u64) {}
 
@@ -787,31 +598,7 @@ pub(crate) trait PeerContext: Send + Sync {
 
 pub(crate) type ArcPeerContext = Arc<dyn PeerContext>;
 
-/// Builds the legacy network-key encryptor used by a secure-mode node when it
-/// has to talk to a peer that did not negotiate noise. Returns `None` when
-/// fallback is forbidden: secure mode disabled/strict, credential peer without
-/// a network secret, or an unbuildable algorithm.
-pub(crate) fn legacy_fallback_encryptor(
-    context: &dyn PeerContext,
-) -> Option<Arc<dyn crate::tunnel::encrypt::Encryptor>> {
-    let config = context.secure_mode()?;
-    if !config.enabled || config.strict {
-        return None;
-    }
-    let identity = context.network_identity();
-    let secret = identity.network_secret.as_deref()?;
-    let flags = context.flags();
-    if flags.enable_encryption {
-        Some(crate::tunnel::encrypt::create_encryptor(
-            &flags.encryption_algorithm,
-            crate::tunnel::encrypt::derive_key_128(secret),
-            crate::tunnel::encrypt::derive_key_256(secret),
-        ))
-    } else {
-        Some(Arc::new(crate::tunnel::encrypt::NullCipher))
-    }
-}
-
+#[allow(dead_code)]
 pub(crate) fn secret_proof_from_secret(secret: &str, challenge: &[u8]) -> Option<Hmac<Sha256>> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
     mac.update(SECRET_PROOF_PREFIX);
@@ -843,10 +630,6 @@ impl PeerContext for CorePeerContext {
 
     fn host_routing_policy(&self) -> HostRoutingPolicy {
         self.snapshot().runtime.host_routing
-    }
-
-    fn secure_mode(&self) -> Option<SecureModeConfig> {
-        self.snapshot().runtime.secure_mode.clone()
     }
 
     fn access_control(&self) -> Option<crate::config::AccessControlConfig> {
@@ -933,16 +716,7 @@ impl PeerContext for CorePeerContext {
         flags.avoid_relay_data = snapshot.flags.disable_relay_data
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
-        flags.secure_mode = snapshot
-            .runtime
-            .secure_mode
-            .as_ref()
-            .is_some_and(|config| config.enabled);
         flags
-    }
-
-    fn note_legacy_fallback(&self, peer_id: PeerId) -> bool {
-        self.legacy_fallback_warned.lock().unwrap().insert(peer_id)
     }
 
     fn set_avoid_relay_data_preference(&self, avoid_relay_data: bool) -> bool {
@@ -977,25 +751,6 @@ impl PeerContext for CorePeerContext {
             IpAddr::V4(ip) => self.ipv4().is_some_and(|network| network.contains(ip)),
             IpAddr::V6(ip) => self.ipv6().is_some_and(|network| network.contains(ip)),
         }
-    }
-
-    fn pinned_remote_static_pubkey(&self, tunnel_info: Option<&TunnelInfo>) -> Option<String> {
-        let remote_url = tunnel_info
-            .and_then(|info| info.remote_addr.as_ref())?
-            .url
-            .parse::<url::Url>()
-            .ok()?;
-        self.snapshot()
-            .pinned_peers
-            .iter()
-            .find(|(uri, _)| *uri == remote_url)
-            .and_then(|(_, public_key)| public_key.clone())
-    }
-
-    fn secret_proof(&self, challenge: &[u8]) -> Option<Hmac<Sha256>> {
-        let snapshot = self.snapshot();
-        let secret = snapshot.runtime.network_identity.network_secret.as_ref()?;
-        secret_proof_from_secret(secret, challenge)
     }
 
     fn secret_digest(&self, network_identity: &NetworkIdentity) -> Vec<u8> {
@@ -1033,51 +788,6 @@ impl PeerContext for CorePeerContext {
 
     fn acl_group_declarations(&self) -> Vec<PeerGroupIdentity> {
         self.snapshot().acl_group_declarations.clone()
-    }
-
-    fn is_pubkey_trusted(&self, pubkey: &[u8], network_name: &str) -> bool {
-        if self.trusted_keys.verify_trusted_key(pubkey, network_name) {
-            return true;
-        }
-        network_name == self.snapshot().runtime.network_identity.network_name
-            && self.credentials.is_pubkey_trusted(pubkey)
-    }
-
-    fn is_pubkey_trusted_with_source(
-        &self,
-        pubkey: &[u8],
-        network_name: &str,
-        source: TrustedKeySource,
-    ) -> bool {
-        self.trusted_keys
-            .verify_trusted_key_with_source(pubkey, network_name, Some(source))
-    }
-
-    fn list_trusted_keys(&self, network_name: &str) -> Vec<(Vec<u8>, TrustedKeyMetadata)> {
-        self.trusted_keys.list_trusted_keys(network_name)
-    }
-
-    fn trusted_credential_pubkeys(
-        &self,
-        network_secret: &str,
-    ) -> Vec<TrustedCredentialPubkeyProof> {
-        self.credentials.get_trusted_pubkeys(network_secret)
-    }
-
-    fn remove_expired_credentials(&self) -> bool {
-        self.credentials.remove_expired_credentials()
-    }
-
-    fn issue_credential_changed(&self) {
-        self.events.emit(CoreEvent::CredentialChanged);
-    }
-
-    fn update_trusted_keys(&self, keys: TrustedKeyMap, network_name: &str) {
-        self.trusted_keys.update_trusted_keys(network_name, keys);
-    }
-
-    fn remove_trusted_keys(&self, network_name: &str) {
-        self.trusted_keys.remove_trusted_keys(network_name);
     }
 
     fn record_control_tx(&self, network_name: &str, bytes: u64) {
@@ -1166,18 +876,11 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::config::runtime::{CoreRuntimeConfig, CoreRuntimeConfigStore};
-    use crate::peers::test_support::{NoopPeerContext, PeerContextTestExt};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::peers::test_support::PeerContextTestExt;
 
     impl PeerRuntimeSnapshot {
         pub(crate) fn set_acl_groups(&mut self, acl: Option<&Acl>) {
             (self.acl_group_declarations, self.peer_group_memberships) = peer_acl_groups(acl);
-        }
-    }
-
-    impl CorePeerContext {
-        pub(crate) fn trusted_key_manager(&self) -> Arc<TrustedKeyMapManager> {
-            self.trusted_keys.clone()
         }
     }
 
@@ -1192,14 +895,10 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct TestPeerEventSink {
         events: Mutex<Vec<CoreEvent>>,
-        credential_changed: AtomicBool,
     }
 
     impl CoreEventSink for TestPeerEventSink {
         fn emit(&self, event: CoreEvent) {
-            if matches!(&event, CoreEvent::CredentialChanged) {
-                self.credential_changed.store(true, Ordering::Release);
-            }
             self.events.lock().unwrap().push(event);
         }
     }
@@ -1208,7 +907,6 @@ pub(crate) mod tests {
         CorePeerContextAdapters {
             stun_info_source: Some(Arc::new(())),
             events,
-            credential_storage: None,
             access_card_storage: None,
         }
     }
@@ -1228,7 +926,6 @@ pub(crate) mod tests {
                 network_identity: NetworkIdentity::default(),
                 stun_info: StunInfo::default(),
                 feature_flags: PeerFeatureFlag::default(),
-                secure_mode: None,
                 host_routing: HostRoutingPolicy::default(),
             },
             flags,
@@ -1251,16 +948,11 @@ pub(crate) mod tests {
             network_identity: NetworkIdentity::new("host-network".to_owned(), "secret".to_owned()),
             stun_info: StunInfo::default(),
             flags,
-            secure_mode: None,
             host_routing: HostRoutingPolicy {
                 local_exit_node_fallback: true,
             },
             acl,
             easytier_version: "host-version".to_owned(),
-            pinned_peers: vec![(
-                "tcp://192.0.2.10:11010".parse().unwrap(),
-                Some("peer-key".to_owned()),
-            )],
             ospf_update_my_foreign_network_interval_sec: 17,
             max_direct_conns_per_peer_in_foreign_network: 5,
             hmac_secret_digest: true,
@@ -1336,13 +1028,6 @@ pub(crate) mod tests {
 
         assert!(snapshot.avoid_relay_data_preference);
         assert_eq!(snapshot.easytier_version, "host-version");
-        assert_eq!(
-            snapshot.pinned_peers,
-            vec![(
-                "tcp://192.0.2.10:11010".parse().unwrap(),
-                Some("peer-key".to_owned())
-            )]
-        );
         assert_eq!(snapshot.ospf_update_my_foreign_network_interval_sec, 17);
         assert_eq!(snapshot.max_direct_conns_per_peer_in_foreign_network, 5);
         assert!(snapshot.hmac_secret_digest);
@@ -1501,33 +1186,6 @@ pub(crate) mod tests {
         ));
     }
 
-    #[test]
-    fn core_peer_context_owns_trusted_keys_and_projects_credential_changes() {
-        let config = submitted_config(submitted_snapshot("trust", false));
-        let events = Arc::new(TestPeerEventSink::default());
-        let context = CorePeerContext::new(
-            config,
-            Arc::new(()),
-            test_core_context_adapters(events.clone()),
-        );
-        let public_key = vec![7; 32];
-        let mut keys = TrustedKeyMap::new();
-        keys.insert(
-            public_key.clone(),
-            TrustedKeyMetadata {
-                source: TrustedKeySource::OspfNode,
-                expiry_unix: None,
-            },
-        );
-
-        context.update_trusted_keys(keys, "foreign");
-        context.issue_credential_changed();
-
-        assert!(context.is_pubkey_trusted(&public_key, "foreign"));
-        assert_eq!(context.list_trusted_keys("foreign").len(), 1);
-        assert!(events.credential_changed.load(Ordering::Acquire));
-    }
-
     #[tokio::test]
     async fn foreign_forward_limiter_is_independent_from_peer_receive_limiter() {
         let mut snapshot = submitted_snapshot("limiter", false);
@@ -1562,29 +1220,6 @@ pub(crate) mod tests {
         assert!(context.recv_limiter("foreign", true).is_some());
         assert!(context.foreign_forward_limiter("foreign").is_none());
         context.stop().await;
-    }
-
-    #[test]
-    fn noop_peer_context_uses_runtime_secret_proof_prefix() {
-        let context = NoopPeerContext::new(NetworkIdentity {
-            network_name: "net".to_string(),
-            network_secret: Some("secret".to_string()),
-            network_secret_digest: None,
-        });
-
-        let proof = context
-            .secret_proof(b"challenge")
-            .unwrap()
-            .finalize()
-            .into_bytes()
-            .to_vec();
-        let expected = secret_proof_from_secret("secret", b"challenge")
-            .unwrap()
-            .finalize()
-            .into_bytes()
-            .to_vec();
-
-        assert_eq!(proof, expected);
     }
 
     struct RuntimeConfigContext {
@@ -1675,10 +1310,6 @@ pub(crate) mod tests {
             },
             stun_info: StunInfo::default(),
             feature_flags: PeerFeatureFlag::default(),
-            secure_mode: Some(SecureModeConfig {
-                enabled: true,
-                ..Default::default()
-            }),
             host_routing: HostRoutingPolicy {
                 local_exit_node_fallback: true,
             },
@@ -1716,7 +1347,6 @@ pub(crate) mod tests {
                 "10.60.0.0/16".parse().unwrap()
             ]
         );
-        assert!(context.secure_mode().unwrap().enabled);
         assert!(context.host_routing_policy().local_exit_node_fallback);
 
         let groups = context.peer_groups(7);
@@ -1730,17 +1360,6 @@ pub(crate) mod tests {
                 group_secret: "group-secret".to_string(),
             }]
         );
-
-        let proof = context
-            .secret_proof(b"challenge")
-            .unwrap()
-            .finalize()
-            .into_bytes();
-        let expected = secret_proof_from_secret("secret", b"challenge")
-            .unwrap()
-            .finalize()
-            .into_bytes();
-        assert_eq!(proof, expected);
     }
 
     #[test]
@@ -1790,7 +1409,6 @@ pub(crate) mod tests {
             CorePeerContextAdapters {
                 stun_info_source,
                 events: Arc::new(()),
-                credential_storage: None,
                 access_card_storage: None,
             },
         )
@@ -1810,7 +1428,6 @@ pub(crate) mod tests {
                 network_identity: NetworkIdentity::default(),
                 stun_info: StunInfo::default(),
                 feature_flags: PeerFeatureFlag::default(),
-                secure_mode: None,
                 host_routing: HostRoutingPolicy::default(),
             },
             Flags::default(),
@@ -1876,34 +1493,5 @@ pub(crate) mod tests {
         );
         assert_eq!(invalid.ipv4(), None);
         assert!(!invalid.is_ip_in_same_network(&"10.20.0.7".parse().unwrap()));
-    }
-
-    #[test]
-    fn trusted_key_manager_respects_source_filter() {
-        let manager = TrustedKeyMapManager::new();
-        let network_name = "net";
-        let pubkey = vec![1; 32];
-        manager.update_trusted_keys(
-            network_name,
-            HashMap::from([(
-                pubkey.clone(),
-                TrustedKeyMetadata {
-                    source: TrustedKeySource::OspfCredential,
-                    expiry_unix: None,
-                },
-            )]),
-        );
-
-        assert!(manager.verify_trusted_key(&pubkey, network_name));
-        assert!(manager.verify_trusted_key_with_source(
-            &pubkey,
-            network_name,
-            Some(TrustedKeySource::OspfCredential),
-        ));
-        assert!(!manager.verify_trusted_key_with_source(
-            &pubkey,
-            network_name,
-            Some(TrustedKeySource::OspfNode),
-        ));
     }
 }

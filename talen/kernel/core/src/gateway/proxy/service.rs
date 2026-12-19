@@ -462,7 +462,6 @@ mod tests {
                 network_identity: Default::default(),
                 stun_info: Default::default(),
                 feature_flags: Default::default(),
-                secure_mode: None,
                 host_routing: Default::default(),
             },
             Default::default(),

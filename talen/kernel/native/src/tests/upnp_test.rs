@@ -254,7 +254,6 @@ listening_ip={listening_ip}
 port={port}
 enable_natpmp=no
 enable_upnp=yes
-secure_mode=no
 system_uptime=yes
 lease_file={}
 ext_ip={ext_ip}

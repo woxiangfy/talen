@@ -151,7 +151,6 @@ pub struct WebClientConfig {
     pub hostname: String,
     pub device_os: DeviceOsInfo,
     pub easytier_version: String,
-    pub secure_mode: bool,
 }
 
 #[async_trait]
@@ -370,21 +369,9 @@ async fn web_client_routine(
         }
 
         if support_encryption {
-            if controller.config.secure_mode {
-                connected.store(false, Ordering::Release);
-                tracing::warn!("secure mode requires web secure-tunnel support in the local build");
-                time::sleep(RETRY_INTERVAL).await;
-                continue;
-            }
             tracing::warn!(
                 "server supports encryption but the local build is using a legacy tunnel"
             );
-        }
-        if controller.config.secure_mode {
-            connected.store(false, Ordering::Release);
-            tracing::warn!("secure mode requires config-server encryption support");
-            time::sleep(RETRY_INTERVAL).await;
-            continue;
         }
 
         session.start_heartbeat().await;
@@ -725,7 +712,6 @@ mod tests {
                 hostname: "host".to_owned(),
                 device_os: DeviceOsInfo::default(),
                 easytier_version: "test-version".to_owned(),
-                secure_mode: false,
             },
             runtime_id,
             vec![registered],

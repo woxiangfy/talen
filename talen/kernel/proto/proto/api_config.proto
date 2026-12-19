@@ -30,7 +30,9 @@ message InstanceConfigPatch {
   optional string ipv6_public_addr_prefix = 13;
   optional bool disable_relay_data = 14;
   repeated VpnPortalClientPatch vpn_portal_clients = 15;
-  api.manage.ManagedCredentialSet managed_credentials = 16;
+  // 16 (managed_credentials) removed with the secure_mode credential ecosystem.
+  reserved 16;
+  reserved "managed_credentials";
   optional bool prefer_peer_relay = 17;
   // Applies with routes: true preserves an empty manual list; false restores
   // automatic routes. Omission preserves legacy RoutePatch behavior.

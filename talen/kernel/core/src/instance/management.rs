@@ -11,9 +11,6 @@ use crate::{
             AccessCardManager, CardManageError, IssuedCardView, OutboundCardView,
         },
         conn::peer_conn::PeerConnId,
-        credential_manager::{
-            CredentialCreateOptions, CredentialInfo, CredentialUpsertOptions, GeneratedCredential,
-        },
         peer_manager::PeerSnapshot,
     },
 };
@@ -146,12 +143,9 @@ where
 
     pub async fn foreign_network_snapshots(
         &self,
-        include_trusted_keys: bool,
     ) -> std::collections::HashMap<String, crate::peers::foreign_network::ForeignNetworkEntryInfo>
     {
-        self.peer_manager
-            .list_foreign_network_infos(include_trusted_keys)
-            .await
+        self.peer_manager.list_foreign_network_infos().await
     }
 
     pub async fn foreign_network_route_summary(
@@ -167,59 +161,6 @@ where
     pub fn acl_whitelist_snapshot(&self) -> AclWhitelistSnapshot {
         let config = self.runtime_config.snapshot();
         AclWhitelistSnapshot::from(&config.services.acl)
-    }
-
-    pub fn generate_credential(
-        &self,
-        options: CredentialCreateOptions,
-    ) -> anyhow::Result<GeneratedCredential> {
-        if !self.peer_manager.can_manage_credentials() {
-            anyhow::bail!("only admin nodes (with network_secret) can generate credentials");
-        }
-        if options.ttl.is_zero() {
-            anyhow::bail!("ttl_seconds must be positive");
-        }
-        let generated = self
-            .peer_manager
-            .credential_manager()
-            .generate_credential_with_options(options)
-            .map_err(anyhow::Error::msg)?;
-        self.peer_manager.notify_credential_changed();
-        Ok(generated)
-    }
-
-    pub fn revoke_credential(&self, credential_id: &str) -> anyhow::Result<bool> {
-        if !self.peer_manager.can_manage_credentials() {
-            anyhow::bail!("only admin nodes (with network_secret) can revoke credentials");
-        }
-        let revoked = self
-            .peer_manager
-            .credential_manager()
-            .revoke_credential(credential_id)
-            .map_err(anyhow::Error::msg)?;
-        if revoked {
-            self.peer_manager.notify_credential_changed();
-        }
-        Ok(revoked)
-    }
-
-    pub fn upsert_credential(&self, options: CredentialUpsertOptions) -> anyhow::Result<bool> {
-        if !self.peer_manager.can_manage_credentials() {
-            anyhow::bail!("only admin nodes (with network_secret) can import credentials");
-        }
-        let changed = self
-            .peer_manager
-            .credential_manager()
-            .upsert_credential(options)
-            .map_err(anyhow::Error::msg)?;
-        if changed {
-            self.peer_manager.notify_credential_changed();
-        }
-        Ok(changed)
-    }
-
-    pub fn credential_snapshots(&self) -> Vec<CredentialInfo> {
-        self.peer_manager.credential_manager().list_credentials()
     }
 
     fn access_card_manager(&self) -> anyhow::Result<Arc<AccessCardManager>> {
@@ -329,18 +270,6 @@ where
         self.access_card_manager()?
             .remove_outbound_card(issuer_id, card_id)
             .map_err(anyhow::Error::msg)
-    }
-
-    #[cfg(feature = "web-client")]
-    pub(crate) fn credential_manager(
-        &self,
-    ) -> Arc<crate::peers::credential_manager::CredentialManager> {
-        self.peer_manager.credential_manager()
-    }
-
-    #[cfg(feature = "web-client")]
-    pub(crate) fn notify_credential_changed(&self) {
-        self.peer_manager.notify_credential_changed();
     }
 
     pub fn metric_snapshots(&self) -> Vec<MetricSnapshot> {

@@ -397,11 +397,6 @@ pub fn expand_instances(
                 })?;
                 // Relative paths inside an instance file belong to that file's
                 // own directory, not to the process working directory.
-                if let Some(credential_file) = loader.get_credential_file()
-                    && credential_file.is_relative()
-                {
-                    loader.set_credential_file(Some(instance_dir.join(credential_file)));
-                }
                 if let Some(access_control) = loader.get_access_control()
                     && let Some(card_store_file) = access_control.card_store_file
                     && card_store_file.is_relative()
@@ -769,31 +764,6 @@ count = 3
         let loaded = expand_instances(&entry, &config_path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].instance_name, "office");
-    }
-
-    #[test]
-    fn instance_relative_credential_file_is_anchored_to_its_instance_file() {
-        let (dir, config_path) = manifest_fixture(&[
-            (
-                "a.toml",
-                &instance_file("node-a", "credential_file = \"cred/a.json\"\n"),
-            ),
-            (
-                "sub/b.toml",
-                &instance_file("node-b", "credential_file = \"cred/b.json\"\n"),
-            ),
-        ]);
-        let text = "instance = [\"a.toml\", \"sub/b.toml\"]\n";
-        let entry = parse_entry(text, &config_path.display().to_string()).unwrap();
-        let loaded = expand_instances(&entry, &config_path).unwrap();
-        assert_eq!(
-            loaded[0].config.get_credential_file(),
-            Some(dir.path().join("cred").join("a.json"))
-        );
-        assert_eq!(
-            loaded[1].config.get_credential_file(),
-            Some(dir.path().join("sub").join("cred").join("b.json"))
-        );
     }
 
     #[test]

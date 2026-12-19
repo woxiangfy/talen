@@ -394,8 +394,6 @@ mod tests {
             PacketType::Pong,
             PacketType::RpcReq,
             PacketType::RpcResp,
-            PacketType::RelayHandshake,
-            PacketType::RelayHandshakeAck,
         ] {
             assert!(!is_relay_data_packet_type(packet_type as u8));
         }

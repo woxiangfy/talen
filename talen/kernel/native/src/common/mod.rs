@@ -1,8 +1,6 @@
 pub mod access_card_manager;
 pub mod config;
 pub mod constants;
-#[cfg(feature = "management-rpc")]
-pub mod credential_manager;
 pub mod dns;
 pub mod entry;
 #[cfg(feature = "management")]

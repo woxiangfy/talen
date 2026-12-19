@@ -35,13 +35,6 @@ impl ForeignNetworkClient {
 
     pub async fn add_new_peer_conn(&self, peer_conn: PeerConn) -> Result<(), Error> {
         let conn_info = peer_conn.get_conn_info();
-        let local_secure_mode = peer_conn.is_secure_mode_enabled();
-        let peer_secure_mode = !conn_info.noise_remote_static_pubkey.is_empty();
-        if local_secure_mode != peer_secure_mode {
-            return Err(Error::SecretKeyError(
-                "foreign network peers must use the same secure mode".to_string(),
-            ));
-        }
         tracing::warn!(peer_conn = ?conn_info, network = ?peer_conn.get_network_identity(), "add new peer conn in foreign network client");
         self.peer_map.add_new_peer_conn(peer_conn).await
     }

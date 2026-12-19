@@ -194,7 +194,6 @@ fn main() -> anyhow::Result<()> {
             ".common.Ipv4Addr",
             ".common.Ipv6Addr",
             ".common.UUID",
-            ".api.manage.ManagedCredentialConfig",
             ".api.manage.VpnPortalConfig",
         ])
         .type_attribute(

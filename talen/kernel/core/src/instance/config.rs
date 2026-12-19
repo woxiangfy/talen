@@ -197,12 +197,6 @@ impl CoreInstanceConfig {
         }
         let instance_id = config.get_id();
         let identity: crate::config::NetworkIdentity = config.get_network_identity().into();
-        let managed_credentials = config.get_managed_credentials();
-        if !managed_credentials.is_empty() && identity.network_secret.is_none() {
-            anyhow::bail!(
-                "only admin nodes with a network_secret can configure managed credentials"
-            );
-        }
         let network_name = identity.network_name.clone();
         let socket_context = SocketContext::default()
             .with_socket_mark(flags.socket_mark)
@@ -265,15 +259,9 @@ impl CoreInstanceConfig {
                 network_identity: identity,
                 stun_info: Default::default(),
                 flags: flags.clone(),
-                secure_mode: config.get_secure_mode(),
                 host_routing: host.host_routing,
                 acl: acl.clone(),
                 easytier_version: host.easytier_version.clone(),
-                pinned_peers: peers
-                    .iter()
-                    .cloned()
-                    .map(|peer| (peer.uri, peer.peer_public_key))
-                    .collect(),
                 ospf_update_my_foreign_network_interval_sec:
                     OSPF_UPDATE_MY_FOREIGN_NETWORK_INTERVAL_SEC,
                 max_direct_conns_per_peer_in_foreign_network:
@@ -387,7 +375,6 @@ impl CoreInstanceConfig {
         Ok(Self {
             instance_name: config.get_inst_name(),
             peer,
-            managed_credentials,
             vpn_portal: (!host.ignore_unsupported_config || host.vpn_portal_enabled)
                 .then(|| config.get_vpn_portal_config())
                 .flatten()
@@ -450,8 +437,6 @@ impl CoreInstanceConfig {
 
 #[cfg(test)]
 mod tests {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-
     use super::*;
 
     #[test]
@@ -581,26 +566,6 @@ stun_servers_v6 = ["custom-v6.example.com:3478"]
             normalized.connectivity.stun.udp_v6_servers,
             ["custom-v6.example.com:3478"]
         );
-    }
-
-    #[test]
-    fn credential_nodes_cannot_declare_managed_credentials() {
-        let config = TomlConfig::default();
-        config.set_network_identity(crate::config::toml::NetworkIdentity::new_credential(
-            "credential-network".to_owned(),
-        ));
-        config.set_managed_credentials(vec![crate::config::toml::ManagedCredentialConfig {
-            credential_id: "managed".to_owned(),
-            credential_secret: BASE64_STANDARD.encode([1u8; 32]),
-            groups: Vec::new(),
-            allow_relay: false,
-            allowed_proxy_cidrs: Vec::new(),
-            expiry_unix: 2_000_000_000,
-            reusable: true,
-        }]);
-
-        let error = CoreInstanceConfig::from_toml(&config).unwrap_err();
-        assert!(error.to_string().contains("only admin nodes"));
     }
 
     #[cfg(feature = "config-write")]

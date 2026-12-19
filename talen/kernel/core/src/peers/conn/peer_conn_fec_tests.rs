@@ -6,21 +6,11 @@ use std::{
     },
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use x25519_dalek::{PublicKey, StaticSecret};
-
 use crate::{
     foundation::time::{Duration, timeout},
     packet::{PacketType, ZCPacket},
-    peers::{
-        conn::{
-            fec,
-            peer_session::{PeerSession, PeerSessionStore},
-        },
-        context::NetworkIdentity,
-        test_support::NoopPeerContext,
-    },
-    proto::common::{Flags, SecureModeConfig, TunnelInfo},
+    peers::{conn::fec, context::NetworkIdentity, test_support::NoopPeerContext},
+    proto::common::{Flags, TunnelInfo},
     tunnel::{
         SinkItem,
         filter::{TunnelFilter, TunnelWithFilter},
@@ -37,7 +27,6 @@ struct DropFirstSource {
     repairs: AtomicUsize,
     plain_data: AtomicUsize,
     rpc_packets: AtomicUsize,
-    encrypted_rpc_packets: AtomicUsize,
 }
 
 impl TunnelFilter for DropFirstSource {
@@ -72,9 +61,6 @@ impl TunnelFilter for DropFirstSource {
             }
             Some(kind) if kind == PacketType::RpcReq as u8 => {
                 self.rpc_packets.fetch_add(1, Ordering::Relaxed);
-                if packet.peer_manager_header().unwrap().is_encrypted() {
-                    self.encrypted_rpc_packets.fetch_add(1, Ordering::Relaxed);
-                }
             }
             _ => {}
         }
@@ -92,38 +78,27 @@ fn flags(enabled: bool) -> Flags {
     }
 }
 
-fn context(peer_key: u8, flags: Flags, noise: bool) -> Arc<NoopPeerContext> {
-    let mut context = NoopPeerContext::new(NetworkIdentity {
-        network_name: "fec-test".to_owned(),
-        network_secret: Some("secret".to_owned()),
-        network_secret_digest: None,
-    })
-    .with_flags(flags);
-    if noise {
-        let private = StaticSecret::from([peer_key; 32]);
-        let public = PublicKey::from(&private);
-        context = context.with_secure_mode(SecureModeConfig {
-            enabled: true,
-            local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-            local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-            strict: false,
-        });
-    }
-    Arc::new(context)
+fn context(flags: Flags) -> Arc<NoopPeerContext> {
+    Arc::new(
+        NoopPeerContext::new(NetworkIdentity {
+            network_name: "fec-test".to_owned(),
+            network_secret: Some("secret".to_owned()),
+            network_secret_digest: None,
+        })
+        .with_flags(flags),
+    )
 }
 
 async fn connect(
     enabled: [bool; 2],
     tunnel_type: &str,
-    noise: bool,
 ) -> (PeerConn, PeerConn, [Arc<DropFirstSource>; 2]) {
-    connect_with_flags(enabled.map(flags), tunnel_type, noise).await
+    connect_with_flags(enabled.map(flags), tunnel_type).await
 }
 
 fn create_connections(
     flags: [Flags; 2],
     tunnel_type: &str,
-    noise: bool,
 ) -> (PeerConn, PeerConn, [Arc<DropFirstSource>; 2]) {
     let (client_socket, server_socket) = create_ring_socket_pair(32);
     let info = TunnelInfo {
@@ -141,15 +116,13 @@ fn create_connections(
     let [client_flags, server_flags] = flags;
     let client = PeerConn::new(
         1,
-        context(1, client_flags, noise),
+        context(client_flags),
         Box::new(TunnelWithFilter::new(client_tunnel, filters[0].clone())),
-        Arc::new(PeerSessionStore::new()),
     );
     let server = PeerConn::new(
         2,
-        context(2, server_flags, noise),
+        context(server_flags),
         Box::new(TunnelWithFilter::new(server_tunnel, filters[1].clone())),
-        Arc::new(PeerSessionStore::new()),
     );
     for conn in [&client, &server] {
         assert_eq!(
@@ -180,9 +153,8 @@ async fn handshake(client: &mut PeerConn, server: &mut PeerConn) {
 async fn connect_with_flags(
     flags: [Flags; 2],
     tunnel_type: &str,
-    noise: bool,
 ) -> (PeerConn, PeerConn, [Arc<DropFirstSource>; 2]) {
-    let (mut client, mut server, filters) = create_connections(flags, tunnel_type, noise);
+    let (mut client, mut server, filters) = create_connections(flags, tunnel_type);
     handshake(&mut client, &mut server).await;
     (client, server, filters)
 }
@@ -265,14 +237,13 @@ fn assert_traffic(
     }
 }
 
-async fn assert_recovery(noise: bool) {
+async fn assert_recovery() {
     for enabled in [[true, true], [true, false], [false, true]] {
-        let (client, server, filters) = connect(enabled, "udp", noise).await;
+        let (client, server, filters) = connect(enabled, "udp").await;
         for conn in [&client, &server] {
             let info = conn.get_conn_info();
             assert!(info.features.iter().any(|feature| feature == fec::FEATURE));
             assert!(info.fec.unwrap().active);
-            assert_eq!(conn.noise_handshake_result.is_some(), noise);
         }
         exchange(&client, &server, PacketType::Data).await;
         assert_traffic(&client, &server, &filters, 2, 0);
@@ -283,12 +254,7 @@ async fn assert_recovery(noise: bool) {
 // cannot expire FEC state before the writer gets to send a repair.
 #[tokio::test(start_paused = true)]
 async fn legacy_handshake_enables_bidirectional_udp_recovery() {
-    assert_recovery(false).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn noise_handshake_recovers_and_decrypts_original_payload() {
-    assert_recovery(true).await;
+    assert_recovery().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -300,102 +266,67 @@ async fn batched_packets_are_filtered_and_delivered_as_individual_frames() {
             payload
         })
         .collect();
-    for (noise, relay) in [(false, false), (true, false), (false, true), (true, true)] {
-        for (enabled, tunnel_type) in [(false, "udp"), (true, "udp"), (false, "tcp")] {
-            let (client, server, filters) = connect([enabled; 2], tunnel_type, noise).await;
-            let session = Arc::new(PeerSession::new(
-                3,
-                [7; 32],
-                0,
-                0,
-                "aes-gcm".to_owned(),
-                "aes-gcm".to_owned(),
-                None,
-            ));
-            let endpoint = PeerSession::new(
-                1,
-                [7; 32],
-                0,
-                0,
-                "aes-gcm".to_owned(),
-                "aes-gcm".to_owned(),
-                None,
-            );
-            let destination = if relay { 3 } else { 2 };
-            for packet_type in [PacketType::RpcReq, PacketType::Data] {
-                let packets = payloads
-                    .iter()
-                    .map(|payload| {
-                        let mut packet = ZCPacket::new_with_payload(payload);
-                        packet.fill_peer_manager_hdr(1, destination, packet_type as u8);
-                        if relay {
-                            packet.peer_session = Some(session.clone());
-                        }
-                        packet
-                    })
-                    .collect();
-                let packet = ZCPacket::batch(packets);
-                assert_eq!(packet.batch_len(), payloads.len());
-                client.send_msg(packet).await.unwrap();
-
-                timeout(Duration::from_secs(5), async {
-                    let mut received = BTreeSet::new();
-                    for _ in &payloads {
-                        let mut packet = server
-                            .recv_next_peer_manager_packet(Some(packet_type))
-                            .await
-                            .unwrap();
-                        assert_eq!(packet.batch_len(), 1);
-                        let header = packet.peer_manager_header().unwrap();
-                        assert_eq!(header.from_peer_id.get(), 1);
-                        assert_eq!(header.to_peer_id.get(), destination);
-                        assert_eq!(header.packet_type, packet_type as u8);
-                        assert_eq!(header.is_encrypted(), relay);
-                        assert!(packet.peer_session.is_none());
-                        if relay {
-                            endpoint
-                                .decrypt_payload(1, destination, &mut packet)
-                                .unwrap();
-                        }
-                        let header = packet.peer_manager_header().unwrap();
-                        assert!(!header.is_encrypted());
-                        let sequence =
-                            u32::from_le_bytes(packet.payload()[..4].try_into().unwrap()) as usize;
-                        assert_eq!(packet.payload(), payloads[sequence]);
-                        assert!(received.insert(sequence), "duplicate fragment {sequence}");
-                    }
-                    assert_eq!(received, (0..payloads.len()).collect());
+    for (enabled, tunnel_type) in [(false, "udp"), (true, "udp"), (false, "tcp")] {
+        let (client, server, filters) = connect([enabled; 2], tunnel_type).await;
+        let destination = 2;
+        for packet_type in [PacketType::RpcReq, PacketType::Data] {
+            let packets = payloads
+                .iter()
+                .map(|payload| {
+                    let mut packet = ZCPacket::new_with_payload(payload);
+                    packet.fill_peer_manager_hdr(1, destination, packet_type as u8);
+                    packet
                 })
-                .await
-                .expect("batched packet delivery timed out");
-            }
+                .collect();
+            let packet = ZCPacket::batch(packets);
+            assert_eq!(packet.batch_len(), payloads.len());
+            client.send_msg(packet).await.unwrap();
 
-            let outgoing = &filters[0];
-            assert_eq!(outgoing.rpc_packets.load(Ordering::Relaxed), payloads.len());
-            assert_eq!(
-                outgoing.encrypted_rpc_packets.load(Ordering::Relaxed),
-                if noise || relay { payloads.len() } else { 0 }
-            );
-            assert_eq!(
-                outgoing.sources.load(Ordering::Relaxed),
-                if enabled { payloads.len() } else { 0 }
-            );
-            assert_eq!(
-                outgoing.plain_data.load(Ordering::Relaxed),
-                if enabled { 0 } else { payloads.len() }
-            );
-            if enabled {
-                let stats = server.get_conn_info().fec.unwrap();
-                assert_eq!(stats.rx_sources, payloads.len() as u64 - 1);
-                assert_eq!(stats.recovered, 1);
-                assert_eq!(stats.invalid_packets, 0);
-            }
+            timeout(Duration::from_secs(5), async {
+                let mut received = BTreeSet::new();
+                for _ in &payloads {
+                    let packet = server
+                        .recv_next_peer_manager_packet(Some(packet_type))
+                        .await
+                        .unwrap();
+                    assert_eq!(packet.batch_len(), 1);
+                    let header = packet.peer_manager_header().unwrap();
+                    assert_eq!(header.from_peer_id.get(), 1);
+                    assert_eq!(header.to_peer_id.get(), destination);
+                    assert_eq!(header.packet_type, packet_type as u8);
+                    assert!(!header.is_encrypted());
+                    let sequence =
+                        u32::from_le_bytes(packet.payload()[..4].try_into().unwrap()) as usize;
+                    assert_eq!(packet.payload(), payloads[sequence]);
+                    assert!(received.insert(sequence), "duplicate fragment {sequence}");
+                }
+                assert_eq!(received, (0..payloads.len()).collect());
+            })
+            .await
+            .expect("batched packet delivery timed out");
+        }
+
+        let outgoing = &filters[0];
+        assert_eq!(outgoing.rpc_packets.load(Ordering::Relaxed), payloads.len());
+        assert_eq!(
+            outgoing.sources.load(Ordering::Relaxed),
+            if enabled { payloads.len() } else { 0 }
+        );
+        assert_eq!(
+            outgoing.plain_data.load(Ordering::Relaxed),
+            if enabled { 0 } else { payloads.len() }
+        );
+        if enabled {
+            let stats = server.get_conn_info().fec.unwrap();
+            assert_eq!(stats.rx_sources, payloads.len() as u64 - 1);
+            assert_eq!(stats.recovered, 1);
+            assert_eq!(stats.invalid_packets, 0);
         }
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn noise_full_mtu_sources_are_encoded_and_recovered() {
+async fn full_mtu_sources_are_encoded_and_recovered() {
     // Only the requesting endpoint reserves 16 bytes for FEC. Both endpoints
     // reserve the 28-byte AEAD tail. Exercise each full TUN size through the
     // real session filter, including the larger passive endpoint's packets.
@@ -404,7 +335,7 @@ async fn noise_full_mtu_sources_are_encoded_and_recovered() {
             mtu: 1380,
             ..flags(enabled)
         });
-        let (client, server, filters) = connect_with_flags(flags, "udp", true).await;
+        let (client, server, filters) = connect_with_flags(flags, "udp").await;
         let [client_len, server_len] =
             enabled.map(|enabled| 1380 - 28 - if enabled { 16 } else { 0 });
         let client_payloads = [vec![7; client_len], vec![9; client_len]];
@@ -429,7 +360,7 @@ async fn noise_full_mtu_sources_are_encoded_and_recovered() {
 
 #[tokio::test(start_paused = true)]
 async fn packets_larger_than_the_local_mtu_remain_protected() {
-    let (client, server, filters) = connect([true, false], "udp", true).await;
+    let (client, server, filters) = connect([true, false], "udp").await;
     // Forwarded input need not obey this endpoint's 1300-byte TUN setting.
     let first = vec![7; 1500];
     let second = vec![9; 1500];
@@ -447,7 +378,7 @@ async fn disabled_and_non_udp_connections_keep_plain_path() {
         ([true, true], "tcp"),
         ([true, true], "ring"),
     ] {
-        let (client, server, filters) = connect(enabled, tunnel_type, false).await;
+        let (client, server, filters) = connect(enabled, tunnel_type).await;
         assert_eq!(
             client
                 .get_conn_info()
@@ -476,9 +407,9 @@ async fn disabled_and_non_udp_connections_keep_plain_path() {
 
 #[tokio::test]
 async fn an_endpoint_without_fec_capability_keeps_both_directions_plain() {
-    for noise in [false, true] {
+    {
         let (mut client, mut server, filters) =
-            create_connections([flags(false), flags(true)], "udp", noise);
+            create_connections([flags(false), flags(true)], "udp");
         // Simulate an endpoint that does not implement FEC negotiation. Its
         // adapter stays waiting and cannot start encoding either direction.
         client.fec = None;
@@ -518,7 +449,7 @@ async fn proxy_packet_types_require_an_explicit_flag_from_either_endpoint() {
             enable_udp_fec_quic: quic[side],
             ..flags(enabled && side == 0)
         });
-        let (client, server, filters) = connect_with_flags(flags, "udp", true).await;
+        let (client, server, filters) = connect_with_flags(flags, "udp").await;
         let mut sources = 0;
         let mut plain = 0;
         for (packet_type, protected) in [

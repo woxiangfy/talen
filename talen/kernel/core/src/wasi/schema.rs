@@ -42,7 +42,6 @@ pub(crate) struct WasiWebClientCreateConfig {
     pub endpoint: String,
     pub machine_id: String,
     pub hostname: String,
-    pub secure_mode: bool,
     pub os_type: String,
     pub environment: HostConnectorEnvironmentSnapshot,
 }

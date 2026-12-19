@@ -40,11 +40,10 @@ use super::{
     conn::{
         peer_conn::{PeerConn, PeerConnId},
         peer_map::{PeerMap, direct_peer_info},
-        peer_session::PeerSessionStore,
     },
     context::{
         ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity, PeerContext,
-        PeerContextEvent, PeerStunInfoSource, TrustedKeySource,
+        PeerContextEvent, PeerStunInfoSource,
     },
     error::Error,
     peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
@@ -58,7 +57,7 @@ use super::{
     util::shrink_dashmap,
     whitelist::check_network_in_relay_whitelist,
 };
-use crate::proto::peer_rpc::{PeerIdentityType, PeerInfoForGlobalMap};
+use crate::proto::peer_rpc::PeerInfoForGlobalMap;
 
 pub const PUBLIC_SERVER_HOSTNAME_PREFIX: &str = "PublicServer_";
 
@@ -115,7 +114,6 @@ fn build_foreign_peer_context(
         network_identity: network.clone(),
         stun_info: parent_context_dyn.stun_info(),
         feature_flags,
-        secure_mode: parent_context_dyn.secure_mode(),
         host_routing: parent_context_dyn.host_routing_policy(),
     };
     let mut snapshot = PeerRuntimeSnapshot::new(runtime, flags);
@@ -131,7 +129,6 @@ fn build_foreign_peer_context(
         CorePeerContextAdapters {
             stun_info_source: Some(Arc::new(ParentStunInfoSource(parent_context_dyn))),
             events: Arc::new(()),
-            credential_storage: None,
             access_card_storage: None,
         },
         parent_context,
@@ -225,16 +222,6 @@ impl RouteInterface for ForeignNetworkRouteInterface {
         true
     }
 
-    async fn get_peer_identity_type(&self, peer_id: PeerId) -> Option<PeerIdentityType> {
-        let peer_map = self.peer_map.upgrade()?;
-        peer_map.get_peer_identity_type(peer_id)
-    }
-
-    async fn get_peer_public_key(&self, peer_id: PeerId) -> Option<Vec<u8>> {
-        let peer_map = self.peer_map.upgrade()?;
-        peer_map.get_peer_public_key(peer_id)
-    }
-
     async fn close_peer(&self, peer_id: PeerId) {
         if let Some(peer_map) = self.peer_map.upgrade() {
             let _ = peer_map.close_peer(peer_id).await;
@@ -289,13 +276,6 @@ impl Drop for RpcTransport {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ForeignNetworkTrustedKeyInfo {
-    pub pubkey: Vec<u8>,
-    pub source: TrustedKeySource,
-    pub expiry_unix: Option<i64>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ForeignNetworkPeerInfo {
     pub peer_id: PeerId,
@@ -307,7 +287,6 @@ pub struct ForeignNetworkEntryInfo {
     pub network_secret_digest: Vec<u8>,
     pub my_peer_id_for_this_network: PeerId,
     pub peers: Vec<ForeignNetworkPeerInfo>,
-    pub trusted_keys: Vec<ForeignNetworkTrustedKeyInfo>,
 }
 
 #[auto_impl::auto_impl(&, Arc)]
@@ -376,7 +355,6 @@ impl ForeignNetworkEntry {
         parent_context: Arc<CorePeerContext>,
         foreign_context_default_flags: Flags,
         relay_data: bool,
-        peer_session_store: Arc<PeerSessionStore>,
         pm_packet_sender: PacketRecvChan,
     ) -> Self {
         let parent_context_dyn: ArcPeerContext = parent_context.clone();
@@ -455,7 +433,6 @@ impl ForeignNetworkEntry {
             None,
             peer_context.clone(),
             my_peer_id,
-            peer_session_store.clone(),
         );
 
         let (rpc_transport_sender, rpc_packet_recv) = mpsc::unbounded_channel();
@@ -561,16 +538,6 @@ impl ForeignNetworkEntry {
         self.tasks.lock().await.spawn(router.run());
     }
 
-    async fn run_relay_session_gc_routine(&self) {
-        let relay_peer_map = self.relay_peer_map.clone();
-        self.tasks.lock().await.spawn(async move {
-            loop {
-                relay_peer_map.evict_idle_sessions(std::time::Duration::from_secs(60));
-                crate::foundation::time::sleep(std::time::Duration::from_secs(30)).await;
-            }
-        });
-    }
-
     async fn run_parent_feature_flag_sync_routine(&self) {
         let parent_context = self.parent_context.clone();
         let foreign_peer_context: ArcPeerContext = self.peer_context.clone();
@@ -593,7 +560,6 @@ impl ForeignNetworkEntry {
     async fn prepare(&self, global_peer_map: Weak<PeerMap>) {
         self.prepare_route(global_peer_map).await;
         self.start_packet_recv().await;
-        self.run_relay_session_gc_routine().await;
         self.run_parent_feature_flag_sync_routine().await;
         self.peer_rpc.run();
         self.peer_center.init().await;
@@ -617,8 +583,6 @@ impl Drop for ForeignNetworkEntry {
             .rpc_server()
             .registry()
             .unregister_by_domain(&self.network.network_name);
-        self.peer_context
-            .remove_trusted_keys(&self.network.network_name);
 
         tracing::debug!(self.my_peer_id, ?self.network, "drop foreign network entry");
     }
@@ -828,7 +792,6 @@ impl ForeignNetworkManagerData {
         rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
         parent_context: Arc<CorePeerContext>,
         foreign_context_default_flags: Flags,
-        peer_session_store: Arc<PeerSessionStore>,
         pm_packet_sender: &PacketRecvChan,
     ) -> Option<(Arc<ForeignNetworkEntry>, bool)> {
         let mut new_added = false;
@@ -853,7 +816,6 @@ impl ForeignNetworkManagerData {
                     parent_context,
                     foreign_context_default_flags,
                     relay_data,
-                    peer_session_store,
                     pm_packet_sender.clone(),
                 ))
             })
@@ -880,7 +842,6 @@ pub(crate) struct ForeignNetworkManager {
     rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
     parent_context: Arc<CorePeerContext>,
     foreign_context_default_flags: Flags,
-    peer_session_store: Arc<PeerSessionStore>,
     packet_sender_to_mgr: PacketRecvChan,
 
     data: Arc<ForeignNetworkManagerData>,
@@ -891,34 +852,10 @@ pub(crate) struct ForeignNetworkManager {
 }
 
 impl ForeignNetworkManager {
-    fn network_secret_digest_is_empty(network: &NetworkIdentity) -> bool {
-        network
-            .network_secret_digest
-            .as_ref()
-            .is_none_or(|d| d.iter().all(|b| *b == 0))
-    }
-
-    fn should_reject_credential_trust_path(identity_type: PeerIdentityType) -> bool {
-        matches!(identity_type, PeerIdentityType::Admin)
-    }
-
-    fn credential_pubkey_is_trusted(
-        entry: &ForeignNetworkEntry,
-        remote_static_pubkey: &[u8],
-    ) -> bool {
-        remote_static_pubkey.len() == 32
-            && entry.peer_context.is_pubkey_trusted_with_source(
-                remote_static_pubkey,
-                &entry.network.network_name,
-                TrustedKeySource::OspfCredential,
-            )
-    }
-
     pub fn new(
         rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
         parent_context: Arc<CorePeerContext>,
         foreign_context_default_flags: Flags,
-        peer_session_store: Arc<PeerSessionStore>,
         packet_sender_to_mgr: PacketRecvChan,
         global_peer_map: Weak<PeerMap>,
     ) -> Self {
@@ -940,7 +877,6 @@ impl ForeignNetworkManager {
             rpc_registrar,
             parent_context,
             foreign_context_default_flags,
-            peer_session_store,
             packet_sender_to_mgr,
             data,
             tasks,
@@ -1003,26 +939,9 @@ impl ForeignNetworkManager {
             .map(|v| v.my_peer_id)
     }
 
-    pub fn is_existing_credential_pubkey_trusted(
-        &self,
-        network_name: &str,
-        remote_static_pubkey: &[u8],
-    ) -> bool {
-        self.data
-            .get_network_entry(network_name)
-            .is_some_and(|entry| Self::credential_pubkey_is_trusted(&entry, remote_static_pubkey))
-    }
-
     pub async fn add_peer_conn(&self, peer_conn: PeerConn) -> Result<(), Error> {
         let _admission = self.admission_guard().await?;
         let conn_info = peer_conn.get_conn_info();
-        let local_secure_mode = peer_conn.is_secure_mode_enabled();
-        let peer_secure_mode = !conn_info.noise_remote_static_pubkey.is_empty();
-        if local_secure_mode != peer_secure_mode {
-            return Err(Error::SecretKeyError(
-                "foreign network peers must use the same secure mode".to_string(),
-            ));
-        }
         let peer_network = peer_conn.get_network_identity();
         let dst_peer_id = peer_conn.get_peer_id();
         let conn_id = peer_conn.get_conn_id();
@@ -1037,7 +956,9 @@ impl ForeignNetworkManager {
             return ret.map_err(Error::Other);
         }
 
-        let peer_digest_empty = Self::network_secret_digest_is_empty(&peer_network);
+        let peer_digest_empty = peer_network
+            .network_secret_digest
+            .is_none_or(|digest| digest.iter().all(|byte| *byte == 0));
         let Some((entry, new_added)) = self
             .data
             .get_or_insert_entry(
@@ -1048,7 +969,6 @@ impl ForeignNetworkManager {
                 self.rpc_registrar.clone(),
                 self.parent_context.clone(),
                 self.foreign_context_default_flags.clone(),
-                self.peer_session_store.clone(),
                 &self.packet_sender_to_mgr,
             )
             .await
@@ -1078,11 +998,6 @@ impl ForeignNetworkManager {
         self.ensure_event_handler_started(&entry);
 
         let same_identity = entry.network == peer_network;
-        let peer_identity_type = peer_conn.get_peer_identity_type();
-        let credential_peer_trusted = peer_digest_empty
-            && Self::credential_pubkey_is_trusted(&entry, &conn_info.noise_remote_static_pubkey);
-        let credential_identity_mismatch = credential_peer_trusted
-            && Self::should_reject_credential_trust_path(peer_identity_type);
 
         let _g = entry.lock.lock().await;
 
@@ -1096,28 +1011,18 @@ impl ForeignNetworkManager {
             .into());
         }
 
-        if (!(same_identity || credential_peer_trusted))
-            || credential_identity_mismatch
-            || entry.my_peer_id != peer_conn.get_my_peer_id()
-        {
+        if !same_identity || entry.my_peer_id != peer_conn.get_my_peer_id() {
             let err = if entry.my_peer_id != peer_conn.get_my_peer_id() {
                 anyhow::anyhow!(
                     "my peer id not match. exp: {:?} real: {:?}, need retry connect",
                     entry.my_peer_id,
                     peer_conn.get_my_peer_id()
                 )
-            } else if credential_identity_mismatch {
-                anyhow::anyhow!(
-                    "credential-trusted foreign peer has invalid identity type: {:?}",
-                    peer_identity_type
-                )
             } else {
                 anyhow::anyhow!(
-                    "foreign peer identity not trusted. exp: {:?} real: {:?}, remote_pubkey_len: {}, credential_trusted: {}",
+                    "foreign peer identity not trusted. exp: {:?} real: {:?}",
                     entry.network,
                     peer_network,
-                    conn_info.noise_remote_static_pubkey.len(),
-                    credential_peer_trusted,
                 )
             };
             tracing::error!(?err, "foreign network entry not match, disconnect peer");
@@ -1243,7 +1148,6 @@ impl ForeignNetworkManager {
 
     pub async fn list_foreign_network_infos(
         &self,
-        include_trusted_keys: bool,
     ) -> std::collections::HashMap<String, ForeignNetworkEntryInfo> {
         let mut ret = std::collections::HashMap::new();
         let networks = self
@@ -1271,19 +1175,6 @@ impl ForeignNetworkManager {
                     .to_vec(),
                 my_peer_id_for_this_network: item.my_peer_id,
                 peers: Default::default(),
-                trusted_keys: if include_trusted_keys {
-                    item.peer_context
-                        .list_trusted_keys(&item.network.network_name)
-                        .into_iter()
-                        .map(|(pubkey, metadata)| ForeignNetworkTrustedKeyInfo {
-                            pubkey,
-                            source: metadata.source,
-                            expiry_unix: metadata.expiry_unix,
-                        })
-                        .collect()
-                } else {
-                    Default::default()
-                },
             };
             for peer in item.peer_map.list_peers() {
                 let peer_info = ForeignNetworkPeerInfo {
@@ -1299,7 +1190,7 @@ impl ForeignNetworkManager {
     }
 
     pub async fn list_foreign_network_route_infos(&self) -> Vec<ForeignNetworkRouteInfo> {
-        self.list_foreign_network_infos(false)
+        self.list_foreign_network_infos()
             .await
             .into_iter()
             .map(|(network_name, info)| ForeignNetworkRouteInfo {
@@ -1482,18 +1373,6 @@ impl ForeignNetworkPacketRouter {
             let is_local_delivery = to_peer_id == my_node_id;
             let is_locally_originated = from_peer_id == my_node_id;
             if is_local_delivery {
-                if packet_type == PacketType::RelayHandshake as u8
-                    || packet_type == PacketType::RelayHandshakeAck as u8
-                {
-                    if !is_locally_originated {
-                        traffic_metrics
-                            .record_rx(from_peer_id, packet_type, buf_len as u64)
-                            .await;
-                    }
-                    let _ = relay_peer_map.handle_handshake_packet(zc_packet).await;
-                    continue;
-                }
-
                 for mut zc_packet in zc_packet.into_batch() {
                     let buf_len = zc_packet.buf_len();
                     if !is_locally_originated {
@@ -1501,21 +1380,6 @@ impl ForeignNetworkPacketRouter {
                             .record_rx(from_peer_id, packet_type, buf_len as u64)
                             .await;
                     }
-                    let hdr = zc_packet.peer_manager_header().unwrap();
-                    if relay_peer_map.is_secure_mode_enabled() && hdr.is_encrypted() {
-                        match relay_peer_map.decrypt_if_needed(&mut zc_packet).await {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                tracing::error!("secure session not found");
-                                continue;
-                            }
-                            Err(e) => {
-                                tracing::error!(?e, "secure decrypt failed");
-                                continue;
-                            }
-                        }
-                    }
-
                     if packet_type == PacketType::TaRpc as u8
                         || packet_type == PacketType::RpcReq as u8
                         || packet_type == PacketType::RpcResp as u8
@@ -1667,7 +1531,7 @@ mod tests {
         config::runtime::{CoreRuntimeConfig, CoreRuntimeConfigStore},
         foundation::stats::{LabelSet, LabelType, MetricName},
         peers::{
-            conn::{peer_map::PeerMap, peer_session::PeerSessionStore},
+            conn::peer_map::PeerMap,
             context::{
                 ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity,
                 PeerContext,
@@ -1688,7 +1552,6 @@ mod tests {
             CorePeerContextAdapters {
                 stun_info_source: None,
                 events: Arc::new(()),
-                credential_storage: None,
                 access_card_storage: None,
             },
         ));
@@ -1700,7 +1563,6 @@ mod tests {
             parent,
             Flags::default(),
             true,
-            Arc::new(PeerSessionStore::new()),
             packet_sender,
         ))
     }
@@ -1997,7 +1859,6 @@ mod tests {
             CorePeerContextAdapters {
                 stun_info_source: None,
                 events: Arc::new(()),
-                credential_storage: None,
                 access_card_storage: None,
             },
         ));
@@ -2015,17 +1876,8 @@ mod tests {
             &parent.stats_manager(),
             &foreign.stats_manager(),
         ));
-        assert!(!Arc::ptr_eq(
-            &parent.credential_manager(),
-            &foreign.credential_manager(),
-        ));
-        assert!(!Arc::ptr_eq(
-            &parent.trusted_key_manager(),
-            &foreign.trusted_key_manager(),
-        ));
         assert_eq!(foreign.network_name(), "foreign");
         assert_eq!(foreign.hostname(), "PublicServer_parent");
-        assert!(foreign.secure_mode().is_none());
         assert!(!foreign.flags().disable_relay_kcp);
         assert!(foreign.flags().disable_relay_quic);
         assert_eq!(foreign.flags().socket_mark, Some(7));

@@ -4,8 +4,6 @@ use talen_proto::api::manage::{
     self, NetworkConfig, NetworkingMethod, PortForwardConfig as ApiPortForwardConfig,
 };
 
-use optionize::Optionizable as _;
-
 use super::{
     api_input::set_network_flags,
     toml::{ConfigLoader as _, TomlConfig},
@@ -125,53 +123,8 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
         result.mapped_listeners = mapped_listeners.iter().map(ToString::to_string).collect();
     }
 
-    result.secure_mode = config.get_secure_mode();
-    result.credential_file = config
-        .get_credential_file()
-        .map(|path| path.to_string_lossy().into_owned());
-    result.managed_credentials = config
-        .get_managed_credentials()
-        .into_iter()
-        .map(|credential| credential.downgrade())
-        .collect();
-
     set_network_flags(&mut result, config.get_flags_patch());
     result.acl = config.get_acl();
 
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::toml::ManagedCredentialConfig;
-
-    #[test]
-    fn includes_managed_credentials() {
-        let config = TomlConfig::default();
-        config.set_managed_credentials(vec![ManagedCredentialConfig {
-            credential_id: "managed-a".to_owned(),
-            credential_secret: "credential-secret".to_owned(),
-            groups: vec!["ops".to_owned()],
-            allow_relay: true,
-            allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
-            expiry_unix: 2_000_000_000,
-            reusable: false,
-        }]);
-
-        let projected = network_config_from_toml(&config);
-
-        assert_eq!(
-            projected.managed_credentials,
-            vec![manage::ManagedCredentialConfig {
-                credential_id: "managed-a".to_owned(),
-                credential_secret: "credential-secret".to_owned(),
-                groups: vec!["ops".to_owned()],
-                allow_relay: true,
-                allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
-                expiry_unix: 2_000_000_000,
-                reusable: Some(false),
-            }]
-        );
-    }
 }

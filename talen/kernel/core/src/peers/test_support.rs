@@ -6,14 +6,12 @@
 use std::net::IpAddr;
 
 use cidr::{Ipv4Inet, Ipv6Inet};
-use hmac::Hmac;
-use sha2::Sha256;
-use talen_proto::common::{Flags, SecureModeConfig};
+use talen_proto::common::Flags;
 
 use crate::{
     config::peers::PeerRuntimeConfig,
     config::{CoreConfig, IpPrefix, NodeConfig, PeerPolicyConfig, RouteConfig, TrafficConfig},
-    peers::context::{NetworkIdentity, PeerContext, secret_proof_from_secret},
+    peers::context::{NetworkIdentity, PeerContext},
 };
 
 pub(crate) trait PeerContextTestExt: PeerContext {
@@ -39,7 +37,6 @@ pub(crate) trait PeerContextTestExt: PeerContext {
             network_identity,
             stun_info: self.stun_info(),
             feature_flags: self.feature_flags(),
-            secure_mode: self.secure_mode(),
             host_routing: self.host_routing_policy(),
         }
     }
@@ -59,7 +56,7 @@ fn ipv6_inet_to_config(value: Ipv6Inet) -> IpPrefix {
 pub(crate) struct NoopPeerContext {
     network_identity: NetworkIdentity,
     flags: Flags,
-    secure_mode: Option<SecureModeConfig>,
+    acl_group_declarations: Vec<crate::config::peers::PeerGroupIdentity>,
 }
 
 impl NoopPeerContext {
@@ -67,18 +64,20 @@ impl NoopPeerContext {
         Self {
             network_identity,
             flags: Flags::default(),
-            secure_mode: None,
+            acl_group_declarations: Vec::new(),
         }
-    }
-
-    pub(crate) fn with_secure_mode(mut self, secure_mode: SecureModeConfig) -> Self {
-        self.flags.encryption_algorithm = "aes-gcm".to_owned();
-        self.secure_mode = Some(secure_mode);
-        self
     }
 
     pub(crate) fn with_flags(mut self, flags: Flags) -> Self {
         self.flags = flags;
+        self
+    }
+
+    pub(crate) fn with_acl_group_declarations(
+        mut self,
+        declarations: Vec<crate::config::peers::PeerGroupIdentity>,
+    ) -> Self {
+        self.acl_group_declarations = declarations;
         self
     }
 }
@@ -98,13 +97,8 @@ impl PeerContext for NoopPeerContext {
         self.flags.clone()
     }
 
-    fn secure_mode(&self) -> Option<SecureModeConfig> {
-        self.secure_mode.clone()
-    }
-
-    fn secret_proof(&self, challenge: &[u8]) -> Option<Hmac<Sha256>> {
-        let secret = self.network_identity.network_secret.as_ref()?;
-        secret_proof_from_secret(secret, challenge)
+    fn acl_group_declarations(&self) -> Vec<crate::config::peers::PeerGroupIdentity> {
+        self.acl_group_declarations.clone()
     }
 }
 

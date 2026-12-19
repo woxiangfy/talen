@@ -119,10 +119,6 @@ pub mod instance {
                 is_client: value.is_client,
                 network_name: value.network_name,
                 is_closed: value.is_closed,
-                noise_local_static_pubkey: value.noise_local_static_pubkey,
-                noise_remote_static_pubkey: value.noise_remote_static_pubkey,
-                secure_auth_level: value.secure_auth_level,
-                peer_identity_type: value.peer_identity_type,
             }
         }
     }
@@ -353,21 +349,6 @@ pub mod manage {
     #[cfg(feature = "json-rpc")]
     include!(concat!(env!("OUT_DIR"), "/api.manage.serde.rs"));
 
-    impl std::fmt::Debug for ManagedCredentialConfig {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter
-                .debug_struct("ManagedCredentialConfig")
-                .field("credential_id", &self.credential_id)
-                .field("credential_secret", &"<redacted>")
-                .field("groups", &self.groups)
-                .field("allow_relay", &self.allow_relay)
-                .field("allowed_proxy_cidrs", &self.allowed_proxy_cidrs)
-                .field("expiry_unix", &self.expiry_unix)
-                .field("reusable", &self.reusable)
-                .finish()
-        }
-    }
-
     impl std::fmt::Debug for VpnPortalConfig {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter
@@ -409,19 +390,6 @@ mod tests {
         };
 
         let debug = format!("{config:?}");
-        assert!(debug.contains("<redacted>"));
-        assert!(!debug.contains("private-key-material"));
-    }
-
-    #[test]
-    fn managed_credential_debug_redacts_secret() {
-        let credential = super::manage::ManagedCredentialConfig {
-            credential_id: "managed".to_owned(),
-            credential_secret: "private-key-material".to_owned(),
-            ..Default::default()
-        };
-
-        let debug = format!("{credential:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("private-key-material"));
     }

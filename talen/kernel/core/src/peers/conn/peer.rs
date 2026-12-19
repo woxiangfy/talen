@@ -7,9 +7,8 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
-use crossbeam_utils::atomic::AtomicCell;
 use dashmap::{DashMap, DashSet};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
 use tokio::{select, sync::mpsc};
 
@@ -29,7 +28,7 @@ use crate::{
     foundation::small_map_shard_amount,
     packet::{FlowHash, ZCPacket},
     peers::error::Error,
-    proto::{core_peer::peer::PeerConnInfo, peer_rpc::PeerIdentityType},
+    proto::core_peer::peer::PeerConnInfo,
 };
 use tokio_util::task::AbortOnDropHandle;
 
@@ -70,8 +69,6 @@ pub struct Peer {
     default_conn_update_lock: Arc<Mutex<()>>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
-    peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
-    peer_public_key: Arc<RwLock<Option<Vec<u8>>>>,
     #[allow(dead_code)]
     default_conn_clear_task: AbortOnDropHandle<()>,
 }
@@ -85,10 +82,6 @@ impl Peer {
         let conns: ConnMap = Arc::new(DashMap::with_shard_amount(small_map_shard_amount()));
         let (close_event_sender, mut close_event_receiver) = mpsc::channel(10);
         let shutdown_notifier = Arc::new(tokio::sync::Notify::new());
-        let peer_identity_type = Arc::new(AtomicCell::new(None));
-        let peer_identity_type_copy = peer_identity_type.clone();
-        let peer_public_key = Arc::new(RwLock::new(None));
-        let peer_public_key_copy = peer_public_key.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
         let default_conn_update_lock = Arc::new(Mutex::new(()));
         let data_active = Arc::new(AtomicBool::new(false));
@@ -134,10 +127,6 @@ impl Peer {
                                     conn.get_conn_info(),
                                 ));
                                 shrink_dashmap(&conns_copy, Some(4));
-                                if conns_copy.is_empty() {
-                                    peer_identity_type_copy.store(None);
-                                    *peer_public_key_copy.write() = None;
-                                }
                             }
                         }
 
@@ -188,77 +177,17 @@ impl Peer {
             default_conn_update_lock,
             flow_bindings,
             data_active,
-            peer_identity_type,
-            peer_public_key,
             default_conn_clear_task,
         }
     }
 
     pub async fn add_peer_conn(&self, mut conn: PeerConn) -> Result<(), Error> {
         let conn_info = conn.get_conn_info();
-        let conn_pubkey = conn_info.noise_remote_static_pubkey.clone();
-        let is_noise_conn = !conn_pubkey.is_empty();
         let conn_id = conn.get_conn_id();
-
-        // Legacy connections have no authenticated identity or static key yet;
-        // they must not lock the peer cache against a later Noise connection.
-        if is_noise_conn {
-            let conn_identity_type = conn.get_peer_identity_type();
-            let peer_identity_type = self.peer_identity_type.load();
-            if let Some(peer_identity_type) = peer_identity_type {
-                if peer_identity_type != conn_identity_type {
-                    return Err(Error::SecretKeyError(format!(
-                        "peer identity type mismatch. peer: {:?}, conn: {:?}",
-                        peer_identity_type, conn_identity_type
-                    )));
-                }
-            } else {
-                self.peer_identity_type.store(Some(conn_identity_type));
-            }
-
-            let mut peer_pubkey = self.peer_public_key.write();
-            if let Some(existing_pubkey) = peer_pubkey.as_ref()
-                && !existing_pubkey.is_empty()
-                && existing_pubkey != &conn_pubkey
-            {
-                return Err(Error::SecretKeyError(format!(
-                    "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
-                    self.peer_node_id,
-                    existing_pubkey.len(),
-                    conn_pubkey.len()
-                )));
-            }
-            *peer_pubkey = Some(conn_pubkey);
-        }
-
         let close_notifier = conn.get_close_notifier();
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
         self.conns.insert(conn_id, Arc::new(conn));
-
-        if is_noise_conn {
-            let legacy_conns: Vec<ArcPeerConn> = self
-                .conns
-                .iter()
-                .filter(|entry| {
-                    *entry.key() != conn_id
-                        && entry
-                            .value()
-                            .get_conn_info()
-                            .noise_remote_static_pubkey
-                            .is_empty()
-                })
-                .map(|entry| entry.value().clone())
-                .collect();
-            for legacy_conn in legacy_conns {
-                tracing::info!(
-                    peer_id = self.peer_node_id,
-                    legacy_conn_id = ?legacy_conn.get_conn_id(),
-                    "closing legacy connection after noise connection established"
-                );
-                legacy_conn.notify_close();
-            }
-        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -437,14 +366,6 @@ impl Peer {
             .map(|conn| conn.get_conn_id())
             .unwrap_or_default()
     }
-
-    pub fn get_peer_identity_type(&self) -> Option<PeerIdentityType> {
-        self.peer_identity_type.load()
-    }
-
-    pub fn get_peer_public_key(&self) -> Option<Vec<u8>> {
-        self.peer_public_key.read().clone()
-    }
 }
 
 // pritn on drop
@@ -466,8 +387,8 @@ mod tests {
     use crate::{
         packet::PacketType,
         peers::{
-            PeerConnectionOrigin, conn::peer_session::PeerSessionStore, create_packet_recv_chan,
-            recv_packet_envelope_from_chan, test_support::NoopPeerContext,
+            PeerConnectionOrigin, create_packet_recv_chan, recv_packet_envelope_from_chan,
+            test_support::NoopPeerContext,
         },
         tunnel::ring::create_ring_tunnel_pair,
     };
@@ -487,10 +408,9 @@ mod tests {
         rtt: Option<u32>,
     ) -> (PeerConnId, PeerConn) {
         let (left, right) = create_ring_tunnel_pair();
-        let sessions = Arc::new(PeerSessionStore::new());
         let context = Arc::new(NoopPeerContext::default());
-        let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
-        let mut server = PeerConn::new(2, context, right, sessions);
+        let mut client = PeerConn::new(1, context.clone(), left);
+        let mut server = PeerConn::new(2, context, right);
         let (left, right) = tokio::join!(
             client.do_handshake_as_client(),
             server.do_handshake_as_server_ext(|_, _| Ok(())),
@@ -509,100 +429,6 @@ mod tests {
     fn new_peer() -> Peer {
         let (sender, _receiver) = create_packet_recv_chan();
         Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
-    }
-
-    fn secure_test_context() -> Arc<NoopPeerContext> {
-        let secure_mode =
-            crate::config::normalize_secure_mode_config(crate::proto::common::SecureModeConfig {
-                enabled: true,
-                ..Default::default()
-            })
-            .unwrap();
-        Arc::new(
-            NoopPeerContext::new(crate::peers::context::NetworkIdentity::new(
-                "net".to_owned(),
-                "secret".to_owned(),
-            ))
-            .with_flags(crate::proto::common::Flags {
-                enable_encryption: true,
-                encryption_algorithm: "aes-gcm".to_owned(),
-                ..Default::default()
-            })
-            .with_secure_mode(secure_mode),
-        )
-    }
-
-    #[tokio::test]
-    async fn noise_connection_replaces_legacy_connection_and_does_not_lock_cache() {
-        let (peer_recv, _peer_recv_rx) = create_packet_recv_chan();
-        let peer = Arc::new(Peer::new(
-            2,
-            peer_recv,
-            Arc::new(NoopPeerContext::default()),
-        ));
-
-        let (legacy_client_tunnel, legacy_server_tunnel) = create_ring_tunnel_pair();
-        let (legacy_server_recv, _legacy_server_rx) = create_packet_recv_chan();
-        let legacy_sessions = Arc::new(PeerSessionStore::new());
-        let legacy_context = Arc::new(NoopPeerContext::new(
-            crate::peers::context::NetworkIdentity::new("net".to_owned(), "secret".to_owned()),
-        ));
-        let mut legacy_client = PeerConn::new(
-            1,
-            legacy_context.clone(),
-            legacy_client_tunnel,
-            legacy_sessions.clone(),
-        );
-        let mut legacy_server =
-            PeerConn::new(2, legacy_context, legacy_server_tunnel, legacy_sessions);
-        let (client_ret, server_ret) = tokio::join!(
-            legacy_client.do_handshake_as_client(),
-            legacy_server.do_handshake_as_server_ext(|_, _| Ok(()))
-        );
-        client_ret.unwrap();
-        server_ret.unwrap();
-        legacy_server.start_recv_loop(legacy_server_recv).await;
-        let legacy_id = legacy_client.get_conn_id();
-        peer.add_peer_conn(legacy_client).await.unwrap();
-        assert!(peer.get_peer_public_key().is_none());
-        assert!(peer.get_peer_identity_type().is_none());
-        assert!(peer.get_directly_connections().contains(&legacy_id));
-
-        let (noise_client_tunnel, noise_server_tunnel) = create_ring_tunnel_pair();
-        let (noise_server_recv, _noise_server_rx) = create_packet_recv_chan();
-        let noise_sessions = Arc::new(PeerSessionStore::new());
-        let noise_context = secure_test_context();
-        let mut noise_client = PeerConn::new(
-            1,
-            noise_context.clone(),
-            noise_client_tunnel,
-            noise_sessions.clone(),
-        );
-        let mut noise_server = PeerConn::new(2, noise_context, noise_server_tunnel, noise_sessions);
-        let (client_ret, server_ret) = tokio::join!(
-            noise_client.do_handshake_as_client(),
-            noise_server.do_handshake_as_server_ext(|_, _| Ok(()))
-        );
-        client_ret.unwrap();
-        server_ret.unwrap();
-        noise_server.start_recv_loop(noise_server_recv).await;
-        let noise_id = noise_client.get_conn_id();
-        peer.add_peer_conn(noise_client).await.unwrap();
-
-        assert!(peer.get_peer_public_key().is_some());
-        assert!(peer.get_peer_identity_type().is_some());
-        crate::foundation::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let conns = peer.get_directly_connections();
-                if conns.len() == 1 && conns.contains(&noise_id) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(peer.conns.get(&legacy_id).is_none());
     }
 
     #[tokio::test]
@@ -645,12 +471,7 @@ mod tests {
         let (left, right) = create_ring_tunnel_pair();
         let (stream, _sink) = right.split();
         drop(stream);
-        let conn = PeerConn::new(
-            1,
-            Arc::new(NoopPeerContext::default()),
-            left,
-            Arc::new(PeerSessionStore::new()),
-        );
+        let conn = PeerConn::new(1, Arc::new(NoopPeerContext::default()), left);
         crate::foundation::time::timeout(Duration::from_secs(1), async {
             loop {
                 let mut packet = ZCPacket::new_with_payload(b"closed sink");
@@ -727,12 +548,7 @@ mod tests {
     #[tokio::test]
     async fn unmeasured_regular_connection_precedes_unverified_hole_punch() {
         let (tunnel, _remote) = create_ring_tunnel_pair();
-        let regular = PeerConn::new(
-            1,
-            Arc::new(NoopPeerContext::default()),
-            tunnel,
-            Arc::new(PeerSessionStore::new()),
-        );
+        let regular = PeerConn::new(1, Arc::new(NoopPeerContext::default()), tunnel);
         for origin in [
             PeerConnectionOrigin::TcpHolePunch,
             PeerConnectionOrigin::UdpHolePunch,
@@ -743,7 +559,6 @@ mod tests {
                 Arc::new(NoopPeerContext::default()),
                 tunnel,
                 None,
-                Arc::new(PeerSessionStore::new()),
                 origin,
             );
             assert!(conn_selection_key(&regular) < conn_selection_key(&hole_punched));

@@ -91,9 +91,11 @@ message NetworkConfig {
   optional string encryption_algorithm = 53;
   optional bool disable_tcp_hole_punching = 54;
 
-  common.SecureModeConfig secure_mode = 55;
+  // 55 (secure_mode) / 57 (credential_file) removed with the secure_mode
+  // credential ecosystem.
+  reserved 55, 57;
+  reserved "secure_mode", "credential_file";
   optional acl.Acl acl = 56;
-  optional string credential_file = 57;
   optional bool lazy_p2p = 58;
   optional bool need_p2p = 59;
   optional uint64 instance_recv_bps_limit = 60;
@@ -106,7 +108,6 @@ message NetworkConfig {
   optional uint32 socket_mark = 67;
   repeated NetworkPeerConfig peers = 68;
   optional VpnPortalConfig vpn_portal_config = 69;
-  repeated ManagedCredentialConfig managed_credentials = 71;
   optional bool prefer_peer_relay = 72;
   // Bootstrap subnet used when DHCP has not learned a subnet from peers.
   optional string dhcp_ipv4_cidr = 74;
@@ -120,20 +121,10 @@ message NetworkConfig {
   optional bool access_card_require_card = 81;
   optional bool access_card_verify_card_on_outbound = 82;
   optional string access_card_card_store_file = 83;
-}
 
-message ManagedCredentialConfig {
-  string credential_id = 1;
-  string credential_secret = 2;
-  repeated string groups = 3;
-  bool allow_relay = 4;
-  repeated string allowed_proxy_cidrs = 5;
-  int64 expiry_unix = 6;
-  optional bool reusable = 7;
-}
-
-message ManagedCredentialSet {
-  repeated ManagedCredentialConfig entries = 1;
+  // 71 (managed_credentials) removed with the secure_mode credential ecosystem.
+  reserved 71;
+  reserved "managed_credentials";
 }
 
 message VpnPortalClientConfig {

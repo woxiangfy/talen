@@ -25,8 +25,7 @@ use crate::{
     common::{config::TomlConfig, global_ctx::GlobalCtx},
     host_runtime::native_host_runtime,
     instance::config::{
-        compact_runtime_core_host_config, runtime_access_card_storage,
-        runtime_core_host_config, runtime_peer_credential_storage,
+        compact_runtime_core_host_config, runtime_access_card_storage, runtime_core_host_config,
     },
     instance::listeners::RuntimeExternalListenerFactory,
     instance::runtime_host::NativeInstanceRuntimeHost,
@@ -89,7 +88,6 @@ impl CoreEventSink for GlobalCtx {
             CoreEvent::PeerRemoved(peer_id) => GlobalCtxEvent::PeerRemoved(peer_id),
             CoreEvent::PeerConnAdded(info) => GlobalCtxEvent::PeerConnAdded(info.into()),
             CoreEvent::PeerConnRemoved(info) => GlobalCtxEvent::PeerConnRemoved(info.into()),
-            CoreEvent::CredentialChanged => GlobalCtxEvent::CredentialChanged,
             CoreEvent::ManualConnecting { url } => GlobalCtxEvent::Connecting(url),
             CoreEvent::ManualConnectError {
                 url,
@@ -232,9 +230,6 @@ fn configure_runtime_core_host_adapters(
         udp_nat_type: crate::proto::common::NatType::Unknown,
     }));
     adapters.config = host_config.clone();
-    adapters.credential_storage = (!host_config.ignore_unsupported_config)
-        .then(|| runtime_peer_credential_storage(&global_ctx))
-        .flatten();
     adapters.access_card_storage = (!host_config.ignore_unsupported_config)
         .then(|| runtime_access_card_storage(&global_ctx))
         .flatten();

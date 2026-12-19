@@ -200,11 +200,6 @@ mod tests {
             | PacketType::KcpDst
             | PacketType::QuicSrc
             | PacketType::QuicDst
-            | PacketType::NoiseHandshakeMsg1
-            | PacketType::NoiseHandshakeMsg2
-            | PacketType::NoiseHandshakeMsg3
-            | PacketType::RelayHandshake
-            | PacketType::RelayHandshakeAck
             | PacketType::CardAuthChallenge
             | PacketType::CardAuthResponse
             | PacketType::CardAuthResult
@@ -227,11 +222,6 @@ mod tests {
             PacketType::KcpDst,
             PacketType::QuicSrc,
             PacketType::QuicDst,
-            PacketType::NoiseHandshakeMsg1,
-            PacketType::NoiseHandshakeMsg2,
-            PacketType::NoiseHandshakeMsg3,
-            PacketType::RelayHandshake,
-            PacketType::RelayHandshakeAck,
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
         ] {

@@ -3,9 +3,10 @@
 use std::net::SocketAddr;
 
 use anyhow::Context;
+#[cfg(test)]
+use optionize::Optionizable;
 use talen_proto::{api::manage, common::FlagsPatch};
 
-use optionize::{Optionizable, Optionized};
 #[cfg(all(
     feature = "browser-config",
     any(test, all(target_arch = "wasm32", target_os = "unknown"))
@@ -13,7 +14,7 @@ use optionize::{Optionizable, Optionized};
 use talen_proto::common::Flags;
 
 use crate::config::{
-    MappedListenerPolicy, normalize_secure_mode_config,
+    MappedListenerPolicy,
     toml::{
         ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
         VpnPortalClientConfig, VpnPortalConfig,
@@ -140,10 +141,7 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "routes",
     "socks5_proxy",
     "port_forward",
-    "secure_mode",
     "acl",
-    "credential_file",
-    "managed_credentials",
     "access_control",
 ];
 
@@ -278,28 +276,10 @@ impl NetworkConfigExt for NetworkConfig {
         }
         cfg.set_inst_name(self.network_name.clone().unwrap_or_default());
 
-        // The web UI does not expose credential inputs directly, but imported/saved
-        // NetworkConfig objects still need to preserve credential-mode instances via
-        // secure_mode.local_private_key + empty network_secret.
-        let credential_secret = if self.network_secret.is_some() {
-            None
-        } else {
-            self.secure_mode
-                .as_ref()
-                .and_then(|mode| mode.local_private_key.clone())
-                .filter(|s| !s.is_empty())
-        };
-
-        if credential_secret.is_some() {
-            cfg.set_network_identity(NetworkIdentity::new_credential(
-                self.network_name.clone().unwrap_or_default(),
-            ));
-        } else {
-            cfg.set_network_identity(NetworkIdentity::new(
-                self.network_name.clone().unwrap_or_default(),
-                self.network_secret.clone().unwrap_or_default(),
-            ));
-        }
+        cfg.set_network_identity(NetworkIdentity::new(
+            self.network_name.clone().unwrap_or_default(),
+            self.network_secret.clone().unwrap_or_default(),
+        ));
 
         if !cfg.get_dhcp() {
             let virtual_ipv4 = self.virtual_ipv4.clone().unwrap_or_default();
@@ -457,14 +437,6 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_mapped_listeners(Some(mapped_listeners));
         }
 
-        if let Some(credential_file) = self
-            .credential_file
-            .as_ref()
-            .filter(|path| !path.is_empty())
-        {
-            cfg.set_credential_file(Some(credential_file.into()));
-        }
-
         if self.access_card_require_card.unwrap_or_default()
             || self.access_card_verify_card_on_outbound.unwrap_or_default()
             || self
@@ -483,31 +455,6 @@ impl NetworkConfigExt for NetworkConfig {
                     .filter(|path| !path.is_empty())
                     .map(|path| path.into()),
             }));
-        }
-
-        cfg.set_managed_credentials(
-            self.managed_credentials
-                .iter()
-                .map(|credential| credential.clone().upgrade())
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-
-        if let Some(credential_secret) = credential_secret {
-            cfg.set_secure_mode(Some(normalize_secure_mode_config(
-                talen_proto::common::SecureModeConfig {
-                    enabled: true,
-                    local_private_key: Some(credential_secret),
-                    local_public_key: None,
-                    strict: false,
-                },
-            )?));
-        } else {
-            cfg.set_secure_mode(
-                self.secure_mode
-                    .clone()
-                    .map(normalize_secure_mode_config)
-                    .transpose()?,
-            );
         }
 
         if let Some(ipv6_public_addr_provider) = self.ipv6_public_addr_provider {
@@ -713,10 +660,6 @@ impl NetworkConfigExt for NetworkConfig {
             result.mapped_listeners = mapped_listeners.iter().map(|l| l.to_string()).collect();
         }
 
-        result.secure_mode = config.get_secure_mode();
-        result.credential_file = config
-            .get_credential_file()
-            .map(|path| path.to_string_lossy().into_owned());
         if let Some(access_control) = config.get_access_control() {
             result.access_card_require_card = Some(access_control.require_card);
             result.access_card_verify_card_on_outbound =
@@ -725,11 +668,6 @@ impl NetworkConfigExt for NetworkConfig {
                 .card_store_file
                 .map(|path| path.to_string_lossy().into_owned());
         }
-        result.managed_credentials = config
-            .get_managed_credentials()
-            .into_iter()
-            .map(|credential| credential.downgrade())
-            .collect();
         set_network_flags(&mut result, config.get_flags_patch());
         result.acl = config.get_acl();
 
@@ -1264,27 +1202,6 @@ records = [
         restored.set_vpn_portal_config(portal);
         let runtime = crate::instance::CoreInstanceConfig::from_toml(&restored).unwrap();
         assert_eq!(runtime.vpn_portal.unwrap().clients[0].name, "alice");
-    }
-
-    #[test]
-    fn managed_credentials_round_trip_through_toml_model() {
-        let input = NetworkConfig {
-            managed_credentials: vec![manage::ManagedCredentialConfig {
-                credential_id: "managed-a".to_owned(),
-                credential_secret: "secret".to_owned(),
-                groups: vec!["ops".to_owned()],
-                allow_relay: true,
-                allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
-                expiry_unix: 2_000_000_000,
-                reusable: None,
-            }],
-            ..standalone_config()
-        };
-
-        let config = input.gen_config().unwrap();
-        let output = NetworkConfig::new_from_config(&config).unwrap();
-        assert_eq!(output.managed_credentials[0].credential_id, "managed-a");
-        assert_eq!(output.managed_credentials[0].reusable, Some(true));
     }
 
     #[test]

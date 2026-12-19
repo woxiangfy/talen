@@ -41,11 +41,12 @@ message PeerConnInfo {
   bool is_client = 8;
   string network_name = 9;
   bool is_closed = 10;
-  bytes noise_local_static_pubkey = 11;
-  bytes noise_remote_static_pubkey = 12;
-  peer_rpc.SecureAuthLevel secure_auth_level = 13;
-  peer_rpc.PeerIdentityType peer_identity_type = 14;
   PeerConnFecStats fec = 15;
+
+  // 11-14 removed with the secure_mode ecosystem (see core_peer.proto).
+  reserved 11 to 14;
+  reserved "noise_local_static_pubkey", "noise_remote_static_pubkey",
+    "secure_auth_level", "peer_identity_type";
 }
 
 
@@ -137,26 +138,20 @@ message DumpRouteResponse { string result = 1; }
 
 message ListForeignNetworkRequest {
   InstanceIdentifier instance = 1;
-  bool include_trusted_keys = 2;
-}
 
-enum TrustedKeySourcePb {
-  TRUSTED_KEY_SOURCE_PB_UNSPECIFIED = 0;
-  TRUSTED_KEY_SOURCE_PB_OSPF_NODE = 1;
-  TRUSTED_KEY_SOURCE_PB_OSPF_CREDENTIAL = 2;
-}
-
-message TrustedKeyInfoPb {
-  bytes pubkey = 1;
-  TrustedKeySourcePb source = 2;
-  optional int64 expiry_unix = 3;
+  // 2 (include_trusted_keys) removed with the secure_mode ecosystem.
+  reserved 2;
+  reserved "include_trusted_keys";
 }
 
 message ForeignNetworkEntryPb {
   repeated PeerInfo peers = 1;
   bytes network_secret_digest = 2;
   uint32 my_peer_id_for_this_network = 3;
-  repeated TrustedKeyInfoPb trusted_keys = 4;
+
+  // 4 (trusted_keys) removed with the secure_mode ecosystem.
+  reserved 4;
+  reserved "trusted_keys";
 }
 
 message ListForeignNetworkResponse {
@@ -352,73 +347,6 @@ service StatsRpc {
   rpc GetStats(GetStatsRequest) returns (GetStatsResponse);
   rpc GetPrometheusStats(GetPrometheusStatsRequest)
       returns (GetPrometheusStatsResponse);
-}
-
-// Credential management messages
-
-message GenerateCredentialRequest {
-  repeated string groups = 1;   // optional: ACL groups for this credential
-  bool allow_relay = 2;         // optional: allow relay through credential node
-  repeated string allowed_proxy_cidrs = 3; // optional: restrict proxy_cidrs
-  int64 ttl_seconds = 4;        // must be > 0: credential TTL in seconds (0 / omitted is invalid)
-  optional string credential_id = 5; // optional: user-specified credential id, reused if already exists
-  InstanceIdentifier instance = 6;   // target network instance
-  optional bool reusable = 7;   // default true: allow multiple peers to reuse this credential
-}
-
-message GenerateCredentialResponse {
-  string credential_id = 1;       // UUID
-  string credential_secret = 2;   // private key base64
-  int64 expiry_unix = 3;
-}
-
-message UpsertCredentialRequest {
-  string credential_id = 1;
-  string credential_secret = 2;
-  repeated string groups = 3;
-  bool allow_relay = 4;
-  repeated string allowed_proxy_cidrs = 5;
-  int64 expiry_unix = 6;
-  optional bool reusable = 7;
-  InstanceIdentifier instance = 8;
-}
-
-message UpsertCredentialResponse {
-  bool changed = 1;
-}
-
-message RevokeCredentialRequest {
-  string credential_id = 1;
-  InstanceIdentifier instance = 2;   // target network instance
-}
-
-message RevokeCredentialResponse {
-  bool success = 1;
-}
-
-message ListCredentialsRequest {
-  InstanceIdentifier instance = 1;   // target network instance
-}
-
-message CredentialInfo {
-  string credential_id = 1;       // UUID
-  repeated string groups = 2;
-  bool allow_relay = 3;
-  int64 expiry_unix = 4;
-  repeated string allowed_proxy_cidrs = 5;
-  optional bool reusable = 6;
-  string public_key_fingerprint = 7;
-}
-
-message ListCredentialsResponse {
-  repeated CredentialInfo credentials = 1;
-}
-
-service CredentialManageRpc {
-  rpc GenerateCredential(GenerateCredentialRequest) returns (GenerateCredentialResponse);
-  rpc RevokeCredential(RevokeCredentialRequest) returns (RevokeCredentialResponse);
-  rpc ListCredentials(ListCredentialsRequest) returns (ListCredentialsResponse);
-  rpc UpsertCredential(UpsertCredentialRequest) returns (UpsertCredentialResponse);
 }
 
 // Node-local access card management messages

@@ -15,7 +15,6 @@ pub enum CoreEvent {
     PeerRemoved(PeerId),
     PeerConnAdded(talen_proto::core_peer::peer::PeerConnInfo),
     PeerConnRemoved(talen_proto::core_peer::peer::PeerConnInfo),
-    CredentialChanged,
 
     ManualConnecting {
         url: Url,

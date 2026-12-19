@@ -72,8 +72,6 @@ pub enum GlobalCtxEvent {
         capture_backend: Option<String>,
         error: Option<String>,
     },
-
-    CredentialChanged,
 }
 
 pub type EventBus = tokio::sync::broadcast::Sender<GlobalCtxEvent>;

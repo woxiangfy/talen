@@ -12,7 +12,7 @@ use crate::{
         log,
     },
     instance::factory::{NativeInstanceManager, native_cli_instance_manager},
-    proto::common::{CompressionAlgoPb, Flags, FlagsPatch, SecureModeConfig},
+    proto::common::{CompressionAlgoPb, Flags, FlagsPatch},
     rpc_service::ApiRpcServer,
     utils::panic::setup_panic_handler,
     web_client,
@@ -35,7 +35,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 use strum::VariantArray;
-use talen_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
+use talen_core::config::{DhcpConfig, EncryptionAlgorithm};
 use tokio::io::AsyncReadExt;
 
 use crate::tunnel::IpScheme;
@@ -418,43 +418,6 @@ struct NetworkOptions {
     )]
     tcp_stun_servers: Option<Vec<String>>,
 
-    #[arg(
-        long,
-        env = "ET_SECURE_MODE",
-        help = t!("core_clap.secure_mode").to_string(),
-        num_args = 0..=1,
-        default_missing_value = "true"
-    )]
-    secure_mode: Option<bool>,
-
-    #[arg(
-        long,
-        env = "ET_LOCAL_PRIVATE_KEY",
-        help = t!("core_clap.local_private_key").to_string()
-    )]
-    local_private_key: Option<String>,
-
-    #[arg(
-        long,
-        env = "ET_LOCAL_PUBLIC_KEY",
-        help = t!("core_clap.local_public_key").to_string()
-    )]
-    local_public_key: Option<String>,
-
-    #[arg(
-        long,
-        env = "ET_CREDENTIAL",
-        help = t!("core_clap.credential").to_string()
-    )]
-    credential: Option<String>,
-
-    #[arg(
-        long,
-        env = "ET_CREDENTIAL_FILE",
-        help = t!("core_clap.credential_file").to_string()
-    )]
-    credential_file: Option<PathBuf>,
-
     #[arg(long, env = "ET_TLD_DNS_ZONE", hide = true)]
     tld_dns_zone: Option<String>,
 }
@@ -726,15 +689,12 @@ impl NetworkOptions {
             .clone()
             .unwrap_or_else(|| old_ns.network_name.clone());
 
-        if self.credential.is_some() {
-            // Credential mode: no network_secret, authenticate via credential keypair
-            cfg.set_network_identity(NetworkIdentity::new_credential(network_name));
-        } else if let Some(network_secret) = &self.network_secret {
+        if let Some(network_secret) = &self.network_secret {
             cfg.set_network_identity(NetworkIdentity::new(network_name, network_secret.clone()));
         } else if let Some(network_secret) = old_ns.network_secret {
             cfg.set_network_identity(NetworkIdentity::new(network_name, network_secret));
         } else {
-            cfg.set_network_identity(NetworkIdentity::new_credential(network_name));
+            cfg.set_network_identity(NetworkIdentity::new(network_name, String::new()));
         }
 
         if let Some(dhcp) = self.dhcp {
@@ -919,46 +879,6 @@ impl NetworkOptions {
             let mut old = cfg.get_port_forwards();
             old.push(port_forward_item);
             cfg.set_port_forwards(old);
-        }
-
-        if let Some(ref credential_file) = self.credential_file {
-            cfg.set_credential_file(Some(credential_file.clone()));
-        }
-
-        if let Some(ref credential_secret) = self.credential {
-            // --credential implies --secure-mode and sets the credential private key
-            let c = SecureModeConfig {
-                enabled: true,
-                local_private_key: Some(credential_secret.clone()),
-                local_public_key: None,
-                strict: false,
-            };
-            cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
-        } else if let Some(secure_mode) = self.secure_mode
-            && secure_mode
-        {
-            // CLI key options replace the file's [secure_mode] keypair as a unit;
-            // without them the keys already loaded from the config file win.
-            let cli_private_key = self.local_private_key.clone().filter(|k| !k.is_empty());
-            let cli_public_key = self.local_public_key.clone().filter(|k| !k.is_empty());
-            let existing_secure_mode = cfg.get_secure_mode();
-            let strict = existing_secure_mode
-                .as_ref()
-                .is_some_and(|c| c.strict);
-            let (local_private_key, local_public_key) =
-                if cli_private_key.is_some() || cli_public_key.is_some() {
-                    (cli_private_key, cli_public_key)
-                } else {
-                    existing_secure_mode
-                        .map_or((None, None), |c| (c.local_private_key, c.local_public_key))
-                };
-            let c = SecureModeConfig {
-                enabled: secure_mode,
-                local_private_key,
-                local_public_key,
-                strict,
-            };
-            cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         }
 
         let mut flags = self.flags.clone();
@@ -1320,7 +1240,6 @@ async fn run_with_manager(
                 state_dir: cli.state_dir.clone(),
             },
             cli.network_options.hostname.clone(),
-            cli.network_options.secure_mode.unwrap_or(false),
             manager.clone(),
             None,
         )
@@ -1935,35 +1854,6 @@ mod tests {
     }
 
     #[test]
-    fn test_network_options_merge_preserves_credential_identity() {
-        let cfg = TomlConfigLoader::new_from_str(
-            r#"
-[network_identity]
-network_name = "credential-network"
-network_secret = ""
-
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
-        assert_eq!(cfg.get_network_identity().network_secret, None);
-
-        NetworkOptions {
-            hostname: Some("override-host".to_string()),
-            ..Default::default()
-        }
-        .merge_into(&cfg)
-        .unwrap();
-
-        let identity = cfg.get_network_identity();
-        assert_eq!(identity.network_name, "credential-network");
-        assert_eq!(identity.network_secret, None);
-        assert_eq!(identity.network_secret_digest, None);
-        assert_eq!(cfg.get_hostname(), "override-host");
-    }
-
-    #[test]
     fn test_cli_flags_from_schema_preserves_presence() {
         assert_eq!(parse_flags(&["easytier"]).unwrap(), FlagsPatch::default());
         let patch = parse_flags(&[
@@ -2182,66 +2072,6 @@ socket_mark = 42
         assert_eq!(flags.socket_mark, Some(0));
         #[cfg(not(feature = "tun"))]
         assert!(flags.no_tun);
-    }
-
-    #[test]
-    fn secure_mode_cli_flag_preserves_config_file_keypair() {
-        use base64::{Engine as _, prelude::BASE64_STANDARD};
-        let private = x25519_dalek::StaticSecret::random_from_rng(&mut rand::rng());
-        let cfg = TomlConfigLoader::new_from_str(&format!(
-            r#"
-[secure_mode]
-enabled = true
-local_private_key = "{}"
-"#,
-            BASE64_STANDARD.encode(private.as_bytes())
-        ))
-        .unwrap();
-        let file_keypair = cfg.get_secure_mode().unwrap();
-
-        NetworkOptions {
-            secure_mode: Some(true),
-            ..Default::default()
-        }
-        .merge_into(&cfg)
-        .unwrap();
-
-        let merged = cfg.get_secure_mode().unwrap();
-        assert!(merged.enabled);
-        assert_eq!(merged.local_private_key, file_keypair.local_private_key);
-        assert_eq!(merged.local_public_key, file_keypair.local_public_key);
-        assert_eq!(merged.private_key().unwrap().as_bytes(), private.as_bytes());
-    }
-
-    #[test]
-    fn secure_mode_cli_key_replaces_config_file_keypair() {
-        use base64::{Engine as _, prelude::BASE64_STANDARD};
-        let cfg = TomlConfigLoader::new_from_str(
-            r#"
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
-        let cli_private = x25519_dalek::StaticSecret::random_from_rng(&mut rand::rng());
-
-        NetworkOptions {
-            secure_mode: Some(true),
-            local_private_key: Some(BASE64_STANDARD.encode(cli_private.as_bytes())),
-            ..Default::default()
-        }
-        .merge_into(&cfg)
-        .unwrap();
-
-        let merged = cfg.get_secure_mode().unwrap();
-        assert_eq!(
-            merged.private_key().unwrap().as_bytes(),
-            cli_private.as_bytes()
-        );
-        assert_eq!(
-            merged.public_key().unwrap().as_bytes(),
-            x25519_dalek::PublicKey::from(&cli_private).as_bytes()
-        );
     }
 
     #[test]

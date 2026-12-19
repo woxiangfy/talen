@@ -166,7 +166,6 @@ async fn udp_fec_metrics_accumulate_across_connections() {
             CorePeerContextAdapters {
                 stun_info_source: None,
                 events: Arc::new(()),
-                credential_storage: None,
                 access_card_storage: None,
             },
         )

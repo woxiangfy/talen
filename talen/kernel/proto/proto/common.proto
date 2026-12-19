@@ -86,8 +86,8 @@ message Flags {
   // non-Linux platforms.
   optional uint32 socket_mark = 43 [(easytier.flag) = { form: true }];
 
-  // Prefer direct credential peers that already relay to a destination over
-  // advertising another direct edge to the same destination.
+  // Prefer peers that already relay to a destination over advertising another
+  // direct edge to the same destination.
   bool prefer_peer_relay = 44 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
@@ -259,11 +259,14 @@ message PeerFeatureFlag {
   bool support_conn_list_sync = 5;
   bool quic_input = 6;
   bool no_relay_quic = 7;
-  bool is_credential_peer = 8;
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
-  bool secure_mode = 12;
+
+  // 8 (is_credential_peer) / 12 (secure_mode) removed with the secure_mode
+  // credential ecosystem; numbers kept reserved, never reused.
+  reserved 8, 12;
+  reserved "is_credential_peer", "secure_mode";
 }
 
 enum SocketType {
@@ -278,21 +281,6 @@ message PortForwardConfigPb {
 }
 
 message ProxyDstInfo { SocketAddr dst_addr = 1; }
-
-message SecureModeConfig {
-  bool enabled = 1; 
-
-  // base64(X25519 private key), used by shared node to present a stable identity
-  optional string local_private_key = 2;
-
-  // base64(X25519 public key), required if local_private_key is set
-  optional string local_public_key = 3;
-
-  // Reject legacy plaintext handshakes instead of probing or keeping them on a
-  // network-key fallback; only valid when enabled is true and the whole
-  // network has been upgraded.
-  bool strict = 4;
-}
 
 // Collection wrappers preserve omitted versus explicitly empty input.
 // The items field number and wire type are part of the configuration contract.

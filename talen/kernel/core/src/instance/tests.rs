@@ -165,7 +165,6 @@ fn core_instance_config_round_trips_as_normalized_json() {
             },
             stun_info: crate::proto::common::StunInfo::default(),
             feature_flags: crate::proto::common::PeerFeatureFlag::default(),
-            secure_mode: None,
             host_routing: crate::config::peers::HostRoutingPolicy::default(),
         },
     );
@@ -174,7 +173,6 @@ fn core_instance_config_round_trips_as_normalized_json() {
         peer,
         connectivity: CoreConnectivityConfig::default(),
         vpn_portal: None,
-        managed_credentials: Vec::new(),
     };
 
     let mut config = config;
@@ -239,6 +237,7 @@ mod portable_runtime {
     };
 
     use tokio::sync::Notify;
+    #[cfg(unix)]
     use tokio_util::task::AbortOnDropHandle;
 
     #[cfg(feature = "proxy-packet")]
@@ -324,7 +323,6 @@ mod portable_runtime {
             },
             stun_info: StunInfo::default(),
             feature_flags: Default::default(),
-            secure_mode: None,
             host_routing: HostRoutingPolicy::default(),
         });
         let connectivity = CoreConnectivityConfig::default();
@@ -333,7 +331,6 @@ mod portable_runtime {
             peer,
             connectivity,
             vpn_portal: None,
-            managed_credentials: Vec::new(),
         }
     }
     #[cfg(feature = "vpn-portal")]
@@ -723,14 +720,12 @@ mod portable_runtime {
             instance::manager::{InstanceFactory, InstanceManager},
             management::InstanceManagementRpc,
         };
-        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
         use talen_proto::{
             api::config::{ConfigRpc, GetConfigRequest, InstanceConfigPatch, PatchConfigRequest},
             api::instance::{
                 PeerManageRpc, ShowNodeInfoRequest,
                 instance_identifier::{InstanceSelector, Selector},
             },
-            api::manage::{ManagedCredentialConfig, ManagedCredentialSet},
             rpc_types::controller::BaseController,
         };
 
@@ -829,45 +824,6 @@ network_secret = "network-secret"
         );
         assert!(response.toml_config.contains("saved.test"));
 
-        let secret = BASE64_STANDARD.encode([9u8; 32]);
-        rpc.patch_config(
-            BaseController::default(),
-            PatchConfigRequest {
-                patch: Some(InstanceConfigPatch {
-                    managed_credentials: Some(ManagedCredentialSet {
-                        entries: vec![ManagedCredentialConfig {
-                            credential_id: "pathless".to_owned(),
-                            credential_secret: secret.clone(),
-                            expiry_unix: i64::MAX,
-                            ..Default::default()
-                        }],
-                    }),
-                    ..Default::default()
-                }),
-                instance: Some(selector()),
-            },
-        )
-        .await
-        .unwrap();
-        let response = rpc
-            .get_config(
-                BaseController::default(),
-                GetConfigRequest {
-                    instance: Some(selector()),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            response.config.unwrap().managed_credentials,
-            vec![ManagedCredentialConfig {
-                credential_id: "pathless".to_owned(),
-                credential_secret: secret,
-                expiry_unix: i64::MAX,
-                reusable: Some(true),
-                ..Default::default()
-            }]
-        );
         let runtime = instance.runtime_config.snapshot();
         assert!(runtime.services.proxy.enable_exit_node);
         assert!(runtime.services.public_ipv6_provider.provider_supported);
@@ -973,101 +929,6 @@ network_secret = "network-secret"
             assert_eq!(instance.state(), CoreInstanceState::Running);
         }
         instance.stop().await;
-    }
-
-    #[cfg(feature = "management")]
-    #[tokio::test]
-    async fn managed_credential_patch_is_durable_atomic_and_does_not_restart() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-        use talen_proto::api::{
-            config::InstanceConfigPatch,
-            manage::{ManagedCredentialConfig, ManagedCredentialSet},
-        };
-
-        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-        let config = TomlConfig::new_from_str(
-            r#"
-[network_identity]
-network_name = "managed-network"
-network_secret = "network-secret"
-
-[source]
-source = "web"
-"#,
-        )
-        .unwrap();
-        let instance =
-            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
-        instance.start().await.unwrap();
-        let peer_id = instance.peer_id();
-        let secret = BASE64_STANDARD.encode([7u8; 32]);
-        let patch = InstanceConfigPatch {
-            managed_credentials: Some(ManagedCredentialSet {
-                entries: vec![ManagedCredentialConfig {
-                    credential_id: "managed".to_owned(),
-                    credential_secret: secret.clone(),
-                    groups: vec!["ops".to_owned()],
-                    allow_relay: false,
-                    allowed_proxy_cidrs: Vec::new(),
-                    expiry_unix: 2_000_000_000,
-                    reusable: Some(true),
-                }],
-            }),
-            ..Default::default()
-        };
-        let persistence = RecordingConfigPatchPersistence {
-            writes: std::sync::Mutex::new(Vec::new()),
-            fail: AtomicBool::new(true),
-        };
-
-        let error =
-            crate::management::apply_config_patch(&instance, patch.clone(), Some(&persistence))
-                .await
-                .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("injected config persistence failure")
-        );
-        assert!(
-            instance
-                .toml_config()
-                .unwrap()
-                .get_managed_credentials()
-                .is_empty()
-        );
-        let private_bytes: [u8; 32] = BASE64_STANDARD.decode(&secret).unwrap().try_into().unwrap();
-        let public_key =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(private_bytes));
-        assert!(
-            !instance
-                .credential_manager()
-                .is_pubkey_trusted(public_key.as_bytes())
-        );
-
-        persistence.fail.store(false, Ordering::Relaxed);
-        crate::management::apply_config_patch(&instance, patch, Some(&persistence))
-            .await
-            .unwrap();
-
-        assert_eq!(instance.peer_id(), peer_id);
-        assert_eq!(instance.state(), CoreInstanceState::Running);
-        assert!(
-            instance
-                .credential_manager()
-                .is_pubkey_trusted(public_key.as_bytes())
-        );
-        assert_eq!(
-            instance
-                .toml_config()
-                .unwrap()
-                .get_managed_credentials()
-                .len(),
-            1
-        );
-        let persisted = persistence.writes.lock().unwrap();
-        assert_eq!(persisted.len(), 1);
-        assert!(persisted[0].contains(&secret));
     }
 
     #[cfg(feature = "management")]

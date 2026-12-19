@@ -41,7 +41,6 @@ impl WebClient {
         token: S,
         machine_id: uuid::Uuid,
         hostname: H,
-        secure_mode: bool,
         manager: Arc<NativeInstanceManager>,
         hooks: Option<Arc<dyn WebClientHooks>>,
     ) -> Self
@@ -56,7 +55,6 @@ impl WebClient {
             hostname: hostname.to_string(),
             device_os: web_client_device_os_info(),
             easytier_version: EASYTIER_VERSION.to_owned(),
-            secure_mode,
         };
         #[cfg(feature = "management")]
         let inner = talen_core::management::WebClient::new(
@@ -128,7 +126,6 @@ pub async fn run_web_client(
     config_server_url: &str,
     machine_id_options: MachineIdOptions,
     hostname: Option<String>,
-    secure_mode: bool,
     manager: Arc<NativeInstanceManager>,
     hooks: Option<Arc<dyn WebClientHooks>>,
 ) -> Result<WebClient> {
@@ -155,7 +152,6 @@ pub async fn run_web_client(
         endpoint.token(),
         machine_id,
         hostname,
-        secure_mode,
         manager,
         hooks,
     ))
@@ -178,7 +174,6 @@ mod tests {
                 state_dir: Some(temp_dir.path().to_path_buf()),
             },
             None,
-            false,
             manager.clone(),
             None,
         )
@@ -208,7 +203,6 @@ mod tests {
                 state_dir: Some(temp_dir.path().to_path_buf()),
             },
             None,
-            false,
             manager,
             None,
         )

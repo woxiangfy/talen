@@ -6,12 +6,9 @@ use talen_core::{
     config::toml::ConfigLoader as _,
     instance::{CoreConnectivityMode, CoreInstanceHostConfig},
     peers::access_card_manager::AccessCardStorage,
-    peers::credential_manager::CredentialStorage,
 };
 
 use crate::common::access_card_manager::runtime_access_card_storage_from_path;
-#[cfg(feature = "management-rpc")]
-use crate::common::credential_manager::runtime_credential_storage;
 #[cfg(test)]
 use crate::common::global_ctx::GlobalCtxEvent;
 use crate::{
@@ -85,18 +82,6 @@ pub(crate) fn compact_runtime_core_host_config() -> CoreInstanceHostConfig {
     config.ignore_unsupported_config = true;
     config.endpoint_protocols = vec!["tcp".to_owned(), "udp".to_owned()];
     config
-}
-
-pub(crate) fn runtime_peer_credential_storage(
-    global_ctx: &ArcGlobalCtx,
-) -> Option<Arc<dyn CredentialStorage>> {
-    #[cfg(not(feature = "management-rpc"))]
-    {
-        let _ = global_ctx;
-        None
-    }
-    #[cfg(feature = "management-rpc")]
-    runtime_credential_storage(global_ctx.config.get_credential_file())
 }
 
 pub(crate) fn runtime_access_card_storage(
@@ -216,41 +201,5 @@ mod tests {
             events.recv().await.unwrap(),
             GlobalCtxEvent::PeerAdded(7)
         ));
-    }
-
-    #[tokio::test]
-    async fn core_event_sink_projects_credential_changes_to_global_context() {
-        let global_ctx = get_mock_global_ctx();
-        let mut events = global_ctx.subscribe();
-        CoreEventSink::emit(global_ctx.as_ref(), CoreEvent::CredentialChanged);
-
-        assert!(matches!(
-            events.recv().await.unwrap(),
-            GlobalCtxEvent::CredentialChanged
-        ));
-    }
-
-    /// E1 regression: credential storage must stay active when the product
-    /// builds keep `management-rpc` but drop the `management` feature.
-    #[cfg(feature = "management-rpc")]
-    #[test]
-    fn credential_storage_is_active_without_management_feature() {
-        use talen_core::config::toml::ConfigLoader as _;
-
-        let global_ctx = get_mock_global_ctx();
-        let path =
-            std::env::temp_dir().join(format!("easytier-e1-cred-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        global_ctx.config.set_credential_file(Some(path.clone()));
-
-        let storage = runtime_peer_credential_storage(&global_ctx)
-            .expect("credential storage must be available under management-rpc");
-        storage.store("{\"credential\":true}").unwrap();
-        assert_eq!(
-            storage.load().unwrap().as_deref(),
-            Some("{\"credential\":true}")
-        );
-
-        let _ = std::fs::remove_file(&path);
     }
 }
