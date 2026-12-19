@@ -1110,7 +1110,10 @@ impl PeerManagerCore {
             peers: Arc::downgrade(&peers),
             rpc_mgr: Arc::downgrade(&peer_rpc_mgr),
         });
-        let e2e = Arc::new(E2eSessionManager::new(e2e_host));
+        let e2e = Arc::new(E2eSessionManager::new_with_stats_manager(
+            e2e_host,
+            Some(stats_manager.clone()),
+        ));
 
         let route_algo_inst = RouteAlgoInst::new(
             route_algo,

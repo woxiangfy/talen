@@ -24,6 +24,7 @@ use zeroize::Zeroize as _;
 
 use crate::{
     config::{E2eAlgorithm, E2eConfig, PeerId},
+    foundation::stats::{CounterHandle, LabelSet, MetricName, StatsManager},
     packet::ZCPacket,
     proto::peer_rpc::{E2eNegotiateRequest, E2eNegotiateResponse},
     tunnel::secure_datagram::{
@@ -390,6 +391,10 @@ pub struct E2eSessionManager {
     pending_queues: DashMap<PeerId, Arc<StdMutex<PendingQueue>>>,
     pending_notify: Arc<TokioNotify>,
     data_dropped: DashMap<&'static str, AtomicU64>,
+    stats: Option<Arc<StatsManager>>,
+    // (metric, label value) -> cached handle; keyed on cheap Copy types so
+    // failure paths only pay one DashMap read after the first hit.
+    stat_handles: DashMap<(MetricName, &'static str), CounterHandle>,
 }
 
 impl std::fmt::Debug for E2eSessionManager {
@@ -405,6 +410,13 @@ impl std::fmt::Debug for E2eSessionManager {
 
 impl E2eSessionManager {
     pub fn new(host: Arc<dyn E2eSessionHost>) -> Self {
+        Self::new_with_stats_manager(host, None)
+    }
+
+    pub fn new_with_stats_manager(
+        host: Arc<dyn E2eSessionHost>,
+        stats: Option<Arc<StatsManager>>,
+    ) -> Self {
         Self {
             host,
             peers: DashMap::new(),
@@ -418,6 +430,8 @@ impl E2eSessionManager {
             pending_queues: DashMap::new(),
             pending_notify: Arc::new(TokioNotify::new()),
             data_dropped: DashMap::new(),
+            stats,
+            stat_handles: DashMap::new(),
         }
     }
 
@@ -596,6 +610,30 @@ impl E2eSessionManager {
             .entry(reason)
             .or_insert_with(|| AtomicU64::new(0));
         entry.fetch_add(1, Ordering::Relaxed);
+        self.bump_stat(MetricName::E2eDataDropped, "reason", reason);
+    }
+
+    /// Export one internal event to the instance StatsManager. Failure paths
+    /// only; steady-state data packets never reach this.
+    fn bump_stat(&self, name: MetricName, label_key: &'static str, label_value: &'static str) {
+        let Some(stats) = self.stats.as_ref() else {
+            return;
+        };
+        let counter = self
+            .stat_handles
+            .entry((name, label_value))
+            .or_insert_with(|| {
+                stats.get_counter(
+                    name,
+                    LabelSet::new()
+                        .with_label_type(crate::foundation::stats::LabelType::NetworkName(
+                            self.network_name(),
+                        ))
+                        .with_label(label_key, label_value),
+                )
+            })
+            .clone();
+        counter.inc();
     }
 
     pub(crate) fn note_data_dropped(&self, reason: &'static str) {
@@ -1032,6 +1070,7 @@ impl E2eSessionManager {
             control.in_flight = true;
             state.update(|runtime| runtime.negotiating = true);
             self.negotiation_total.fetch_add(1, Ordering::Relaxed);
+            self.bump_stat(MetricName::E2eSessionNegotiations, "result", "initiate");
             (
                 request,
                 (
@@ -1225,6 +1264,7 @@ impl E2eSessionManager {
 
     fn record_failure(&self, peer_id: PeerId, state: &PeerE2eState) {
         self.negotiation_failures.fetch_add(1, Ordering::Relaxed);
+        self.bump_stat(MetricName::E2eSessionNegotiations, "result", "failure");
         let now = Instant::now();
         let mut controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
         let control = controls.entry(peer_id).or_default();
@@ -1293,6 +1333,7 @@ impl E2eSessionManager {
             &req.initiator_proof,
         ) {
             self.negotiation_failures.fetch_add(1, Ordering::Relaxed);
+            self.bump_stat(MetricName::E2eSessionNegotiations, "result", "failure");
             return Err(E2eNegotiateError::ProofFailed);
         }
 
@@ -1430,6 +1471,7 @@ impl E2eSessionManager {
             control.response_cache.pop_front();
         }
         self.negotiation_total.fetch_add(1, Ordering::Relaxed);
+        self.bump_stat(MetricName::E2eSessionNegotiations, "result", "respond");
         drop(controls);
         self.pending_notify.notify_waiters();
         Ok(response)

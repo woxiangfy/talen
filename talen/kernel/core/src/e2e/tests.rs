@@ -166,6 +166,61 @@ fn sample_packet(payload: &[u8]) -> ZCPacket {
 }
 
 #[tokio::test]
+async fn counters_are_exported_to_stats_manager() {
+    use crate::foundation::stats::{MetricName, StatsManager};
+
+    let stats = Arc::new(StatsManager::new());
+    let a_host = TestHost::new(1, true, Some("network-secret"));
+    let b_host = TestHost::new(2, false, Some("network-secret"));
+    let a = Arc::new(E2eSessionManager::new_with_stats_manager(
+        a_host.clone(),
+        Some(stats.clone()),
+    ));
+    let b = Arc::new(E2eSessionManager::new_with_stats_manager(
+        b_host.clone(),
+        Some(stats.clone()),
+    ));
+    a_host.peer.set(b.clone()).unwrap();
+    b_host.peer.set(a.clone()).unwrap();
+
+    a.ensure_negotiation(2).await.unwrap();
+    a.note_data_dropped("no_session");
+
+    let mut initiate = 0;
+    let mut respond = 0;
+    let mut failure = 0;
+    let mut dropped_no_session = 0;
+    for snapshot in stats.get_all_metrics() {
+        let label = |key: &str| {
+            snapshot
+                .labels
+                .labels()
+                .iter()
+                .find(|label| label.key == key)
+                .map(|label| label.value.as_str())
+        };
+        match snapshot.name {
+            MetricName::E2eSessionNegotiations => match label("result") {
+                Some("initiate") => initiate = snapshot.value,
+                Some("respond") => respond = snapshot.value,
+                Some("failure") => failure = snapshot.value,
+                _ => {}
+            },
+            MetricName::E2eDataDropped => {
+                if label("reason") == Some("no_session") {
+                    dropped_no_session = snapshot.value;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(initiate, 1, "initiator attempt should be exported");
+    assert_eq!(respond, 1, "responder accept should be exported");
+    assert_eq!(failure, 0);
+    assert_eq!(dropped_no_session, 1, "drop reason should be exported");
+}
+
+#[tokio::test]
 async fn negotiation_installs_matching_sessions_and_data_round_trips() {
     let (a, _a_host, b, _b_host) = pair(true, false);
     a.ensure_negotiation(2).await.unwrap();

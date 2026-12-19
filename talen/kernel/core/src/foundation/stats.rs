@@ -223,6 +223,13 @@ pub enum MetricName {
     /// Access-card authentications rejected by this node, labeled with the
     /// rejection reason
     PeerCardAuthReject,
+
+    /// E2E session negotiation events, labeled with the result
+    /// (`initiate` / `respond` / `failure`)
+    E2eSessionNegotiations,
+    /// E2E data-plane packets dropped before delivery, labeled with the
+    /// drop reason
+    E2eDataDropped,
 }
 
 impl fmt::Display for MetricName {
@@ -337,6 +344,8 @@ impl fmt::Display for MetricName {
             MetricName::PeerSendQueueFull => write!(f, "peer_send_queue_full"),
 
             MetricName::PeerCardAuthReject => write!(f, "peer_card_auth_reject"),
+            MetricName::E2eSessionNegotiations => write!(f, "e2e_session_negotiations"),
+            MetricName::E2eDataDropped => write!(f, "e2e_data_dropped"),
         }
     }
 }
