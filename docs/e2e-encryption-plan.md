@@ -212,6 +212,23 @@ pending_queue_ttl_ms = 2000
 | P3 数据面 | 先落地 `seal_protected_for_peer`/`send_msg_internal` 收口与单测 → 按审计清单逐路径迁移（`send_msg_by_ip` 早退分支、`send_msg_for_proxy`、`from==self` 全类型、`try_compress_and_encrypt` 早退）→ 广播 fan-out 重构 → 接收 fail-closed 分支、attached/回环豁免、foreign 判定、指标 |
 | P4 完善 | rekey/epoch 策略完善、队列调优、基准测试、发布说明 |
 
+> **P4 状态（2026-12-19，v0.1.12 发布时）**：
+> - **指标接入**（§7.8）：`E2eSessionManager` 现以 `new_with_stats_manager` 挂接实例 `StatsManager`，导出
+>   `e2e_session_negotiations{network_name,result=initiate|respond|failure}` 与
+>   `e2e_data_dropped{network_name,reason}`（reason 覆盖 `no_session/format/auth_fail/replay/not_ready/
+>   queue_expired/queue_full` 等全部丢弃原因，含首包队列丢弃）。指标写入仅在失败/协商路径，稳态数据面零开销；
+>   首包队列**深度** gauge 因 StatsManager 仅支持计数器暂不导出（丢弃计数已覆盖健康度）。
+> - **rekey/epoch**：已在数据面复查轮（`0c6a40f`）完成——`FastCipher` 单槽无锁缓存（键含 epoch+generation）、
+>   `ReplayWindow256` 大跳跃 clamp、epoch 上界约束、失败结构化分类。
+> - **基准**：新增 criterion 微基准 `talen/kernel/core/benches/e2e_datagram.rs`
+>   （`cargo bench -p talen-core --bench e2e_datagram`），测量会话 seal/open 单包 AEAD 成本
+>   （1280/1500B，aes-gcm(AES-128) vs aes-256-gcm）。Windows 开发机 `--quick` 实测：
+>   seal ~0.91–1.10µs/包（AES-128 0.91µs@1280B、1.05µs@1500B；AES-256 0.96µs@1280B、1.10µs@1500B，
+>   约 0.85–1.0 GiB/s/核），open 与 seal 同量级。E2E 与 legacy 网络密钥模式共用同一 AEAD 路径，
+>   E2E 不引入额外加密成本；差异仅为 22B 线格式开销（§5.1）。
+> - **待办（手工）**：压测机（10.10.15.4）legacy vs E2E 端到端吞吐/pps/p99 矩阵（§10.3 目标：大包吞吐损失
+>   ≤5%、p99 增量 <0.1ms）与两/三节点混合新旧节点手工冒烟（§10.1/§10.4），本机与 CI 无法替代。
+
 ---
 
 ## 10. 测试与验收

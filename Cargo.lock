@@ -5142,7 +5142,7 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "talen"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "log",
@@ -5178,6 +5178,7 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "chrono",
  "cidr",
+ "criterion",
  "crossbeam-utils",
  "dashmap",
  "futures",
