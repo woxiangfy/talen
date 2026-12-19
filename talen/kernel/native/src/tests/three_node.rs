@@ -248,7 +248,7 @@ async fn init_three_node_ex_with_inst3<F: Fn(TomlConfigLoader) -> TomlConfigLoad
             } else {
                 inst2
                     .get_core_instance()
-                    .foreign_network_snapshots(false)
+                    .foreign_network_snapshots()
                     .await
                     .len()
                     == 1
@@ -2960,7 +2960,7 @@ async fn foreign_network_advertises_listeners_for_direct_connect(
         wait_for_condition_named(
             || async {
                 remote_server
-                    .foreign_network_snapshots(false)
+                    .foreign_network_snapshots()
                     .await
                     .contains_key("client-net")
             },
@@ -2968,7 +2968,7 @@ async fn foreign_network_advertises_listeners_for_direct_connect(
             "client-net foreign network snapshot on remote server",
         )
         .await;
-        let remote_peer_id = remote_server.foreign_network_snapshots(false).await["client-net"]
+        let remote_peer_id = remote_server.foreign_network_snapshots().await["client-net"]
             .my_peer_id_for_this_network;
         wait_for_condition_named(
             || async {
@@ -3093,7 +3093,7 @@ pub async fn manual_reconnector(#[values(true, false)] is_foreign: bool) {
         let network_name = inst1.get_global_ctx().get_network_identity().network_name;
         center_inst
             .get_core_instance()
-            .foreign_network_snapshots(false)
+            .foreign_network_snapshots()
             .await
             .get(&network_name)
             .map(|network| network.my_peer_id_for_this_network)
