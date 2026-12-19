@@ -344,3 +344,29 @@ message KcpConnData {
   common.SocketAddr src = 1;
   common.SocketAddr dst = 4;
 }
+
+// End-to-end data-plane session negotiation (plan section 4). Additive: the
+// control plane keeps running over the existing network-key encrypted peer RPC
+// transport; no new PacketType and no HandShake replacement.
+service E2eSessionRpc {
+  rpc Negotiate(E2eNegotiateRequest) returns (E2eNegotiateResponse);
+}
+
+message E2eNegotiateRequest {
+  bytes initiator_ephemeral_pub = 1;   // 32B X25519 ephemeral public key
+  bytes initiator_nonce = 2;           // 16B random nonce
+  bool e2e_required = 3;               // initiator declaration (HMAC-covered)
+  bytes initiator_proof = 4;           // HMAC-SHA256(auth_key, "talen-e2e-req-v2" || transcript_prefix)
+  bytes session_id = 5;                // 16B, response matching / anti-replay
+  uint32 generation = 6;               // session generation: first = 1, rekey = active+1
+  repeated string supported_algorithms = 7;  // ordered by preference
+}
+
+message E2eNegotiateResponse {
+  bytes responder_ephemeral_pub = 1;
+  bytes responder_nonce = 2;
+  bool e2e_required = 3;
+  bytes session_id = 4;                // echo
+  bytes responder_proof = 5;           // HMAC-SHA256(auth_key, "talen-e2e-resp-v2" || full_transcript)
+  string selected_algorithm = 6;
+}

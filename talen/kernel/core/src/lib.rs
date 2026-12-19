@@ -3,6 +3,7 @@ compile_error!("the system-certificates feature is not supported on Android");
 
 pub mod config;
 pub mod connectivity;
+pub(crate) mod e2e;
 pub mod events;
 pub mod foundation;
 pub mod gateway;

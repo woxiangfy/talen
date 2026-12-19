@@ -1,0 +1,1089 @@
+//! E2E session negotiation state machine and per-peer session table.
+//!
+//! Some accessors are consumed by the P3 data-plane sealing milestone.
+//!
+//! The hot data path reads `PeerE2eState::snapshot()` (one `ArcSwap` load);
+//! control-plane state (pending requests, idempotency cache, dedupe and
+//! rate limits) lives behind mutexes that are never touched per packet.
+#![allow(dead_code)]
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use arc_swap::ArcSwap;
+use dashmap::DashMap;
+use rand::Rng as _;
+use zeroize::Zeroize as _;
+
+use crate::{
+    config::{E2eAlgorithm, E2eConfig, PeerId},
+    proto::peer_rpc::{E2eNegotiateRequest, E2eNegotiateResponse},
+    tunnel::secure_datagram::{SecureDatagramDirection, SecureDatagramSession},
+};
+
+use super::crypto::{
+    EPHEMERAL_PUBLIC_LEN, EphemeralKeypair, FullTranscript, NONCE_LEN, PROOF_LEN,
+    REQUEST_PROOF_LABEL, RESPONSE_PROOF_LABEL, RequestTranscript, SESSION_ID_LEN, compute_proof,
+    derive_auth_key, derive_root_key, encode_full_transcript, encode_request_transcript,
+    hash_transcript, select_algorithm, verify_proof,
+};
+
+const MAX_ALGORITHMS_PER_REQUEST: usize = 8;
+const MAX_ALGORITHM_NAME_LEN: usize = 64;
+const INSTALLED_SESSION_MEMORY: usize = 256;
+const RESPONSE_CACHE_PER_PEER: usize = 8;
+const MAX_PEERS: usize = 4096;
+const GLOBAL_NEGOTIATIONS_PER_SECOND: u32 = 100;
+
+/// Remote advertisement collected from handshake, route flag, and previous
+/// HMAC-covered negotiation messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct E2ePeerAdvertisement {
+    pub remote_supports_e2e: bool,
+    pub remote_required: bool,
+}
+
+/// Host services needed by the session manager. Implemented by the peer
+/// manager for production and by a lightweight fake in tests.
+#[async_trait::async_trait]
+pub trait E2eSessionHost: Send + Sync {
+    fn my_peer_id(&self) -> PeerId;
+    fn network_name(&self) -> String;
+    fn network_secret(&self) -> Option<String>;
+    fn e2e_config(&self) -> E2eConfig;
+
+    async fn peer_advertisement(&self, peer_id: PeerId) -> E2ePeerAdvertisement;
+
+    /// Whether the negotiation RPC can be sent over a network-key encrypted
+    /// transport to this peer. Negotiation must fail closed when false.
+    async fn can_encrypt_to(&self, peer_id: PeerId) -> bool;
+
+    async fn negotiate_rpc(
+        &self,
+        peer_id: PeerId,
+        request: E2eNegotiateRequest,
+    ) -> Result<E2eNegotiateResponse, String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum E2eRole {
+    Initiator,
+    Responder,
+}
+
+impl E2eRole {
+    fn send_direction(self) -> SecureDatagramDirection {
+        match self {
+            Self::Initiator => SecureDatagramDirection::AToB,
+            Self::Responder => SecureDatagramDirection::BToA,
+        }
+    }
+
+    fn recv_direction(self) -> SecureDatagramDirection {
+        match self {
+            Self::Initiator => SecureDatagramDirection::BToA,
+            Self::Responder => SecureDatagramDirection::AToB,
+        }
+    }
+}
+
+/// One installed E2E data-plane session. `Debug` never prints key material.
+pub struct E2eSession {
+    session_id: [u8; SESSION_ID_LEN],
+    generation: u32,
+    role: E2eRole,
+    algorithm: E2eAlgorithm,
+    installed_at: Instant,
+    session: SecureDatagramSession,
+}
+
+impl std::fmt::Debug for E2eSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("E2eSession")
+            .field("session_id", &hex(&self.session_id))
+            .field("generation", &self.generation)
+            .field("role", &self.role)
+            .field("algorithm", &self.algorithm)
+            .finish()
+    }
+}
+
+impl E2eSession {
+    pub fn session_id(&self) -> [u8; SESSION_ID_LEN] {
+        self.session_id
+    }
+
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    pub fn role(&self) -> E2eRole {
+        self.role
+    }
+
+    pub fn algorithm(&self) -> E2eAlgorithm {
+        self.algorithm
+    }
+
+    pub fn installed_at(&self) -> Instant {
+        self.installed_at
+    }
+
+    /// Sends on the role-fixed direction (initiator A->B, responder B->A).
+    pub fn encrypt_outbound(&self, packet: &mut crate::packet::ZCPacket) -> anyhow::Result<()> {
+        self.session
+            .encrypt_payload(self.role.send_direction(), packet)
+    }
+
+    pub fn decrypt_inbound(&self, packet: &mut crate::packet::ZCPacket) -> anyhow::Result<()> {
+        self.session
+            .decrypt_payload(self.role.recv_direction(), packet)
+    }
+
+    fn needs_rekey(&self, config: &E2eConfig, now: Instant) -> bool {
+        let lifetime = Duration::from_secs(config.session_max_lifetime_sec.max(1));
+        let pre_negotiate = (lifetime / 10).min(Duration::from_secs(300));
+        let deadline = lifetime.saturating_sub(pre_negotiate);
+        now.saturating_duration_since(self.installed_at) >= deadline
+    }
+}
+
+/// Immutable-per-update hot-path snapshot of one peer's E2E state.
+#[derive(Clone, Default)]
+pub struct PeerE2eRuntime {
+    /// Local `[e2e] require` at the last policy sync.
+    pub local_required: bool,
+    /// Learned remote declaration (handshake, route flag, HMAC-covered
+    /// negotiation message). Route flags are advisory only.
+    pub remote_required: bool,
+    pub remote_supports_e2e: bool,
+    pub must_e2e: bool,
+    pub active: Option<Arc<E2eSession>>,
+    pub previous: Option<Arc<E2eSession>>,
+    pub previous_expires_at: Option<Instant>,
+    pub negotiating: bool,
+}
+
+impl PeerE2eRuntime {
+    fn recompute_must_e2e(&mut self) {
+        self.must_e2e = self.local_required || self.remote_required;
+    }
+
+    pub fn must_e2e(&self) -> bool {
+        self.must_e2e
+    }
+
+    pub fn active_session(&self) -> Option<Arc<E2eSession>> {
+        self.active.clone()
+    }
+
+    /// Previous session is only decryptable until its grace deadline.
+    pub fn previous_session(&self, now: Instant) -> Option<Arc<E2eSession>> {
+        if self
+            .previous_expires_at
+            .is_some_and(|expires_at| now < expires_at)
+        {
+            self.previous.clone()
+        } else {
+            None
+        }
+    }
+}
+
+pub struct PeerE2eState {
+    peer_id: PeerId,
+    runtime: ArcSwap<PeerE2eRuntime>,
+    write_lock: StdMutex<()>,
+}
+
+impl PeerE2eState {
+    fn new(peer_id: PeerId) -> Self {
+        Self {
+            peer_id,
+            runtime: ArcSwap::from_pointee(PeerE2eRuntime::default()),
+            write_lock: StdMutex::new(()),
+        }
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.peer_id
+    }
+
+    /// Single atomic load for the data path.
+    pub fn snapshot(&self) -> Arc<PeerE2eRuntime> {
+        self.runtime.load_full()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut PeerE2eRuntime)) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = (*self.runtime.load_full()).clone();
+        f(&mut next);
+        next.recompute_must_e2e();
+        self.runtime.store(Arc::new(next));
+    }
+}
+
+struct PendingRequest {
+    session_id: [u8; SESSION_ID_LEN],
+    generation: u32,
+    ephemeral: EphemeralKeypair,
+    nonce: [u8; NONCE_LEN],
+    initiator_required: bool,
+    algorithms: Vec<String>,
+    request_proof: [u8; PROOF_LEN],
+    attempts: u32,
+    created_at: Instant,
+}
+
+struct CachedResponse {
+    session_id: [u8; SESSION_ID_LEN],
+    generation: u32,
+    initiator_ephemeral_pub: [u8; EPHEMERAL_PUBLIC_LEN],
+    initiator_nonce: [u8; NONCE_LEN],
+    initiator_required: bool,
+    algorithms: Vec<String>,
+    response: E2eNegotiateResponse,
+}
+
+impl CachedResponse {
+    fn matches(&self, req: &E2eNegotiateRequest) -> bool {
+        self.initiator_ephemeral_pub.as_slice() == req.initiator_ephemeral_pub
+            && self.initiator_nonce.as_slice() == req.initiator_nonce
+            && self.initiator_required == req.e2e_required
+            && self.algorithms == req.supported_algorithms
+    }
+}
+
+#[derive(Default)]
+struct PeerControl {
+    pending: Option<PendingRequest>,
+    failures: u32,
+    next_attempt_at: Option<Instant>,
+    installed_session_ids: VecDeque<[u8; SESSION_ID_LEN]>,
+    response_cache: VecDeque<CachedResponse>,
+    in_flight: bool,
+}
+
+struct RateWindow {
+    window_start: Instant,
+    count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum E2eNegotiateError {
+    InvalidRequest(&'static str),
+    NoNetworkSecret,
+    NoEncryptableChannel,
+    PeerUnsupported,
+    ProofFailed,
+    AlgorithmMismatch,
+    LowOrderPoint,
+    ReplayedSession,
+    GenerationRejected,
+    TieBreakLost,
+    RateLimited,
+    Channel(String),
+    Backoff,
+}
+
+impl std::fmt::Display for E2eNegotiateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRequest(reason) => write!(f, "invalid e2e negotiation request: {reason}"),
+            Self::NoNetworkSecret => f.write_str("network_secret is required for e2e negotiation"),
+            Self::NoEncryptableChannel => {
+                f.write_str("e2e negotiation requires an encrypted peer channel")
+            }
+            Self::PeerUnsupported => {
+                f.write_str("peer does not advertise the talen-e2e-v1 capability")
+            }
+            Self::ProofFailed => f.write_str("e2e negotiation proof verification failed"),
+            Self::AlgorithmMismatch => f.write_str("e2e algorithm negotiation failed"),
+            Self::LowOrderPoint => f.write_str("e2e X25519 shared secret is non-contributory"),
+            Self::ReplayedSession => f.write_str("e2e session_id was already installed"),
+            Self::GenerationRejected => f.write_str("e2e session generation rejected"),
+            Self::TieBreakLost => f.write_str("e2e negotiation tie-break deferred to peer"),
+            Self::RateLimited => f.write_str("e2e negotiation rate limited"),
+            Self::Channel(reason) => write!(f, "e2e negotiation transport error: {reason}"),
+            Self::Backoff => f.write_str("e2e negotiation is backing off"),
+        }
+    }
+}
+
+impl std::error::Error for E2eNegotiateError {}
+
+impl From<super::crypto::E2eCryptoError> for E2eNegotiateError {
+    fn from(_: super::crypto::E2eCryptoError) -> Self {
+        Self::LowOrderPoint
+    }
+}
+
+pub struct E2eSessionManager {
+    host: Arc<dyn E2eSessionHost>,
+    peers: DashMap<PeerId, Arc<PeerE2eState>>,
+    controls: StdMutex<HashMap<PeerId, PeerControl>>,
+    rate: StdMutex<RateWindow>,
+    negotiation_total: AtomicU64,
+    negotiation_failures: AtomicU64,
+}
+
+impl std::fmt::Debug for E2eSessionManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("E2eSessionManager")
+            .field("my_peer_id", &self.host.my_peer_id())
+            .field("peers", &self.peers.len())
+            .field("negotiation_total", &self.negotiation_total)
+            .field("negotiation_failures", &self.negotiation_failures)
+            .finish_non_exhaustive()
+    }
+}
+
+impl E2eSessionManager {
+    pub fn new(host: Arc<dyn E2eSessionHost>) -> Self {
+        Self {
+            host,
+            peers: DashMap::new(),
+            controls: StdMutex::new(HashMap::new()),
+            rate: StdMutex::new(RateWindow {
+                window_start: Instant::now(),
+                count: 0,
+            }),
+            negotiation_total: AtomicU64::new(0),
+            negotiation_failures: AtomicU64::new(0),
+        }
+    }
+
+    pub fn my_peer_id(&self) -> PeerId {
+        self.host.my_peer_id()
+    }
+
+    pub fn network_name(&self) -> String {
+        self.host.network_name()
+    }
+
+    pub fn negotiation_total(&self) -> u64 {
+        self.negotiation_total.load(Ordering::Relaxed)
+    }
+
+    pub fn negotiation_failures(&self) -> u64 {
+        self.negotiation_failures.load(Ordering::Relaxed)
+    }
+
+    pub fn peer_state(&self, peer_id: PeerId) -> Arc<PeerE2eState> {
+        if let Some(state) = self.peers.get(&peer_id) {
+            return state.clone();
+        }
+        if self.peers.len() >= MAX_PEERS {
+            // Bound the table even if a hostile peer churn occurs.
+            let victim = self.peers.iter().next().map(|entry| *entry.key());
+            if let Some(victim) = victim {
+                self.remove_peer(victim);
+            }
+        }
+        self.peers
+            .entry(peer_id)
+            .or_insert_with(|| Arc::new(PeerE2eState::new(peer_id)))
+            .clone()
+    }
+
+    pub fn get_peer_state(&self, peer_id: PeerId) -> Option<Arc<PeerE2eState>> {
+        self.peers.get(&peer_id).map(|state| state.clone())
+    }
+
+    /// Hot-path single-read helpers for the data plane.
+    pub fn must_e2e(&self, peer_id: PeerId) -> bool {
+        self.peers
+            .get(&peer_id)
+            .is_some_and(|state| state.snapshot().must_e2e)
+    }
+
+    pub fn active_session(&self, peer_id: PeerId) -> Option<Arc<E2eSession>> {
+        self.peers
+            .get(&peer_id)
+            .and_then(|state| state.snapshot().active.clone())
+    }
+
+    pub fn remove_peer(&self, peer_id: PeerId) {
+        self.peers.remove(&peer_id);
+        if let Ok(mut controls) = self.controls.lock() {
+            controls.remove(&peer_id);
+        }
+    }
+
+    fn update_peer_remote_flags(
+        &self,
+        state: &PeerE2eState,
+        advertisement: E2ePeerAdvertisement,
+        local_required: bool,
+        learned_remote_required: Option<bool>,
+    ) {
+        state.update(|runtime| {
+            runtime.local_required = local_required;
+            runtime.remote_supports_e2e = advertisement.remote_supports_e2e;
+            // Route/handshake advertising can turn on requirement; an
+            // explicit HMAC-covered declaration is authoritative for updates.
+            runtime.remote_required = match learned_remote_required {
+                Some(required) => required,
+                None => advertisement.remote_required,
+            };
+        });
+    }
+
+    /// Synchronizes one peer from the host advertisement and drives a
+    /// negotiation when required (or when an active session needs rekey).
+    pub async fn sync_peer(&self, peer_id: PeerId) {
+        if peer_id == self.host.my_peer_id() {
+            return;
+        }
+        let config = self.host.e2e_config();
+        let advertisement = self.host.peer_advertisement(peer_id).await;
+        let state = self.peer_state(peer_id);
+        let local_required = config.require;
+        self.update_peer_remote_flags(&state, advertisement, local_required, None);
+        self.prune_expired(peer_id, &state);
+        let snapshot = state.snapshot();
+        if !snapshot.must_e2e {
+            return;
+        }
+        let needs_new_session = match snapshot.active.as_ref() {
+            Some(active) => active.needs_rekey(&config, Instant::now()),
+            None => true,
+        };
+        if needs_new_session {
+            let force = snapshot.active.is_some();
+            if let Err(error) = self.try_negotiate(peer_id, force).await
+                && !matches!(error, E2eNegotiateError::Backoff)
+            {
+                tracing::debug!(peer_id, %error, "e2e negotiation attempt did not complete");
+            }
+        }
+    }
+
+    pub async fn sync_all(&self) {
+        let peer_ids: Vec<PeerId> = self.peers.iter().map(|entry| *entry.key()).collect();
+        for peer_id in peer_ids {
+            self.sync_peer(peer_id).await;
+        }
+    }
+
+    fn prune_expired(&self, peer_id: PeerId, state: &PeerE2eState) {
+        let now = Instant::now();
+        let runtime = state.snapshot();
+        if runtime.previous.is_some()
+            && runtime
+                .previous_expires_at
+                .is_some_and(|expires_at| now >= expires_at)
+        {
+            state.update(|runtime| {
+                runtime.previous = None;
+                runtime.previous_expires_at = None;
+            });
+        }
+        let _ = peer_id;
+    }
+
+    pub async fn ensure_negotiation(&self, peer_id: PeerId) -> Result<(), E2eNegotiateError> {
+        self.try_negotiate(peer_id, false).await
+    }
+
+    /// Forces the next generation negotiation (rekey) even while an active
+    /// session still exists.
+    pub async fn rekey(&self, peer_id: PeerId) -> Result<(), E2eNegotiateError> {
+        self.try_negotiate(peer_id, true).await
+    }
+
+    pub fn peer_ids(&self) -> Vec<PeerId> {
+        self.peers.iter().map(|entry| *entry.key()).collect()
+    }
+
+    fn auth_key(&self) -> Result<[u8; 32], E2eNegotiateError> {
+        let secret = self.host.network_secret();
+        match secret {
+            Some(secret) if !secret.is_empty() => Ok(derive_auth_key(&secret)),
+            _ => Err(E2eNegotiateError::NoNetworkSecret),
+        }
+    }
+
+    async fn try_negotiate(
+        &self,
+        peer_id: PeerId,
+        force_rekey: bool,
+    ) -> Result<(), E2eNegotiateError> {
+        if peer_id == self.host.my_peer_id() {
+            return Err(E2eNegotiateError::InvalidRequest("self peer"));
+        }
+        let config = self.host.e2e_config();
+        let my_peer_id = self.host.my_peer_id();
+        let network_name = self.host.network_name();
+        let state = self.peer_state(peer_id);
+        let advertisement = self.host.peer_advertisement(peer_id).await;
+        self.update_peer_remote_flags(&state, advertisement, config.require, None);
+        let snapshot = state.snapshot();
+        if !snapshot.must_e2e {
+            return Ok(());
+        }
+        if !advertisement.remote_supports_e2e {
+            return Err(E2eNegotiateError::PeerUnsupported);
+        }
+        if !self.host.can_encrypt_to(peer_id).await {
+            return Err(E2eNegotiateError::NoEncryptableChannel);
+        }
+
+        let auth_key = self.auth_key()?;
+        let now = Instant::now();
+
+        // Prepare/reuse the pending request under the per-peer control lock.
+        let (request, pending_meta) = {
+            let mut controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            let control = controls.entry(peer_id).or_default();
+            if control.next_attempt_at.is_some_and(|next| now < next) {
+                return Err(E2eNegotiateError::Backoff);
+            }
+            if control.in_flight {
+                return Err(E2eNegotiateError::Backoff);
+            }
+            let active_generation = snapshot.active.as_ref().map(|active| active.generation);
+            let desired_generation = match (active_generation, force_rekey) {
+                (Some(generation), true) => generation.saturating_add(1),
+                (Some(_), false) => return Ok(()), // already active
+                (None, _) => 1,
+            };
+            if control.pending.as_ref().is_some_and(|pending| {
+                pending.generation != desired_generation
+                    || pending.created_at.elapsed() > Duration::from_secs(60)
+            }) {
+                control.pending = None;
+            }
+            if control.pending.is_none() {
+                let mut session_id = [0u8; SESSION_ID_LEN];
+                let mut nonce = [0u8; NONCE_LEN];
+                let mut rng = rand::rng();
+                rng.fill_bytes(&mut session_id);
+                rng.fill_bytes(&mut nonce);
+                let ephemeral = EphemeralKeypair::generate();
+                let algorithms: Vec<String> = config
+                    .algorithms
+                    .iter()
+                    .filter(|algorithm| algorithm.is_available())
+                    .map(|algorithm| algorithm.to_string())
+                    .collect();
+                if algorithms.is_empty() {
+                    return Err(E2eNegotiateError::AlgorithmMismatch);
+                }
+                let public = ephemeral.public();
+                let transcript = encode_request_transcript(&RequestTranscript {
+                    network_name: &network_name,
+                    initiator_peer_id: my_peer_id,
+                    responder_peer_id: peer_id,
+                    initiator_ephemeral_pub: &public,
+                    initiator_nonce: &nonce,
+                    session_id: &session_id,
+                    generation: desired_generation,
+                    initiator_required: config.require,
+                    algorithms: &algorithms,
+                });
+                let request_proof = compute_proof(&auth_key, REQUEST_PROOF_LABEL, &transcript);
+                control.pending = Some(PendingRequest {
+                    session_id,
+                    generation: desired_generation,
+                    ephemeral,
+                    nonce,
+                    initiator_required: config.require,
+                    algorithms,
+                    request_proof,
+                    attempts: 0,
+                    created_at: now,
+                });
+            }
+            let pending = control.pending.as_mut().expect("pending prepared above");
+            pending.attempts = pending.attempts.saturating_add(1);
+            let request = E2eNegotiateRequest {
+                initiator_ephemeral_pub: pending.ephemeral.public().to_vec(),
+                initiator_nonce: pending.nonce.to_vec(),
+                e2e_required: pending.initiator_required,
+                initiator_proof: pending.request_proof.to_vec(),
+                session_id: pending.session_id.to_vec(),
+                generation: pending.generation,
+                supported_algorithms: pending.algorithms.clone(),
+            };
+            control.in_flight = true;
+            state.update(|runtime| runtime.negotiating = true);
+            self.negotiation_total.fetch_add(1, Ordering::Relaxed);
+            (
+                request,
+                (
+                    pending.session_id,
+                    pending.generation,
+                    pending.nonce,
+                    pending.initiator_required,
+                    pending.algorithms.clone(),
+                ),
+            )
+        };
+        let (session_id, generation, nonce, initiator_required, algorithms) = pending_meta;
+
+        let response = match self.host.negotiate_rpc(peer_id, request).await {
+            Ok(response) => response,
+            Err(error) => {
+                self.record_failure(peer_id, &state);
+                return Err(E2eNegotiateError::Channel(error));
+            }
+        };
+
+        let verification = self.verify_response(
+            &state,
+            peer_id,
+            my_peer_id,
+            &network_name,
+            &config,
+            &auth_key,
+            session_id,
+            generation,
+            nonce,
+            initiator_required,
+            &algorithms,
+            &response,
+        );
+        match verification {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.record_failure(peer_id, &state);
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_response(
+        &self,
+        state: &PeerE2eState,
+        peer_id: PeerId,
+        my_peer_id: PeerId,
+        network_name: &str,
+        config: &E2eConfig,
+        auth_key: &[u8; 32],
+        session_id: [u8; SESSION_ID_LEN],
+        generation: u32,
+        initiator_nonce: [u8; NONCE_LEN],
+        initiator_required: bool,
+        algorithms: &[String],
+        response: &E2eNegotiateResponse,
+    ) -> Result<(), E2eNegotiateError> {
+        if response.session_id.as_slice() != session_id {
+            return Err(E2eNegotiateError::InvalidRequest(
+                "session_id echo mismatch",
+            ));
+        }
+        let responder_pub: [u8; EPHEMERAL_PUBLIC_LEN] = response
+            .responder_ephemeral_pub
+            .as_slice()
+            .try_into()
+            .map_err(|_| E2eNegotiateError::InvalidRequest("bad responder public key length"))?;
+        let responder_nonce: [u8; NONCE_LEN] = response
+            .responder_nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| E2eNegotiateError::InvalidRequest("bad responder nonce length"))?;
+        if response.responder_proof.len() != PROOF_LEN {
+            return Err(E2eNegotiateError::InvalidRequest(
+                "bad responder proof length",
+            ));
+        }
+        let selected: E2eAlgorithm = response
+            .selected_algorithm
+            .parse()
+            .map_err(|_| E2eNegotiateError::AlgorithmMismatch)?;
+        if !algorithms
+            .iter()
+            .any(|name| name == &response.selected_algorithm)
+            || !config.algorithms.contains(&selected)
+            || !selected.is_available()
+        {
+            return Err(E2eNegotiateError::AlgorithmMismatch);
+        }
+        let initiator_public = {
+            let controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pending) = controls.get(&peer_id).and_then(|c| c.pending.as_ref()) else {
+                return Err(E2eNegotiateError::InvalidRequest(
+                    "pending request disappeared",
+                ));
+            };
+            if pending.session_id != session_id || pending.generation != generation {
+                return Err(E2eNegotiateError::InvalidRequest("pending request changed"));
+            }
+            pending.ephemeral.public()
+        };
+        let transcript = encode_full_transcript(&FullTranscript {
+            network_name,
+            initiator_peer_id: my_peer_id,
+            responder_peer_id: peer_id,
+            initiator_ephemeral_pub: &initiator_public,
+            responder_ephemeral_pub: &responder_pub,
+            initiator_nonce: &initiator_nonce,
+            responder_nonce: &responder_nonce,
+            session_id: &session_id,
+            generation,
+            initiator_required,
+            responder_required: response.e2e_required,
+            algorithms,
+            selected_algorithm: &response.selected_algorithm,
+        });
+        if !verify_proof(
+            auth_key,
+            RESPONSE_PROOF_LABEL,
+            &transcript,
+            &response.responder_proof,
+        ) {
+            return Err(E2eNegotiateError::ProofFailed);
+        }
+
+        // Proof is valid; only now derive keys and install the session.
+        let mut shared = {
+            let controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = controls
+                .get(&peer_id)
+                .and_then(|c| c.pending.as_ref())
+                .ok_or(E2eNegotiateError::InvalidRequest(
+                    "pending request disappeared",
+                ))?;
+            pending.ephemeral.agree(&responder_pub)?
+        };
+        let transcript_hash = hash_transcript(&transcript);
+        let mut root_key = derive_root_key(&shared, &transcript_hash);
+        shared.zeroize();
+
+        let session = SecureDatagramSession::new_e2e(
+            root_key,
+            generation,
+            0,
+            selected.encryption_algorithm().to_string(),
+        );
+        root_key.zeroize();
+        let e2e_session = Arc::new(E2eSession {
+            session_id,
+            generation,
+            role: E2eRole::Initiator,
+            algorithm: selected,
+            installed_at: Instant::now(),
+            session,
+        });
+
+        let mut controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+        let control = controls.entry(peer_id).or_default();
+        let current_generation = state.snapshot().active.as_ref().map(|s| s.generation);
+        if let Some(current) = current_generation
+            && generation <= current
+        {
+            return Err(E2eNegotiateError::GenerationRejected);
+        }
+        control.pending = None;
+        control.in_flight = false;
+        control.failures = 0;
+        control.next_attempt_at = None;
+        remember_session_id(&mut control.installed_session_ids, session_id);
+        let grace = Duration::from_secs(config.rekey_grace_sec);
+        let now = Instant::now();
+        state.update(|runtime| {
+            runtime.negotiating = false;
+            runtime.remote_supports_e2e = true;
+            runtime.remote_required = response.e2e_required;
+            runtime.previous = runtime.active.take();
+            runtime.previous_expires_at = runtime.previous.as_ref().map(|_| now + grace);
+            runtime.active = Some(e2e_session);
+        });
+        // Learned HMAC-covered responder declaration changes must_e2e for the
+        // next sync; recompute explicitly here.
+        state.update(|runtime| {
+            runtime.local_required = config.require;
+        });
+        Ok(())
+    }
+
+    fn record_failure(&self, peer_id: PeerId, state: &PeerE2eState) {
+        self.negotiation_failures.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let mut controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+        let control = controls.entry(peer_id).or_default();
+        control.in_flight = false;
+        control.failures = control.failures.saturating_add(1);
+        let shift = control.failures.saturating_sub(1).min(6);
+        let backoff = Duration::from_secs(1u64 << shift).min(Duration::from_secs(60));
+        control.next_attempt_at = Some(now + backoff);
+        state.update(|runtime| runtime.negotiating = false);
+    }
+
+    /// Handles an incoming `E2eNegotiateRequest`. Synchronous: all host calls
+    /// are snapshot reads and nothing here awaits.
+    pub fn handle_negotiate(
+        &self,
+        initiator_peer_id: PeerId,
+        req: E2eNegotiateRequest,
+    ) -> Result<E2eNegotiateResponse, E2eNegotiateError> {
+        self.validate_request(&req)?;
+        let my_peer_id = self.host.my_peer_id();
+        if initiator_peer_id == my_peer_id {
+            return Err(E2eNegotiateError::InvalidRequest("self peer"));
+        }
+        let auth_key = self.auth_key()?;
+        let network_name = self.host.network_name();
+        let config = self.host.e2e_config();
+        if !self.allow_rate() {
+            return Err(E2eNegotiateError::RateLimited);
+        }
+
+        let initiator_pub: [u8; EPHEMERAL_PUBLIC_LEN] = req
+            .initiator_ephemeral_pub
+            .as_slice()
+            .try_into()
+            .map_err(|_| E2eNegotiateError::InvalidRequest("bad initiator public key length"))?;
+        let initiator_nonce: [u8; NONCE_LEN] = req
+            .initiator_nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| E2eNegotiateError::InvalidRequest("bad initiator nonce length"))?;
+        let session_id: [u8; SESSION_ID_LEN] = req
+            .session_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| E2eNegotiateError::InvalidRequest("bad session_id length"))?;
+
+        // 1) Verify initiator proof before generating any ephemeral key.
+        let request_transcript = encode_request_transcript(&RequestTranscript {
+            network_name: &network_name,
+            initiator_peer_id,
+            responder_peer_id: my_peer_id,
+            initiator_ephemeral_pub: &initiator_pub,
+            initiator_nonce: &initiator_nonce,
+            session_id: &session_id,
+            generation: req.generation,
+            initiator_required: req.e2e_required,
+            algorithms: &req.supported_algorithms,
+        });
+        if !verify_proof(
+            &auth_key,
+            REQUEST_PROOF_LABEL,
+            &request_transcript,
+            &req.initiator_proof,
+        ) {
+            self.negotiation_failures.fetch_add(1, Ordering::Relaxed);
+            return Err(E2eNegotiateError::ProofFailed);
+        }
+
+        // Serialize all state decisions for this responder peer.
+        let mut controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+        let control = controls.entry(initiator_peer_id).or_default();
+
+        // 2) Tie-break: the smaller peer_id wins. If we won and have an
+        // in-flight request, reject the peer's request so it defers to ours.
+        if control.pending.is_some() {
+            if my_peer_id < initiator_peer_id {
+                return Err(E2eNegotiateError::TieBreakLost);
+            }
+            // We lose: abandon our pending request; the peer's request is
+            // answered normally and installs the session.
+            control.pending = None;
+            control.in_flight = false;
+            control.next_attempt_at = None;
+        }
+
+        // 3) Idempotent response replay for retried identical requests.
+        if let Some(cached) = control
+            .response_cache
+            .iter()
+            .find(|cached| cached.session_id == session_id && cached.generation == req.generation)
+        {
+            if cached.matches(&req) {
+                return Ok(cached.response.clone());
+            }
+            return Err(E2eNegotiateError::GenerationRejected);
+        }
+
+        // 4) Generation / session-id constraints against installed state.
+        let state = self
+            .peers
+            .entry(initiator_peer_id)
+            .or_insert_with(|| Arc::new(PeerE2eState::new(initiator_peer_id)))
+            .clone();
+        let snapshot = state.snapshot();
+        let expected_generation = snapshot
+            .active
+            .as_ref()
+            .map(|active| active.generation.saturating_add(1))
+            .unwrap_or(1);
+        if req.generation != expected_generation {
+            return Err(E2eNegotiateError::GenerationRejected);
+        }
+        if control
+            .installed_session_ids
+            .iter()
+            .any(|installed| *installed == session_id)
+        {
+            return Err(E2eNegotiateError::ReplayedSession);
+        }
+
+        // 5) Algorithm intersection (never downgrade outside the offer).
+        let selected = select_algorithm(&req.supported_algorithms, &config.algorithms)
+            .ok_or(E2eNegotiateError::AlgorithmMismatch)?;
+
+        // 6) Only now generate ephemeral material and derive keys.
+        let responder_ephemeral = EphemeralKeypair::generate();
+        let responder_pub = responder_ephemeral.public();
+        let mut responder_nonce = [0u8; NONCE_LEN];
+        rand::rng().fill_bytes(&mut responder_nonce);
+        let responder_required = config.require;
+        let selected_name = selected.to_string();
+        let transcript = encode_full_transcript(&FullTranscript {
+            network_name: &network_name,
+            initiator_peer_id,
+            responder_peer_id: my_peer_id,
+            initiator_ephemeral_pub: &initiator_pub,
+            responder_ephemeral_pub: &responder_pub,
+            initiator_nonce: &initiator_nonce,
+            responder_nonce: &responder_nonce,
+            session_id: &session_id,
+            generation: req.generation,
+            initiator_required: req.e2e_required,
+            responder_required,
+            algorithms: &req.supported_algorithms,
+            selected_algorithm: &selected_name,
+        });
+        let responder_proof = compute_proof(&auth_key, RESPONSE_PROOF_LABEL, &transcript);
+        let mut shared = responder_ephemeral.agree(&initiator_pub)?;
+        let transcript_hash = hash_transcript(&transcript);
+        let mut root_key = derive_root_key(&shared, &transcript_hash);
+        shared.zeroize();
+        let session = SecureDatagramSession::new_e2e(
+            root_key,
+            req.generation,
+            0,
+            selected.encryption_algorithm().to_string(),
+        );
+        root_key.zeroize();
+        let e2e_session = Arc::new(E2eSession {
+            session_id,
+            generation: req.generation,
+            role: E2eRole::Responder,
+            algorithm: selected,
+            installed_at: Instant::now(),
+            session,
+        });
+        drop(responder_ephemeral);
+
+        let response = E2eNegotiateResponse {
+            responder_ephemeral_pub: responder_pub.to_vec(),
+            responder_nonce: responder_nonce.to_vec(),
+            e2e_required: responder_required,
+            session_id: session_id.to_vec(),
+            responder_proof: responder_proof.to_vec(),
+            selected_algorithm: selected_name,
+        };
+
+        // 7) Install active session and remember the idempotent response while
+        // still holding the per-peer control lock.
+        let grace = Duration::from_secs(config.rekey_grace_sec);
+        let now = Instant::now();
+        state.update(|runtime| {
+            runtime.local_required = config.require;
+            runtime.remote_supports_e2e = true;
+            runtime.remote_required = req.e2e_required;
+            runtime.negotiating = false;
+            runtime.previous = runtime.active.take();
+            runtime.previous_expires_at = runtime.previous.as_ref().map(|_| now + grace);
+            runtime.active = Some(e2e_session);
+        });
+        remember_session_id(&mut control.installed_session_ids, session_id);
+        control.failures = 0;
+        control.next_attempt_at = None;
+        control.response_cache.push_back(CachedResponse {
+            session_id,
+            generation: req.generation,
+            initiator_ephemeral_pub: initiator_pub,
+            initiator_nonce,
+            initiator_required: req.e2e_required,
+            algorithms: req.supported_algorithms.clone(),
+            response: response.clone(),
+        });
+        while control.response_cache.len() > RESPONSE_CACHE_PER_PEER {
+            control.response_cache.pop_front();
+        }
+        self.negotiation_total.fetch_add(1, Ordering::Relaxed);
+        Ok(response)
+    }
+
+    fn validate_request(&self, req: &E2eNegotiateRequest) -> Result<(), E2eNegotiateError> {
+        if req.initiator_ephemeral_pub.len() != EPHEMERAL_PUBLIC_LEN {
+            return Err(E2eNegotiateError::InvalidRequest(
+                "initiator_ephemeral_pub must be 32 bytes",
+            ));
+        }
+        if req.initiator_nonce.len() != NONCE_LEN {
+            return Err(E2eNegotiateError::InvalidRequest(
+                "initiator_nonce must be 16 bytes",
+            ));
+        }
+        if req.initiator_proof.len() != PROOF_LEN {
+            return Err(E2eNegotiateError::InvalidRequest(
+                "initiator_proof must be 32 bytes",
+            ));
+        }
+        if req.session_id.len() != SESSION_ID_LEN {
+            return Err(E2eNegotiateError::InvalidRequest(
+                "session_id must be 16 bytes",
+            ));
+        }
+        if req.generation == 0 {
+            return Err(E2eNegotiateError::GenerationRejected);
+        }
+        if req.supported_algorithms.is_empty()
+            || req.supported_algorithms.len() > MAX_ALGORITHMS_PER_REQUEST
+            || req
+                .supported_algorithms
+                .iter()
+                .any(|name| name.is_empty() || name.len() > MAX_ALGORITHM_NAME_LEN)
+        {
+            return Err(E2eNegotiateError::InvalidRequest(
+                "supported_algorithms is empty or malformed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn allow_rate(&self) -> bool {
+        let now = Instant::now();
+        let mut rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        if now.duration_since(rate.window_start) >= Duration::from_secs(1) {
+            rate.window_start = now;
+            rate.count = 0;
+        }
+        if rate.count >= GLOBAL_NEGOTIATIONS_PER_SECOND {
+            return false;
+        }
+        rate.count += 1;
+        true
+    }
+}
+
+fn remember_session_id(
+    installed: &mut VecDeque<[u8; SESSION_ID_LEN]>,
+    session_id: [u8; SESSION_ID_LEN],
+) {
+    while installed.len() >= INSTALLED_SESSION_MEMORY {
+        installed.pop_front();
+    }
+    installed.push_back(session_id);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}

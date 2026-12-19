@@ -306,6 +306,19 @@ impl Peer {
         Ok(())
     }
 
+    /// Remote E2E capability and declaration learned from handshakes of the
+    /// live connections to this peer.
+    pub(crate) fn e2e_advertisement(&self) -> (bool, bool) {
+        let mut supports = false;
+        let mut required = false;
+        for conn in self.conns.iter() {
+            let conn = conn.value();
+            supports |= conn.remote_supports_e2e();
+            required |= conn.remote_e2e_required();
+        }
+        (supports, required)
+    }
+
     pub async fn list_peer_conns(&self) -> Vec<PeerConnInfo> {
         let mut conns = vec![];
         for conn in self.conns.iter() {

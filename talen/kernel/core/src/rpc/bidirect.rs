@@ -51,16 +51,49 @@ impl BidirectRpcManager {
         }
     }
 
+    /// Peer RPC variant without metrics: only control-plane services may register.
+    pub fn new_peer_rpc() -> Self {
+        Self {
+            rpc_client: Client::new(),
+            rpc_server: Server::new_with_registry(Arc::new(ServiceRegistry::new_peer_rpc())),
+
+            rx_timeout: None,
+            error: Arc::new(Mutex::new(None)),
+            tunnel: Mutex::new(None),
+            running: Arc::new(AtomicBool::new(false)),
+
+            tasks: Mutex::new(None),
+        }
+    }
+
     pub fn new_with_stats_manager<T>(stats_manager: T) -> Self
+    where
+        T: Clone + RpcMetricsProvider,
+    {
+        Self::new_with_stats_manager_and_registry(stats_manager, Arc::new(ServiceRegistry::new()))
+    }
+
+    /// Peer RPC variant: only control-plane services may register.
+    pub fn new_peer_rpc_with_stats_manager<T>(stats_manager: T) -> Self
+    where
+        T: Clone + RpcMetricsProvider,
+    {
+        Self::new_with_stats_manager_and_registry(
+            stats_manager,
+            Arc::new(ServiceRegistry::new_peer_rpc()),
+        )
+    }
+
+    pub(crate) fn new_with_stats_manager_and_registry<T>(
+        stats_manager: T,
+        registry: Arc<ServiceRegistry>,
+    ) -> Self
     where
         T: Clone + RpcMetricsProvider,
     {
         Self {
             rpc_client: Client::new_with_stats_manager(stats_manager.clone()),
-            rpc_server: Server::new_with_registry_and_stats_manager(
-                Arc::new(ServiceRegistry::new()),
-                stats_manager,
-            ),
+            rpc_server: Server::new_with_registry_and_stats_manager(registry, stats_manager),
 
             rx_timeout: None,
             error: Arc::new(Mutex::new(None)),
@@ -72,12 +105,21 @@ impl BidirectRpcManager {
     }
 
     pub fn new_with_metrics(metrics: ArcRpcMetrics) -> Self {
+        Self::new_with_registry_and_metrics(metrics, Arc::new(ServiceRegistry::new()))
+    }
+
+    /// Peer RPC variant: only control-plane services may register.
+    pub fn new_peer_rpc_with_metrics(metrics: ArcRpcMetrics) -> Self {
+        Self::new_with_registry_and_metrics(metrics, Arc::new(ServiceRegistry::new_peer_rpc()))
+    }
+
+    pub(crate) fn new_with_registry_and_metrics(
+        metrics: ArcRpcMetrics,
+        registry: Arc<ServiceRegistry>,
+    ) -> Self {
         Self {
             rpc_client: Client::new_with_metrics(metrics.clone()),
-            rpc_server: Server::new_with_registry_and_metrics(
-                Arc::new(ServiceRegistry::new()),
-                metrics,
-            ),
+            rpc_server: Server::new_with_registry_and_metrics(registry, metrics),
 
             rx_timeout: None,
             error: Arc::new(Mutex::new(None)),

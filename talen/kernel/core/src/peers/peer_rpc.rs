@@ -16,6 +16,12 @@ pub trait PeerRpcManagerTransport: Send + Sync + 'static {
     fn my_peer_id(&self) -> PeerId;
     async fn send(&self, msg: ZCPacket, dst_peer_id: PeerId) -> anyhow::Result<()>;
     async fn recv(&self) -> anyhow::Result<ZCPacket>;
+
+    /// Whether packets to `dst_peer_id` would be network-key encrypted.
+    /// E2E negotiation requires this to be true (fail-closed).
+    async fn can_encrypt_to(&self, _dst_peer_id: PeerId) -> bool {
+        true
+    }
 }
 
 pub struct PeerRpcManager {
@@ -36,7 +42,7 @@ impl PeerRpcManager {
     pub fn new(tspt: impl PeerRpcManagerTransport) -> Self {
         Self {
             tspt: Arc::new(Box::new(tspt)),
-            bidirect_rpc: BidirectRpcManager::new(),
+            bidirect_rpc: BidirectRpcManager::new_peer_rpc(),
             tasks: Mutex::new(JoinSet::new()),
         }
     }
@@ -47,7 +53,7 @@ impl PeerRpcManager {
     {
         Self {
             tspt: Arc::new(Box::new(tspt)),
-            bidirect_rpc: BidirectRpcManager::new_with_stats_manager(stats_manager),
+            bidirect_rpc: BidirectRpcManager::new_peer_rpc_with_stats_manager(stats_manager),
             tasks: Mutex::new(JoinSet::new()),
         }
     }
@@ -55,7 +61,7 @@ impl PeerRpcManager {
     pub fn new_with_metrics(tspt: impl PeerRpcManagerTransport, metrics: ArcRpcMetrics) -> Self {
         Self {
             tspt: Arc::new(Box::new(tspt)),
-            bidirect_rpc: BidirectRpcManager::new_with_metrics(metrics),
+            bidirect_rpc: BidirectRpcManager::new_peer_rpc_with_metrics(metrics),
             tasks: Mutex::new(JoinSet::new()),
         }
     }
@@ -103,6 +109,10 @@ impl PeerRpcManager {
 
     pub fn my_peer_id(&self) -> PeerId {
         self.tspt.my_peer_id()
+    }
+
+    pub async fn can_encrypt_to(&self, dst_peer_id: PeerId) -> bool {
+        self.tspt.can_encrypt_to(dst_peer_id).await
     }
 }
 

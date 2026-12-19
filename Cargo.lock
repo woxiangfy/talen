@@ -5227,6 +5227,7 @@ dependencies = [
  "wildmatch",
  "x25519-dalek 3.0.0",
  "zerocopy 0.8.57",
+ "zeroize",
  "zstd",
 ]
 

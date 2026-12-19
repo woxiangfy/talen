@@ -97,6 +97,7 @@ windows = "0.62"
 windows-service = "0.8.1"
 windows-sys = "0.61"
 x25519-dalek = "3.0.0"
+zeroize = "1.9.0"
 zerocopy = "0.8.57"
 # Build-time only: proto's Windows build script unpacks the protoc archive, so
 # only the deflate decoder is needed (members pick their own back end).

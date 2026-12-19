@@ -11,6 +11,7 @@ use std::{
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use prost::Message as _;
 use quanta::Instant;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
@@ -78,10 +79,12 @@ use super::{
     },
     util::shrink_dashmap,
 };
+use crate::e2e::{E2ePeerAdvertisement, E2eSessionHost, E2eSessionManager, E2eSessionRpcHandler};
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
 use crate::proto::peer_rpc::{
-    ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, GetIpListResponse,
-    PeerInfoForGlobalMap, RouteForeignNetworkInfos, RouteForeignNetworkSummary,
+    E2eNegotiateRequest, E2eNegotiateResponse, E2eSessionRpc as _, E2eSessionRpcClientFactory,
+    E2eSessionRpcServer, ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey,
+    GetIpListResponse, PeerInfoForGlobalMap, RouteForeignNetworkInfos, RouteForeignNetworkSummary,
 };
 
 #[derive(Debug, Clone)]
@@ -158,7 +161,25 @@ impl PeerRpcManagerTransport for RpcTransport {
             .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
             // if dst is directly connected, it's must not public server
             .unwrap_or(!peers.has_peer(dst_peer_id));
-        if !is_dst_peer_public_server {
+        if is_dst_peer_public_server {
+            // E2E negotiation must never travel in plaintext: its proofs would
+            // otherwise expose an offline dictionary oracle for network_secret.
+            let mut requires_encryption = false;
+            msg.for_each_packet_mut(|packet| {
+                if let Ok(rpc) = crate::proto::common::RpcPacket::decode(packet.payload())
+                    && rpc
+                        .descriptor
+                        .as_ref()
+                        .is_some_and(|desc| desc.service_name == "E2eSessionRpc")
+                {
+                    requires_encryption = true;
+                }
+            });
+            anyhow::ensure!(
+                !requires_encryption,
+                "refusing to send E2eSessionRpc without an encrypted peer channel"
+            );
+        } else {
             msg.try_for_each_packet_mut(|packet| self.encryptor.encrypt(packet))
                 .with_context(|| "encrypt failed")?;
         }
@@ -167,12 +188,106 @@ impl PeerRpcManagerTransport for RpcTransport {
         Ok(())
     }
 
+    async fn can_encrypt_to(&self, dst_peer_id: PeerId) -> bool {
+        let Some(peers) = self.peers.upgrade() else {
+            return false;
+        };
+        let route_info = peers.get_route_peer_info(dst_peer_id).await;
+        let is_dst_peer_public_server = route_info
+            .as_ref()
+            .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
+            .unwrap_or(!peers.has_peer(dst_peer_id));
+        !is_dst_peer_public_server
+    }
+
     async fn recv(&self) -> anyhow::Result<ZCPacket> {
         if let Some(o) = self.packet_recv.lock().await.recv().await {
             Ok(o)
         } else {
             Err(anyhow::anyhow!("rpc transport is closed"))
         }
+    }
+}
+
+struct PeerManagerE2eHost {
+    my_peer_id: PeerId,
+    context: ArcPeerContext,
+    peers: Weak<PeerMap>,
+    rpc_mgr: Weak<PeerRpcManager>,
+}
+
+#[async_trait::async_trait]
+impl E2eSessionHost for PeerManagerE2eHost {
+    fn my_peer_id(&self) -> PeerId {
+        self.my_peer_id
+    }
+
+    fn network_name(&self) -> String {
+        self.context.network_name()
+    }
+
+    fn network_secret(&self) -> Option<String> {
+        self.context.network_identity().network_secret
+    }
+
+    fn e2e_config(&self) -> crate::config::E2eConfig {
+        self.context.e2e_config()
+    }
+
+    async fn peer_advertisement(&self, peer_id: PeerId) -> E2ePeerAdvertisement {
+        let mut advertisement = E2ePeerAdvertisement::default();
+        let Some(peers) = self.peers.upgrade() else {
+            return advertisement;
+        };
+        if let Some(peer) = peers.get_peer_by_id(peer_id) {
+            let (supports, required) = peer.e2e_advertisement();
+            advertisement.remote_supports_e2e |= supports;
+            advertisement.remote_required |= required;
+        }
+        if let Some(route_info) = peers.get_route_peer_info(peer_id).await {
+            // A route exists, so an optimistic negotiation attempt is possible;
+            // legacy nodes simply reject the unknown service. Route flags are
+            // advisory only (never a security decision).
+            advertisement.remote_supports_e2e = true;
+            if route_info
+                .feature_flag
+                .is_some_and(|flags| flags.require_e2e)
+            {
+                advertisement.remote_required = true;
+            }
+        }
+        advertisement
+    }
+
+    async fn can_encrypt_to(&self, peer_id: PeerId) -> bool {
+        match self.rpc_mgr.upgrade() {
+            Some(rpc_mgr) => rpc_mgr.can_encrypt_to(peer_id).await,
+            None => false,
+        }
+    }
+
+    async fn negotiate_rpc(
+        &self,
+        peer_id: PeerId,
+        request: E2eNegotiateRequest,
+    ) -> Result<E2eNegotiateResponse, String> {
+        let rpc_mgr = self
+            .rpc_mgr
+            .upgrade()
+            .ok_or_else(|| "peer rpc manager is gone".to_owned())?;
+        if !rpc_mgr.can_encrypt_to(peer_id).await {
+            return Err("peer rpc channel is not encryptable".to_owned());
+        }
+        let stub = rpc_mgr
+            .rpc_client()
+            .scoped_client::<E2eSessionRpcClientFactory<
+                crate::proto::rpc_types::controller::BaseController,
+            >>(self.my_peer_id, peer_id, self.network_name());
+        let mut controller = crate::proto::rpc_types::controller::BaseController::default();
+        controller.timeout_ms = 3_000;
+        stub.negotiate(controller, request)
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -492,7 +607,26 @@ impl PeerPacketFilter for PeerRpcPacketProcessor {
             || hdr.packet_type == PacketType::RpcReq as u8
             || hdr.packet_type == PacketType::RpcResp as u8
         {
-            self.peer_rpc_tspt_sender.send(packet).unwrap();
+            // Every peer RPC service benefits from source validation: the
+            // outer peer-manager header must agree with RpcPacket.from_peer.
+            let Ok(rpc) = crate::proto::common::RpcPacket::decode(packet.payload()) else {
+                tracing::warn!(
+                    from_peer_id = hdr.from_peer_id.get(),
+                    "dropping malformed peer rpc packet"
+                );
+                return PeerPacketFilterResult::Consumed;
+            };
+            if rpc.from_peer != hdr.from_peer_id.get() {
+                tracing::warn!(
+                    header_from = hdr.from_peer_id.get(),
+                    rpc_from = rpc.from_peer,
+                    "dropping peer rpc packet with mismatched source peer"
+                );
+                return PeerPacketFilterResult::Consumed;
+            }
+            if self.peer_rpc_tspt_sender.send(packet).is_err() {
+                tracing::debug!("peer rpc transport receiver is gone");
+            }
             PeerPacketFilterResult::Consumed
         } else {
             PeerPacketFilterResult::Pass(packet)
@@ -773,6 +907,7 @@ pub struct PeerManagerCore {
     traffic_metrics: Arc<TrafficMetricRecorder>,
     network_name: String,
     counters: PeerManagerTrafficCounters,
+    e2e: Arc<E2eSessionManager>,
 }
 
 fn check_resolved_remote_addr_not_from_virtual_network(
@@ -946,6 +1081,14 @@ impl PeerManagerCore {
             stats_manager.clone(),
         ));
 
+        let e2e_host = Arc::new(PeerManagerE2eHost {
+            my_peer_id,
+            context: context.clone(),
+            peers: Arc::downgrade(&peers),
+            rpc_mgr: Arc::downgrade(&peer_rpc_mgr),
+        });
+        let e2e = Arc::new(E2eSessionManager::new(e2e_host));
+
         let route_algo_inst = RouteAlgoInst::new(
             route_algo,
             my_peer_id,
@@ -1110,7 +1253,12 @@ impl PeerManagerCore {
             traffic_metrics,
             network_name,
             counters: self_tx_counters,
+            e2e,
         }
+    }
+
+    pub(crate) fn e2e_session_manager(&self) -> Arc<E2eSessionManager> {
+        self.e2e.clone()
     }
 
     pub fn my_peer_id(&self) -> PeerId {
@@ -1833,6 +1981,69 @@ impl PeerManagerCore {
         self.tasks.lock().await.spawn(router.run());
     }
 
+    async fn start_e2e_tasks(&self) {
+        self.peer_rpc_mgr.rpc_server().registry().register(
+            E2eSessionRpcServer::new(E2eSessionRpcHandler::new(self.e2e.clone())),
+            &self.network_name,
+        );
+
+        let manager = self.e2e.clone();
+        if let Some(mut events) = self.context.subscribe_peer_events() {
+            self.tasks.lock().await.spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(super::context::PeerContextEvent::PeerAdded(peer_id)) => {
+                            manager.sync_peer(peer_id).await;
+                        }
+                        Ok(super::context::PeerContextEvent::PeerRemoved(peer_id)) => {
+                            manager.remove_peer(peer_id);
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "e2e peer event receiver lagged");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+
+        let manager = self.e2e.clone();
+        let context = self.context.clone();
+        let tasks = &self.tasks;
+        tasks.lock().await.spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut runtime_changes = context.subscribe_runtime_changes();
+            let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    changed = async {
+                        match runtime_changes.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if changed.is_err() {
+                            runtime_changes = None;
+                        } else if let Some(rx) = runtime_changes.as_mut() {
+                            rx.borrow_and_update();
+                        }
+                    }
+                }
+                if !running.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let manager = manager.clone();
+                    let running = running.clone();
+                    tokio::spawn(async move {
+                        manager.sync_all().await;
+                        running.store(false, std::sync::atomic::Ordering::Release);
+                    });
+                }
+            }
+        });
+    }
+
     pub(crate) async fn run(&self) -> Result<(), Error> {
         self.context.stats_manager().start_cleanup_task();
 
@@ -1846,6 +2057,7 @@ impl PeerManagerCore {
             self.peer_rpc_tspt.packet_sender(),
         )
         .await;
+        self.start_e2e_tasks().await;
         self.peer_rpc_mgr.run();
 
         self.start_peer_recv().await;

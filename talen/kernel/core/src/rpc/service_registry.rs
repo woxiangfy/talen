@@ -76,6 +76,23 @@ impl ServiceEntry {
 
 pub struct ServiceRegistry {
     table: DashMap<ServiceKey, ServiceEntry>,
+    /// Peer RPC registries only accept control-plane services so future
+    /// business services cannot bypass the E2E data-plane boundary.
+    control_only: bool,
+}
+
+/// Control-plane services allowed on the peer RPC registry.
+fn is_peer_rpc_control_service(service_name: &str) -> bool {
+    matches!(
+        service_name,
+        "DirectConnectorRpc"
+            | "PeerCenterRpc"
+            | "OspfRouteRpc"
+            | "PublicIpv6AddrRpc"
+            | "UdpHolePunchRpc"
+            | "TcpHolePunchRpc"
+            | "E2eSessionRpc"
+    )
 }
 
 impl Default for ServiceRegistry {
@@ -88,6 +105,16 @@ impl ServiceRegistry {
     pub fn new() -> Self {
         Self {
             table: DashMap::with_shard_amount(small_map_shard_amount()),
+            control_only: false,
+        }
+    }
+
+    /// Registry used by the peer RPC manager: rejects any service that is not
+    /// on the control-plane allowlist.
+    pub fn new_peer_rpc() -> Self {
+        Self {
+            table: DashMap::with_shard_amount(small_map_shard_amount()),
+            control_only: true,
         }
     }
 
@@ -101,6 +128,14 @@ impl ServiceRegistry {
 
     pub fn register<H: Handler<Controller = RpcController>>(&self, h: H, domain_name: &str) {
         let desc = h.service_descriptor();
+        if self.control_only && !is_peer_rpc_control_service(desc.name()) {
+            tracing::warn!(
+                service = desc.name(),
+                domain = domain_name,
+                "refusing non-control-plane service on peer RPC registry"
+            );
+            return;
+        }
         let key = ServiceKey {
             domain_name: domain_name.to_string(),
             service_name: desc.name().to_string(),

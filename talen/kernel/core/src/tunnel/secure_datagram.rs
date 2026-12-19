@@ -12,6 +12,7 @@ use hmac::{Hmac, Mac as _};
 use rand::Rng as _;
 use sha2::Sha256;
 use zerocopy::FromBytes;
+use zeroize::Zeroize as _;
 
 use crate::{
     packet::{PacketType, StandardAeadTail, ZCPacket},
@@ -266,6 +267,26 @@ impl SyncRxGrace {
     }
 }
 
+/// Construction-time switches so E2E data-plane sessions can opt out of the
+/// config-server failure/invalidation policy without changing other callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecureDatagramSessionOptions {
+    /// Count decrypt failures and auto-invalidate the session on sustained
+    /// failure bursts (configuration-server secure channel behavior).
+    pub track_decrypt_failures: bool,
+    /// Invalidate the session when encryption fails.
+    pub invalidate_on_encrypt_failure: bool,
+}
+
+impl Default for SecureDatagramSessionOptions {
+    fn default() -> Self {
+        Self {
+            track_decrypt_failures: true,
+            invalidate_on_encrypt_failure: true,
+        }
+    }
+}
+
 pub struct SecureDatagramSession {
     root_key: RwLock<[u8; 32]>,
     session_generation: AtomicU32,
@@ -285,12 +306,13 @@ pub struct SecureDatagramSession {
 
     invalidated: AtomicBool,
     decrypt_fail_state: Mutex<DecryptFailureState>,
+    options: SecureDatagramSessionOptions,
 }
 
 impl std::fmt::Debug for SecureDatagramSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecureDatagramSession")
-            .field("root_key", &self.root_key)
+            .field("root_key", &"<redacted>")
             .field("session_generation", &self.session_generation)
             .field("send_epoch", &self.send_epoch)
             .field("send_seq", &self.send_seq)
@@ -305,6 +327,7 @@ impl std::fmt::Debug for SecureDatagramSession {
             )
             .field("send_cipher_algorithm", &self.send_cipher_algorithm)
             .field("recv_cipher_algorithm", &self.recv_cipher_algorithm)
+            .field("options", &self.options)
             .finish()
     }
 }
@@ -322,6 +345,46 @@ impl SecureDatagramSession {
         initial_epoch: u32,
         send_cipher_algorithm: String,
         recv_cipher_algorithm: String,
+    ) -> Self {
+        Self::new_with_options(
+            root_key,
+            session_generation,
+            initial_epoch,
+            send_cipher_algorithm,
+            recv_cipher_algorithm,
+            SecureDatagramSessionOptions::default(),
+        )
+    }
+
+    /// E2E sessions never auto-invalidate on decrypt-failure bursts (that
+    /// would turn garbage packets into a session-kill lever); callers handle
+    /// failures as per-packet drops.
+    pub fn new_e2e(
+        root_key: [u8; 32],
+        session_generation: u32,
+        initial_epoch: u32,
+        algorithm: String,
+    ) -> Self {
+        Self::new_with_options(
+            root_key,
+            session_generation,
+            initial_epoch,
+            algorithm.clone(),
+            algorithm,
+            SecureDatagramSessionOptions {
+                track_decrypt_failures: false,
+                invalidate_on_encrypt_failure: false,
+            },
+        )
+    }
+
+    pub fn new_with_options(
+        root_key: [u8; 32],
+        session_generation: u32,
+        initial_epoch: u32,
+        send_cipher_algorithm: String,
+        recv_cipher_algorithm: String,
+        options: SecureDatagramSessionOptions,
     ) -> Self {
         let rx_slots = [
             [EpochRxSlot::default(), EpochRxSlot::default()],
@@ -347,6 +410,7 @@ impl SecureDatagramSession {
             recv_cipher_algorithm,
             invalidated: AtomicBool::new(false),
             decrypt_fail_state: Mutex::new(DecryptFailureState::default()),
+            options,
         }
     }
 
@@ -496,6 +560,10 @@ impl SecureDatagramSession {
             send_cipher: Some(create_encryptor(&self.send_cipher_algorithm, key_128, key)),
             recv_cipher: Some(create_encryptor(&self.recv_cipher_algorithm, key_128, key)),
         };
+        let mut key = key;
+        let mut key_128 = key_128;
+        key.zeroize();
+        key_128.zeroize();
         let ret = slot.get_encryptor(is_send);
 
         if !guard[dir_idx][0].valid || guard[dir_idx][0].epoch == epoch {
@@ -633,7 +701,10 @@ impl SecureDatagramSession {
         }
 
         if !rx[dir_idx][0].valid {
-            return true;
+            // Bound unauthenticated epochs even before the first accepted
+            // packet so random-epoch garbage cannot drive key derivation.
+            let baseline = self.send_epoch.load(Ordering::Relaxed);
+            return epoch <= baseline.saturating_add(Self::MAX_ACCEPTED_RX_EPOCH_AHEAD);
         }
 
         if rx[dir_idx][0].valid && epoch == rx[dir_idx][0].epoch {
@@ -759,8 +830,10 @@ impl SecureDatagramSession {
         let (epoch, _seq, nonce_bytes) = self.next_nonce(dir);
         let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), true);
         if let Err(e) = encryptor.encrypt_with_nonce(pkt, Some(nonce_bytes.as_slice())) {
-            tracing::warn!(?e, "secure datagram session encrypt failed, invalidating");
-            self.invalidate();
+            if self.options.invalidate_on_encrypt_failure {
+                tracing::warn!(?e, "secure datagram session encrypt failed, invalidating");
+                self.invalidate();
+            }
             return Err(e.into());
         }
         Ok(())
@@ -818,14 +891,16 @@ impl SecureDatagramSession {
             return Err(anyhow!("replay rejected"));
         }
 
-        let is_control = Self::is_control_packet(ciphertext_with_tail);
         let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), false);
         if let Err(e) = encryptor.decrypt(ciphertext_with_tail) {
-            if self.record_decrypt_failure(now_ms, is_control) {
-                self.invalidate();
-                tracing::warn!(
-                    "secure datagram session auto-invalidated after sustained decrypt failures"
-                );
+            if self.options.track_decrypt_failures {
+                let is_control = Self::is_control_packet(ciphertext_with_tail);
+                if self.record_decrypt_failure(now_ms, is_control) {
+                    self.invalidate();
+                    tracing::warn!(
+                        "secure datagram session auto-invalidated after sustained decrypt failures"
+                    );
+                }
             }
             return Err(e.into());
         }
@@ -833,9 +908,30 @@ impl SecureDatagramSession {
         if !self.commit_replay(epoch, seq, dir, now_ms) {
             return Err(anyhow!("replay rejected"));
         }
-        self.record_decrypt_success(now_ms);
+        if self.options.track_decrypt_failures {
+            self.record_decrypt_success(now_ms);
+        }
 
         Ok(())
+    }
+}
+
+impl Drop for SecureDatagramSession {
+    fn drop(&mut self) {
+        let mut root_key = match self.root_key.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        root_key.zeroize();
+        if let Ok(mut cache) = self.key_cache.lock() {
+            for dir in cache.iter_mut() {
+                for slot in dir.iter_mut() {
+                    slot.valid = false;
+                    slot.send_cipher = None;
+                    slot.recv_cipher = None;
+                }
+            }
+        }
     }
 }
 
