@@ -219,6 +219,10 @@ pub enum MetricName {
 
     /// Sends rejected because a peer connection's ordinary send queue was full
     PeerSendQueueFull,
+
+    /// Access-card authentications rejected by this node, labeled with the
+    /// rejection reason
+    PeerCardAuthReject,
 }
 
 impl fmt::Display for MetricName {
@@ -331,6 +335,8 @@ impl fmt::Display for MetricName {
             MetricName::TcpProxyConnect => write!(f, "tcp_proxy_connect"),
 
             MetricName::PeerSendQueueFull => write!(f, "peer_send_queue_full"),
+
+            MetricName::PeerCardAuthReject => write!(f, "peer_card_auth_reject"),
         }
     }
 }
@@ -368,6 +374,8 @@ pub enum LabelType {
     MappedDstIp(String),
     /// Stable VPN portal client name
     VpnPortalClient(String),
+    /// Access-card authentication rejection reason
+    RejectReason(&'static str),
 }
 
 impl fmt::Display for LabelType {
@@ -388,6 +396,7 @@ impl fmt::Display for LabelType {
             LabelType::DstIp(ip) => write!(f, "dst_ip={}", ip),
             LabelType::MappedDstIp(ip) => write!(f, "mapped_dst_ip={}", ip),
             LabelType::VpnPortalClient(client) => write!(f, "vpn_portal_client={}", client),
+            LabelType::RejectReason(reason) => write!(f, "reject_reason={}", reason),
         }
     }
 }
@@ -410,6 +419,7 @@ impl LabelType {
             LabelType::DstIp(_) => "dst_ip",
             LabelType::MappedDstIp(_) => "mapped_dst_ip",
             LabelType::VpnPortalClient(_) => "vpn_portal_client",
+            LabelType::RejectReason(_) => "reject_reason",
         }
     }
 
@@ -430,6 +440,7 @@ impl LabelType {
             LabelType::DstIp(ip) => ip.clone(),
             LabelType::MappedDstIp(ip) => ip.clone(),
             LabelType::VpnPortalClient(client) => client.clone(),
+            LabelType::RejectReason(reason) => reason.to_string(),
         }
     }
 }

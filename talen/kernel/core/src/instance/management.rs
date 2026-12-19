@@ -7,7 +7,9 @@ use crate::{
     connectivity::manual::ManualConnectorSnapshot,
     foundation::stats::MetricSnapshot,
     peers::{
-        access_card_manager::{AccessCardManager, IssuedCardView, OutboundCardView},
+        access_card_manager::{
+            AccessCardManager, CardManageError, IssuedCardView, OutboundCardView,
+        },
         conn::peer_conn::PeerConnId,
         credential_manager::{
             CredentialCreateOptions, CredentialInfo, CredentialUpsertOptions, GeneratedCredential,
@@ -254,7 +256,22 @@ where
         let manager = self.access_card_manager()?;
         let bindings = match manager.revoke_card(&card_id) {
             Ok(bindings) => bindings,
-            Err(_) => return Ok((false, 0)),
+            // Unknown / already-terminal cards are idempotent no-ops.
+            Err(
+                CardManageError::NotFound(_)
+                | CardManageError::NotActive(_)
+                | CardManageError::Expired(_),
+            ) => return Ok((false, 0)),
+            // Terminal state is effective in memory; still close the bound
+            // connections, but surface the persistence failure to the caller.
+            Err(CardManageError::Persist(_, bindings)) => {
+                let closed = self.peer_manager.close_peer_conns(bindings).await;
+                anyhow::bail!(
+                    "card revoked in memory but persisting the card store failed; \
+                     closed {closed} bound connections"
+                );
+            }
+            Err(error) => return Err(error.into()),
         };
         let closed = self.peer_manager.close_peer_conns(bindings).await;
         Ok((true, closed))
@@ -269,7 +286,19 @@ where
         let manager = self.access_card_manager()?;
         let bindings = match manager.update_card(&card_id, label, expires_at) {
             Ok(bindings) => bindings,
-            Err(_) => return Ok((false, 0)),
+            Err(
+                CardManageError::NotFound(_)
+                | CardManageError::NotActive(_)
+                | CardManageError::Expired(_),
+            ) => return Ok((false, 0)),
+            Err(CardManageError::Persist(_, bindings)) => {
+                let closed = self.peer_manager.close_peer_conns(bindings).await;
+                anyhow::bail!(
+                    "card updated in memory but persisting the card store failed; \
+                     closed {closed} bound connections"
+                );
+            }
+            Err(error) => return Err(error.into()),
         };
         let closed = self.peer_manager.close_peer_conns(bindings).await;
         Ok((true, closed))
@@ -297,13 +326,9 @@ where
         issuer_id: uuid::Uuid,
         card_id: uuid::Uuid,
     ) -> anyhow::Result<bool> {
-        match self
-            .access_card_manager()?
+        self.access_card_manager()?
             .remove_outbound_card(issuer_id, card_id)
-        {
-            Ok(()) => Ok(true),
-            Err(_) => Ok(false),
-        }
+            .map_err(anyhow::Error::msg)
     }
 
     #[cfg(feature = "web-client")]

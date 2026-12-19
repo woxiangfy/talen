@@ -82,11 +82,13 @@ v1 使用对称卡密 + 挑战应答：
 ### 3.3 卡 token 格式
 
 ```text
-talen-card-v1.<issuer_id>.<card_id>.<base64url(secret)>
+talen-card-v1.<issuer_id>.<card_id>.<base64url(secret)>                        # 永不过期
+talen-card-v1.<issuer_id>.<card_id>.<expires_at>.<base64url(secret)>          # 带有效期提示
 ```
 
-- 固定 4 段、`.` 分隔；`issuer_id` / `card_id` 为小写带连字符 UUID 文本（`issuer_id` 解码后必须为 16 字节）；`secret` 为无填充 Base64URL，解码后必须恰好 32 字节。
+- 固定前缀 + 3 段（不带有效期）或 4 段（`expires_at` 为十进制 UTC Unix 秒）；`issuer_id` / `card_id` 为小写带连字符 UUID 文本（`issuer_id` 解码后必须为 16 字节）；`secret` 为无填充 Base64URL，解码后必须恰好 32 字节。
 - 解析器严格校验段数、长度、字符集和尾部多余内容；任何不合法输入整体拒绝，不做宽松截断。
+- token 中的 `expires_at` 是**提示信息**，随签发时的 `expires_at` 一并写入，供持卡节点选卡排序与展示；有效期仍由发卡节点在验卡时权威校验，签发后修改有效期不会同步到已发出的 token。
 - token 只用于导入/发放；校验仍以发卡节点本地卡库为准（`card_id` 是否属于本节点签发、状态和有效期）。
 - token 中的 `secret` 属于敏感信息：不出现在日志、列表接口和配置导出中；issue 响应只在签发时返回一次 token，丢失只能重新签发新卡并撤销旧卡。
 
@@ -185,7 +187,7 @@ C: require_card = true              # 接受 B 时要求 B 出示 C 卡
 - **不向旧节点发送卡认证报文**：只有对端声明 `access-card-v1` 才发送 `CardAuthChallenge` / `CardAuthResponse` / `CardAuthResult`。
 - 卡认证报文使用 peer manager header 的新 `PacketType`（`talen/kernel/core/src/packet/mod.rs`，取值必须 < 64，如 22/23/24），payload 为 protobuf：
   - `CardAuthChallenge { bytes issuer_id = 1; bytes challenge = 2; }`（`issuer_id` 16 字节，`challenge` 32 字节）
-  - `CardAuthResponse { bytes card_id = 1; bytes proof = 2; }`（16 / 32 字节；`card_id` 为空表示本端无匹配出站卡）
+  - `CardAuthResponse { bytes card_id = 1; bytes proof = 2; bytes challenge_echo = 3; }`（16 / 32 字节；`card_id` 为空表示本端无匹配出站卡；`challenge_echo` 回显所应答的 challenge，验卡方据此丢弃迟到/陈旧响应而不消耗尝试次数，空回显按旧版本行为严格处理）
   - `CardAuthResult { bool ok = 1; string reason = 2; bool retryable = 3; }`
 - 输入限制：`issuer_id` / `card_id` / `proof` / `challenge` 长度严格校验，超限或畸形立即关闭连接；卡认证阶段只处理上述三种 `PacketType`。
 
@@ -204,7 +206,7 @@ C: require_card = true              # 接受 B 时要求 B 出示 C 卡
 3. 验卡方校验（见 5.4）后发送 `CardAuthResult { ok, reason, retryable }`。校验项：`card_id` 存在且由本节点签发、`state == active`、`now < expires_at`（若有）、challenge 属于本连接且未使用未超 TTL、proof 恒定时间比较通过。
    - 失败且 `retryable=true`（如 `card_revoked` / `card_expired` / `card_unknown` / `invalid_proof`，且本方向未达尝试上限）：发送 Result 后生成全新 challenge 下发，旧 challenge 立即作废。
    - 失败且 `retryable=false` 或达上限（建议 3 次）：发送最终 Result 并关闭连接。
-4. 持卡方收到 `retryable=true` 的失败后不结束流程，等待新 challenge；对同一 `issuer_id` 记录已尝试的 `card_id`，选下一张未尝试的卡；无卡可试时回空响应，验卡方最终失败。
+4. 持卡方收到 `retryable=true` 的失败后不结束流程，等待新 challenge；失败原因为 `timeout`（响应丢失/迟到，卡本身未被拒绝）时**继续使用同一张卡**应答，其他原因（`invalid_proof` / `card_revoked` / `card_expired` / `card_unknown` 等）对同一 `issuer_id` 记录已尝试的 `card_id`，选下一张未尝试的卡；无卡可试时回空响应，验卡方最终失败。
 5. 双方可同时发起 challenge（`local_challenges && remote_challenges`）：发送与接收必须采用全双工状态机（单循环 `select` / 超时包装，按 `PacketType` 分发），不能写成"先等对方响应、再处理对方 challenge"的串行逻辑，避免双方同时等待导致超时死锁。
 6. 成功条件：本端发起的每个 challenge 均收到 `ok=true`，且（若 `remote_challenges` 为 true）本端响应的对端 challenge 已发出 Response 并收到 `ok=true`；任一步失败/超时立即关闭连接、不注册 `PeerMap`。
 7. 超时与上限：单次 challenge TTL 5 秒；卡认证阶段整体超时 10 秒（含重试）；每方向最多 3 次。超时以本地常量为准，不信任报文携带的超时值（因此 `CardAuthChallenge` 不设 `timeout_ms` 字段）。
@@ -282,7 +284,7 @@ proof = HMAC-SHA256(card_secret, context)
 - `revoke_card(card_id)`：active 卡标记 `revoked` 并触发 6.3 断线流程；对不存在/非 active 卡返回明确结果（幂等）。
 - `update_card(card_id, label?, expires_at?)`：仅 active 且未到期时允许修改；`expires_at` 改到 `<= now` 视为立即到期（进入 `expired` 终态并断线）。
 - `list_outbound_cards()`：返回 `issuer_id`、`card_id`、`label`、`issuer_expires_at` 提示、`imported_at`；不返回 secret。
-- `import_outbound_card(token, label?)`：严格解析并校验/持久化；同一 `(issuer_id, card_id)` 重复导入且 secret 相同视为幂等，secret 不同拒绝，不静默覆盖；拒绝导入本节点自己签发的 issuer_id（可提示这是本机发出的卡）。
+- `import_outbound_card(token, label?)`：严格解析并校验/持久化（token 中的有效期提示写入 `issuer_expires_at`）；同一 `(issuer_id, card_id)` 重复导入且 secret 相同视为幂等，secret 不同拒绝，不静默覆盖；拒绝导入本节点自己签发的 issuer_id（可提示这是本机发出的卡）。
 - `remove_outbound_card(issuer_id, card_id)`：仅影响未来握手选卡；已建立连接不因本地删除出站卡而断开（由发卡方撤销/过期或对端关闭决定）。
 - 所有变更运行时立即生效并持久化，无需重启，无需改 `network_secret`。
 
@@ -322,6 +324,7 @@ card_store_file = "access-cards.json"  # 相对路径按实例配置文件目录
 
 - 不在主 TOML 中放置出站卡 token；出站卡通过管理 API / CLI 导入并存入 `card_store_file`，或由运维预置卡库文件。
 - 日志只记录 `card_id`、`issuer_id`、拒绝原因与掩码信息，不记录 `secret` / `proof` / 完整 token；配置导出与快照不包含卡库内容。
+- 可观测性：本节点每次发出或本地判定卡认证拒绝时递增 Prometheus 计数器 `peer_card_auth_reject{network_name, reject_reason}`（`MetricName::PeerCardAuthReject`），reason 与回传对端的失败原因码一致（`invalid_proof` / `card_revoked` / `card_expired` / `no_card` / `timeout` / `unsupported_peer` / `malformed` 等），经既有 `GetPrometheusStats` RPC 拉取；按 reason 分组可区分爆破尝试、过期/撤销后旧设备重连与漏发卡等运维场景。
 
 ## 8. 实现落点与实施拆分
 

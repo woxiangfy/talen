@@ -282,9 +282,10 @@ impl RelayPeerMap {
         // Do not establish another session or encrypt them at this hop. Packets
         // already encrypted end-to-end (e.g. legacy RPC fallback) pass through
         // unchanged as well.
-        if msg.peer_manager_header().is_some_and(|hdr| {
-            hdr.from_peer_id.get() != self.my_peer_id || hdr.is_encrypted()
-        }) {
+        if msg
+            .peer_manager_header()
+            .is_some_and(|hdr| hdr.from_peer_id.get() != self.my_peer_id || hdr.is_encrypted())
+        {
             return self.send_via_next_hop(msg, dst_peer_id, policy).await;
         }
 
@@ -385,8 +386,7 @@ impl RelayPeerMap {
         if let Some(session) = self.peer_session_store.get(&key) {
             return Ok(session);
         }
-        if self.peer_secure_capability(dst_peer_id).await == RelayPeerSecureCapability::Legacy
-        {
+        if self.peer_secure_capability(dst_peer_id).await == RelayPeerSecureCapability::Legacy {
             return Err(Error::RouteError(Some(format!(
                 "peer {dst_peer_id:?} does not support secure mode; relay noise handshake skipped"
             ))));
@@ -647,9 +647,7 @@ impl RelayPeerMap {
                 "secure mode disabled locally, rejecting relay handshake".to_string(),
             )));
         }
-        if self.peer_secure_capability(remote_peer_id).await
-            == RelayPeerSecureCapability::Legacy
-        {
+        if self.peer_secure_capability(remote_peer_id).await == RelayPeerSecureCapability::Legacy {
             tracing::debug!(
                 ?remote_peer_id,
                 "relay handshake initiator does not advertise secure mode, rejecting"
@@ -1411,12 +1409,7 @@ mod tests {
         let (context, _) = relay_test_context(2);
         let transport = Arc::new(TestRelayTransport::new(vec![7; 32]));
         transport.set_capability(Some(false));
-        let relay = RelayPeerMap::new(
-            transport,
-            context,
-            2,
-            Arc::new(PeerSessionStore::new()),
-        );
+        let relay = RelayPeerMap::new(transport, context, 2, Arc::new(PeerSessionStore::new()));
         let mut packet = ZCPacket::new_with_payload(b"handshake");
         packet.fill_peer_manager_hdr(1, 2, PacketType::RelayHandshake as u8);
         let err = relay

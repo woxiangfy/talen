@@ -512,13 +512,12 @@ mod tests {
     }
 
     fn secure_test_context() -> Arc<NoopPeerContext> {
-        let secure_mode = crate::config::normalize_secure_mode_config(
-            crate::proto::common::SecureModeConfig {
+        let secure_mode =
+            crate::config::normalize_secure_mode_config(crate::proto::common::SecureModeConfig {
                 enabled: true,
                 ..Default::default()
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         Arc::new(
             NoopPeerContext::new(crate::peers::context::NetworkIdentity::new(
                 "net".to_owned(),
@@ -554,12 +553,8 @@ mod tests {
             legacy_client_tunnel,
             legacy_sessions.clone(),
         );
-        let mut legacy_server = PeerConn::new(
-            2,
-            legacy_context,
-            legacy_server_tunnel,
-            legacy_sessions,
-        );
+        let mut legacy_server =
+            PeerConn::new(2, legacy_context, legacy_server_tunnel, legacy_sessions);
         let (client_ret, server_ret) = tokio::join!(
             legacy_client.do_handshake_as_client(),
             legacy_server.do_handshake_as_server_ext(|_, _| Ok(()))
@@ -583,12 +578,7 @@ mod tests {
             noise_client_tunnel,
             noise_sessions.clone(),
         );
-        let mut noise_server = PeerConn::new(
-            2,
-            noise_context,
-            noise_server_tunnel,
-            noise_sessions,
-        );
+        let mut noise_server = PeerConn::new(2, noise_context, noise_server_tunnel, noise_sessions);
         let (client_ret, server_ret) = tokio::join!(
             noise_client.do_handshake_as_client(),
             noise_server.do_handshake_as_server_ext(|_, _| Ok(()))

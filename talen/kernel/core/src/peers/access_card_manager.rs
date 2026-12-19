@@ -33,6 +33,8 @@ pub const CARD_AUTH_MAX_ATTEMPTS: usize = 3;
 pub const CARD_CHALLENGE_TTL_SECS: u64 = 5;
 /// Overall card-auth phase budget, including retries.
 pub const CARD_AUTH_TOTAL_TIMEOUT_SECS: u64 = 10;
+/// `last_used_at` is flushed lazily by the GC sweep at this interval.
+const LAST_USED_PERSIST_INTERVAL_SECS: i64 = 60;
 
 pub const REASON_NO_CARD: &str = "no_card";
 pub const REASON_CARD_UNKNOWN: &str = "card_unknown";
@@ -151,12 +153,51 @@ pub enum CardVerifyError {
     StoreUnavailable,
 }
 
+/// Management-operation errors, letting callers tell idempotent no-ops
+/// (unknown or already-terminal card) apart from real failures. `Persist`
+/// carries the connection bindings that must be closed anyway: terminal
+/// state is effective in memory even when the write failed (fail-closed).
+#[derive(thiserror::Error, Debug)]
+pub enum CardManageError {
+    #[error("card {0} does not exist")]
+    NotFound(Uuid),
+    #[error("card {0} is not active")]
+    NotActive(Uuid),
+    #[error("card {0} has expired")]
+    Expired(Uuid),
+    #[error("access card store is unavailable")]
+    StoreUnavailable,
+    #[error("failed to persist access card: {0}")]
+    Persist(String, Vec<(PeerId, PeerConnId)>),
+}
+
 struct CardStoreState {
     issuer_id: Uuid,
     issued: HashMap<Uuid, IssuedCard>,
     outbound: HashMap<(Uuid, Uuid), OutboundCard>,
     /// card_id -> live connections verified against that card.
     bindings: HashMap<Uuid, HashSet<(PeerId, PeerConnId)>>,
+    /// Unpersisted changes exist (lazy `last_used_at` updates or a failed
+    /// terminal-state write that must be retried).
+    dirty: bool,
+    /// Last persist failed and should be retried on the next GC sweep instead
+    /// of waiting for the lazy flush interval.
+    persist_failed: bool,
+    last_persisted_at: i64,
+}
+
+impl CardStoreState {
+    fn empty(issuer_id: Uuid, now: i64) -> Self {
+        Self {
+            issuer_id,
+            issued: HashMap::new(),
+            outbound: HashMap::new(),
+            bindings: HashMap::new(),
+            dirty: false,
+            persist_failed: false,
+            last_persisted_at: now,
+        }
+    }
 }
 
 pub struct AccessCardManager {
@@ -222,44 +263,68 @@ fn verify_card_proof_constant_time(
     mac.verify_slice(proof).is_ok()
 }
 
-/// Encodes `talen-card-v1.<issuer_id>.<card_id>.<base64url(secret)>` with
-/// lowercase hyphenated UUIDs.
-pub fn encode_card_token(issuer_id: Uuid, card_id: Uuid, secret: &[u8; SECRET_LEN]) -> String {
+/// Encodes `talen-card-v1.<issuer_id>.<card_id>[.<expires_at>].<base64url(secret)>`
+/// with lowercase hyphenated UUIDs. The optional decimal Unix-seconds expiry
+/// segment is a display/ordering hint for the holder; the issuer remains the
+/// expiry authority. Omitted for non-expiring cards (legacy 3-segment format).
+pub fn encode_card_token(
+    issuer_id: Uuid,
+    card_id: Uuid,
+    secret: &[u8; SECRET_LEN],
+    expires_at: Option<i64>,
+) -> String {
+    let expiry = expires_at
+        .map(|secs| format!(".{secs}"))
+        .unwrap_or_default();
     format!(
-        "{CARD_TOKEN_PREFIX}.{}.{}.{}",
+        "{CARD_TOKEN_PREFIX}.{}.{}{expiry}.{}",
         issuer_id.hyphenated(),
         card_id.hyphenated(),
         encode_secret(secret),
     )
 }
 
-/// Strict token parser: exactly four dot-separated segments, lowercase hyphen
+/// Strict token parser: exactly three dot-separated segments (legacy, no
+/// expiry) or four (issuer, card, decimal expiry, secret), lowercase hyphen
 /// UUIDs, 32-byte secret. Any malformed input is rejected in full.
-pub fn parse_card_token(token: &str) -> Result<(Uuid, Uuid, [u8; SECRET_LEN]), String> {
+pub fn parse_card_token(
+    token: &str,
+) -> Result<(Uuid, Uuid, [u8; SECRET_LEN], Option<i64>), String> {
     let token = token.trim();
     let rest = token
         .strip_prefix(&format!("{CARD_TOKEN_PREFIX}."))
         .ok_or_else(|| format!("token must start with {CARD_TOKEN_PREFIX}."))?;
     let segments: Vec<&str> = rest.split('.').collect();
-    if segments.len() != 3 {
+    if segments.len() != 3 && segments.len() != 4 {
         return Err(format!(
-            "token must have exactly 3 segments after {CARD_TOKEN_PREFIX}., got {}",
+            "token must have exactly 3 or 4 segments after {CARD_TOKEN_PREFIX}., got {}",
             segments.len()
         ));
     }
-    let issuer_id = Uuid::parse_str(segments[0])
-        .map_err(|_| "issuer_id must be a hyphenated UUID")?;
+    let issuer_id =
+        Uuid::parse_str(segments[0]).map_err(|_| "issuer_id must be a hyphenated UUID")?;
     if segments[0] != issuer_id.hyphenated().to_string() {
         return Err("issuer_id must be lowercase hyphenated".to_owned());
     }
-    let card_id =
-        Uuid::parse_str(segments[1]).map_err(|_| "card_id must be a hyphenated UUID")?;
+    let card_id = Uuid::parse_str(segments[1]).map_err(|_| "card_id must be a hyphenated UUID")?;
     if segments[1] != card_id.hyphenated().to_string() {
         return Err("card_id must be lowercase hyphenated".to_owned());
     }
-    let secret = decode_secret(segments[2])
+    let expires_at = match segments.len() {
+        3 => None,
+        _ => {
+            if segments[2].is_empty() || !segments[2].bytes().all(|b| b.is_ascii_digit()) {
+                return Err("expires_at must be decimal Unix seconds".to_owned());
+            }
+            let secs: i64 = segments[2]
+                .parse()
+                .map_err(|_| "expires_at is out of range".to_owned())?;
+            Some(secs)
+        }
+    };
+    let secret = decode_secret(segments[segments.len() - 1])
         .map_err(|_| "secret must be unpadded base64url of 32 bytes")?;
-    Ok((issuer_id, card_id, secret))
+    Ok((issuer_id, card_id, secret, expires_at))
 }
 
 impl AccessCardManager {
@@ -273,12 +338,7 @@ impl AccessCardManager {
             Err(error) => {
                 tracing::error!(?error, "access card storage is unavailable");
                 (
-                    CardStoreState {
-                        issuer_id: Uuid::nil(),
-                        issued: HashMap::new(),
-                        outbound: HashMap::new(),
-                        bindings: HashMap::new(),
-                    },
+                    CardStoreState::empty(Uuid::nil(), current_unix_timestamp()),
                     Some(error.to_string()),
                 )
             }
@@ -291,17 +351,13 @@ impl AccessCardManager {
     }
 
     fn load_state(storage: &Arc<dyn AccessCardStorage>) -> anyhow::Result<CardStoreState> {
+        let now = current_unix_timestamp();
         match storage.load()? {
             None => {
-                let issuer_id = Uuid::new_v4();
-                let state = CardStoreState {
-                    issuer_id,
-                    issued: HashMap::new(),
-                    outbound: HashMap::new(),
-                    bindings: HashMap::new(),
-                };
+                let mut state = CardStoreState::empty(Uuid::new_v4(), now);
                 let file = Self::state_to_file(&state);
                 storage.store(&serde_json::to_string(&file)?)?;
+                state.last_persisted_at = now;
                 Ok(state)
             }
             Some(serialized) => {
@@ -315,7 +371,7 @@ impl AccessCardManager {
                 for card in &file.outbound_cards {
                     decode_secret(&card.secret)?;
                 }
-                Ok(CardStoreState {
+                let mut state = CardStoreState {
                     issuer_id: file.issuer_id,
                     issued: file
                         .issued_cards
@@ -328,7 +384,27 @@ impl AccessCardManager {
                         .map(|card| ((card.issuer_id, card.card_id), card))
                         .collect(),
                     bindings: HashMap::new(),
-                })
+                    dirty: false,
+                    persist_failed: false,
+                    last_persisted_at: now,
+                };
+                // Fixate cards that expired while the node was down. Even if
+                // the write fails the in-memory terminal state stays effective
+                // and the GC sweep retries persistence.
+                let mut fixated = false;
+                for card in state.issued.values_mut() {
+                    if card.state == CardState::Active
+                        && card.expires_at.is_some_and(|expiry| now >= expiry)
+                    {
+                        card.state = CardState::Expired;
+                        card.expired_at.get_or_insert(now);
+                        fixated = true;
+                    }
+                }
+                if fixated {
+                    Self::persist_locked(&mut state, storage);
+                }
+                Ok(state)
             }
         }
     }
@@ -350,15 +426,35 @@ impl AccessCardManager {
         }
     }
 
-    fn persist_locked(state: &CardStoreState, storage: &Arc<dyn AccessCardStorage>) {
-        // Failure keeps the in-memory terminal state effective; a later change
-        // retries the disk write.
-        if let Err(error) = serde_json::to_string(&Self::state_to_file(state))
+    /// Persists the current state and tracks whether the write succeeded.
+    /// Explicit mutations use this to roll back on failure; terminal state
+    /// transitions ignore the error so memory stays fail-closed while the GC
+    /// sweep keeps retrying the write.
+    fn try_persist_locked(
+        state: &mut CardStoreState,
+        storage: &Arc<dyn AccessCardStorage>,
+    ) -> Result<(), String> {
+        let result = serde_json::to_string(&Self::state_to_file(state))
             .map_err(anyhow::Error::from)
-            .and_then(|serialized| storage.store(&serialized))
-        {
-            tracing::error!(?error, "failed to persist access card store");
+            .and_then(|serialized| storage.store(&serialized));
+        match result {
+            Ok(()) => {
+                state.dirty = false;
+                state.persist_failed = false;
+                state.last_persisted_at = current_unix_timestamp();
+                Ok(())
+            }
+            Err(error) => {
+                state.dirty = true;
+                state.persist_failed = true;
+                tracing::error!(?error, "failed to persist access card store");
+                Err(error.to_string())
+            }
         }
+    }
+
+    fn persist_locked(state: &mut CardStoreState, storage: &Arc<dyn AccessCardStorage>) {
+        let _ = Self::try_persist_locked(state, storage);
     }
 
     fn ensure_storage_available(&self) -> Result<(), CardVerifyError> {
@@ -398,30 +494,30 @@ impl AccessCardManager {
         rand::rng().fill_bytes(&mut secret);
         let card_id = Uuid::new_v4();
         let now = current_unix_timestamp();
-        let issuer_id;
-        {
-            let mut state = self.state.lock().unwrap();
-            issuer_id = state.issuer_id;
-            state.issued.insert(
+        let mut state = self.state.lock().unwrap();
+        let issuer_id = state.issuer_id;
+        state.issued.insert(
+            card_id,
+            IssuedCard {
                 card_id,
-                IssuedCard {
-                    card_id,
-                    label: label.trim().to_owned(),
-                    secret: encode_secret(&secret),
-                    expires_at,
-                    state: CardState::Active,
-                    created_at: now,
-                    revoked_at: None,
-                    expired_at: None,
-                    last_used_at: None,
-                },
-            );
-            Self::persist_locked(&state, &self.storage);
+                label: label.trim().to_owned(),
+                secret: encode_secret(&secret),
+                expires_at,
+                state: CardState::Active,
+                created_at: now,
+                revoked_at: None,
+                expired_at: None,
+                last_used_at: None,
+            },
+        );
+        if let Err(error) = Self::try_persist_locked(&mut state, &self.storage) {
+            state.issued.remove(&card_id);
+            return Err(format!("failed to persist access card: {error}"));
         }
         Ok(IssuedCardToken {
             issuer_id,
             card_id,
-            token: encode_card_token(issuer_id, card_id, &secret),
+            token: encode_card_token(issuer_id, card_id, &secret, expires_at),
         })
     }
 
@@ -462,23 +558,37 @@ impl AccessCardManager {
 
     /// Marks an active card revoked and returns the bound connections the
     /// caller must close outside the manager lock.
-    pub fn revoke_card(&self, card_id: &Uuid) -> Result<Vec<(PeerId, PeerConnId)>, String> {
-        self.ensure_storage_available().map_err(|e| e.to_string())?;
+    pub fn revoke_card(
+        &self,
+        card_id: &Uuid,
+    ) -> Result<Vec<(PeerId, PeerConnId)>, CardManageError> {
+        self.ensure_storage_available()
+            .map_err(|_| CardManageError::StoreUnavailable)?;
+        let now = current_unix_timestamp();
         let mut state = self.state.lock().unwrap();
-        let Some(card) = state.issued.get_mut(card_id) else {
-            return Err(format!("card {card_id} does not exist"));
-        };
-        if card.state != CardState::Active {
-            return Err(format!("card {card_id} is already in terminal state"));
+        {
+            let Some(card) = state.issued.get_mut(card_id) else {
+                return Err(CardManageError::NotFound(*card_id));
+            };
+            if card.state != CardState::Active {
+                return Err(CardManageError::NotActive(*card_id));
+            }
+            if card.expires_at.is_some_and(|expiry| now >= expiry) {
+                card.state = CardState::Expired;
+                card.expired_at.get_or_insert(now);
+            } else {
+                card.state = CardState::Revoked;
+                card.revoked_at = Some(now);
+            }
         }
-        card.state = CardState::Revoked;
-        card.revoked_at = Some(current_unix_timestamp());
-        Self::persist_locked(&state, &self.storage);
         let bindings = state
             .bindings
             .remove(card_id)
             .map(|set| set.into_iter().collect())
             .unwrap_or_default();
+        if let Err(error) = Self::try_persist_locked(&mut state, &self.storage) {
+            return Err(CardManageError::Persist(error, bindings));
+        }
         Ok(bindings)
     }
 
@@ -490,36 +600,61 @@ impl AccessCardManager {
         card_id: &Uuid,
         label: Option<String>,
         expires_at: Option<i64>,
-    ) -> Result<Vec<(PeerId, PeerConnId)>, String> {
-        self.ensure_storage_available().map_err(|e| e.to_string())?;
+    ) -> Result<Vec<(PeerId, PeerConnId)>, CardManageError> {
+        self.ensure_storage_available()
+            .map_err(|_| CardManageError::StoreUnavailable)?;
         let now = current_unix_timestamp();
         let mut state = self.state.lock().unwrap();
-        let Some(card) = state.issued.get_mut(card_id) else {
-            return Err(format!("card {card_id} does not exist"));
+        let previous = {
+            let Some(card) = state.issued.get(card_id) else {
+                return Err(CardManageError::NotFound(*card_id));
+            };
+            if card.state != CardState::Active {
+                return Err(CardManageError::NotActive(*card_id));
+            }
+            card.clone()
         };
-        if card.state != CardState::Active {
-            return Err(format!("card {card_id} is not active"));
+        // An active card whose expiry has already passed is effectively in the
+        // terminal expired state; editing it must not extend its life.
+        if previous.expires_at.is_some_and(|expiry| now >= expiry) {
+            if let Some(card) = state.issued.get_mut(card_id) {
+                card.state = CardState::Expired;
+                card.expired_at.get_or_insert(now);
+            }
+            Self::persist_locked(&mut state, &self.storage);
+            return Err(CardManageError::Expired(*card_id));
         }
-        if let Some(expiry) = expires_at {
-            if expiry <= now {
-                // Explicit immediate expiry: terminal state, close bindings.
+        if let Some(expiry) = expires_at
+            && expiry <= now
+        {
+            // Explicit immediate expiry: terminal state, close bindings.
+            if let Some(card) = state.issued.get_mut(card_id) {
                 card.state = CardState::Expired;
                 card.expired_at = Some(now);
                 card.expires_at = Some(expiry);
-                Self::persist_locked(&state, &self.storage);
-                let bindings = state
-                    .bindings
-                    .remove(card_id)
-                    .map(|set| set.into_iter().collect())
-                    .unwrap_or_default();
-                return Ok(bindings);
             }
-            card.expires_at = Some(expiry);
+            let bindings = state
+                .bindings
+                .remove(card_id)
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default();
+            if let Err(error) = Self::try_persist_locked(&mut state, &self.storage) {
+                return Err(CardManageError::Persist(error, bindings));
+            }
+            return Ok(bindings);
         }
-        if let Some(label) = label {
-            card.label = label.trim().to_owned();
+        if let Some(card) = state.issued.get_mut(card_id) {
+            if let Some(expiry) = expires_at {
+                card.expires_at = Some(expiry);
+            }
+            if let Some(label) = label {
+                card.label = label.trim().to_owned();
+            }
         }
-        Self::persist_locked(&state, &self.storage);
+        if let Err(error) = Self::try_persist_locked(&mut state, &self.storage) {
+            state.issued.insert(*card_id, previous);
+            return Err(CardManageError::Persist(error, Vec::new()));
+        }
         Ok(Vec::new())
     }
 
@@ -543,59 +678,65 @@ impl AccessCardManager {
     /// Imports an outbound card from a token. Re-importing the same
     /// `(issuer_id, card_id)` with the same secret is idempotent; a different
     /// secret is rejected instead of silently overwriting.
-    pub fn import_outbound_card(
-        &self,
-        token: &str,
-        label: Option<String>,
-    ) -> Result<Uuid, String> {
+    pub fn import_outbound_card(&self, token: &str, label: Option<String>) -> Result<Uuid, String> {
         self.ensure_storage_available().map_err(|e| e.to_string())?;
-        let (issuer_id, card_id, secret) = parse_card_token(token)?;
-        if issuer_id == self.state.lock().unwrap().issuer_id {
+        let (issuer_id, card_id, secret, issuer_expires_at) = parse_card_token(token)?;
+        let encoded_secret = encode_secret(&secret);
+        let mut state = self.state.lock().unwrap();
+        if issuer_id == state.issuer_id {
             return Err("cannot import a card issued by this node".to_owned());
         }
-        let mut state = self.state.lock().unwrap();
         let key = (issuer_id, card_id);
         if let Some(existing) = state.outbound.get(&key) {
-            if existing.secret == encode_secret(&secret) {
+            if existing.secret == encoded_secret {
                 return Ok(card_id);
             }
             return Err(format!(
                 "outbound card {issuer_id}/{card_id} already imported with a different secret"
             ));
         }
-        // Use the issuer-declared expiry inside the token when present later;
-        // v1 tokens carry no expiry, so it stays None until re-imported.
+        // The expiry hint inside the token (when present) is used for
+        // outbound-card selection ordering and display only; the issuer
+        // validates expiry at authentication time.
         state.outbound.insert(
             key,
             OutboundCard {
                 issuer_id,
                 card_id,
-                secret: encode_secret(&secret),
+                secret: encoded_secret,
                 label: label.unwrap_or_default(),
-                issuer_expires_at: None,
+                issuer_expires_at,
                 imported_at: current_unix_timestamp(),
             },
         );
-        Self::persist_locked(&state, &self.storage);
+        if let Err(error) = Self::try_persist_locked(&mut state, &self.storage) {
+            state.outbound.remove(&key);
+            return Err(format!("failed to persist access card: {error}"));
+        }
         Ok(card_id)
     }
 
     /// Removes an outbound card. Existing connections stay open; only future
     /// handshake card selection is affected.
-    pub fn remove_outbound_card(&self, issuer_id: Uuid, card_id: Uuid) -> Result<(), String> {
+    pub fn remove_outbound_card(&self, issuer_id: Uuid, card_id: Uuid) -> Result<bool, String> {
         self.ensure_storage_available().map_err(|e| e.to_string())?;
         let mut state = self.state.lock().unwrap();
-        if state.outbound.remove(&(issuer_id, card_id)).is_none() {
-            return Err(format!("outbound card {issuer_id}/{card_id} does not exist"));
+        let key = (issuer_id, card_id);
+        let Some(card) = state.outbound.remove(&key) else {
+            return Ok(false);
+        };
+        if let Err(error) = Self::try_persist_locked(&mut state, &self.storage) {
+            state.outbound.insert(key, card);
+            return Err(format!("failed to persist access card: {error}"));
         }
-        Self::persist_locked(&state, &self.storage);
-        Ok(())
+        Ok(true)
     }
 
     /// Selects an outbound card for a challenge from `issuer_id`, skipping
     /// cards already tried on this connection. Ordering: prefer unexpired
-    /// (hint only), later `issuer_expires_at` first, then later `imported_at`,
-    /// then lexicographically greater `card_id`.
+    /// (hint only), later `issuer_expires_at` first (no expiry counts as the
+    /// latest), then later `imported_at`, then lexicographically smaller
+    /// `card_id`.
     pub fn pick_outbound_card(&self, issuer_id: Uuid, tried: &[Uuid]) -> Option<OutboundCard> {
         let state = self.state.lock().unwrap();
         let now = current_unix_timestamp();
@@ -607,13 +748,15 @@ impl AccessCardManager {
         if candidates.is_empty() {
             return None;
         }
+        let expiry_rank = |card: &OutboundCard| card.issuer_expires_at.unwrap_or(i64::MAX);
         candidates.sort_by(|a, b| {
             let a_expired = a.issuer_expires_at.is_some_and(|expiry| now >= expiry);
             let b_expired = b.issuer_expires_at.is_some_and(|expiry| now >= expiry);
-            b_expired.cmp(&a_expired)
-                .then_with(|| b.issuer_expires_at.cmp(&a.issuer_expires_at))
+            a_expired
+                .cmp(&b_expired)
+                .then_with(|| expiry_rank(b).cmp(&expiry_rank(a)))
                 .then_with(|| b.imported_at.cmp(&a.imported_at))
-                .then_with(|| b.card_id.cmp(&a.card_id))
+                .then_with(|| a.card_id.cmp(&b.card_id))
         });
         candidates.first().map(|card| (*card).clone())
     }
@@ -631,30 +774,48 @@ impl AccessCardManager {
         self.ensure_storage_available()?;
         let now = current_unix_timestamp();
         let mut state = self.state.lock().unwrap();
-        let Some(card) = state.issued.get_mut(&ctx.card_id) else {
-            return Err(CardVerifyError::Rejected(REASON_CARD_UNKNOWN));
-        };
-        if card.state == CardState::Revoked {
-            return Err(CardVerifyError::Rejected(REASON_CARD_REVOKED));
-        }
-        if card.state == CardState::Expired
-            || card.expires_at.is_some_and(|expiry| now >= expiry)
+        let mut fixated_expired = false;
+        let mut mark_used = false;
+        let mut verified = false;
         {
-            if card.state == CardState::Active {
-                card.state = CardState::Expired;
-                card.expired_at = Some(now);
-                Self::persist_locked(&state, &self.storage);
+            let Some(card) = state.issued.get_mut(&ctx.card_id) else {
+                return Err(CardVerifyError::Rejected(REASON_CARD_UNKNOWN));
+            };
+            if card.state == CardState::Revoked {
+                return Err(CardVerifyError::Rejected(REASON_CARD_REVOKED));
             }
-            return Err(CardVerifyError::Rejected(REASON_CARD_EXPIRED));
+            if card.state == CardState::Expired
+                || card.expires_at.is_some_and(|expiry| now >= expiry)
+            {
+                if card.state == CardState::Active {
+                    card.state = CardState::Expired;
+                    card.expired_at.get_or_insert(now);
+                    fixated_expired = true;
+                }
+            } else {
+                let Ok(secret) = decode_secret(&card.secret) else {
+                    return Err(CardVerifyError::Rejected(REASON_INVALID_PROOF));
+                };
+                if !verify_card_proof_constant_time(&secret, ctx, proof) {
+                    return Err(CardVerifyError::Rejected(REASON_INVALID_PROOF));
+                }
+                if card.last_used_at != Some(now) {
+                    card.last_used_at = Some(now);
+                    mark_used = true;
+                }
+                verified = true;
+            }
         }
-        let Ok(secret) = decode_secret(&card.secret) else {
-            return Err(CardVerifyError::Rejected(REASON_INVALID_PROOF));
-        };
-        if !verify_card_proof_constant_time(&secret, ctx, proof) {
-            return Err(CardVerifyError::Rejected(REASON_INVALID_PROOF));
+        if verified {
+            if mark_used {
+                state.dirty = true;
+            }
+            return Ok(());
         }
-        card.last_used_at = Some(now);
-        Ok(())
+        if fixated_expired {
+            Self::persist_locked(&mut state, &self.storage);
+        }
+        Err(CardVerifyError::Rejected(REASON_CARD_EXPIRED))
     }
 
     /// Admission-time binding registration with revoke-race recheck: the card
@@ -693,18 +854,23 @@ impl AccessCardManager {
         let mut expired = Vec::new();
         let mut state = self.state.lock().unwrap();
         let now = current_unix_timestamp();
-        let mut dirty = false;
+        let mut fixated = false;
         for card in state.issued.values_mut() {
             if card.state == CardState::Active
                 && card.expires_at.is_some_and(|expiry| now >= expiry)
             {
                 card.state = CardState::Expired;
-                card.expired_at = Some(now);
-                dirty = true;
+                card.expired_at.get_or_insert(now);
+                fixated = true;
             }
         }
-        if dirty {
-            Self::persist_locked(&state, &self.storage);
+        if fixated || state.dirty {
+            let should_persist = fixated
+                || state.persist_failed
+                || now.saturating_sub(state.last_persisted_at) >= LAST_USED_PERSIST_INTERVAL_SECS;
+            if should_persist {
+                Self::persist_locked(&mut state, &self.storage);
+            }
         }
         let now_snapshot: Vec<Uuid> = state
             .issued
@@ -724,7 +890,12 @@ impl AccessCardManager {
 
     /// Terminal-state snapshot for tests and diagnostics.
     pub fn issued_card_state(&self, card_id: &Uuid) -> Option<CardState> {
-        self.state.lock().unwrap().issued.get(card_id).map(|c| c.state)
+        self.state
+            .lock()
+            .unwrap()
+            .issued
+            .get(card_id)
+            .map(|c| c.state)
     }
 }
 
@@ -781,9 +952,11 @@ mod tests {
 
         let token = manager.issue_card("device-a", None).unwrap();
         assert_eq!(token.issuer_id, issuer_id);
-        let (parsed_issuer, parsed_card, secret) = parse_card_token(&token.token).unwrap();
+        let (parsed_issuer, parsed_card, secret, parsed_expiry) =
+            parse_card_token(&token.token).unwrap();
         assert_eq!(parsed_issuer, issuer_id);
         assert_eq!(parsed_card, token.card_id);
+        assert_eq!(parsed_expiry, None);
 
         // Valid proof passes.
         let challenge = [7u8; 32];
@@ -830,14 +1003,48 @@ mod tests {
         let secret = [9u8; 32];
         let issuer = Uuid::new_v4();
         let card = Uuid::new_v4();
-        let good = encode_card_token(issuer, card, &secret);
-        assert!(parse_card_token(&good).is_ok());
 
-        // Extra segment / wrong prefix / bad secret length all rejected.
-        assert!(parse_card_token(&format!("{good}.extra")).is_err());
-        assert!(parse_card_token(&format!("other-v1.{}.{}.{}", issuer.simple(), card.simple(), encode_secret(&secret))).is_err());
-        assert!(parse_card_token(&format!("{CARD_TOKEN_PREFIX}.{}.{}.{card}.{}", issuer.simple(), issuer.simple(), encode_secret(&[0u8; 32]))).is_err());
+        // Legacy 3-segment format parses with no expiry hint.
+        let legacy = encode_card_token(issuer, card, &secret, None);
+        assert_eq!(
+            parse_card_token(&legacy).unwrap(),
+            (issuer, card, secret, None)
+        );
+
+        // 4-segment format carries the decimal expiry hint.
+        let with_expiry = encode_card_token(issuer, card, &secret, Some(1893456000));
+        assert_eq!(
+            parse_card_token(&with_expiry).unwrap(),
+            (issuer, card, secret, Some(1893456000))
+        );
+
+        // Extra segment / wrong prefix / bad expiry / bad secret length all
+        // rejected.
+        assert!(parse_card_token(&format!("{with_expiry}.extra")).is_err());
+        assert!(
+            parse_card_token(&format!(
+                "other-v1.{}.{}.{}",
+                issuer.simple(),
+                card.simple(),
+                encode_secret(&secret)
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_card_token(&format!(
+                "{CARD_TOKEN_PREFIX}.{issuer}.{card}.notdigits.{}",
+                encode_secret(&secret)
+            ))
+            .is_err()
+        );
         assert!(parse_card_token(&format!("{CARD_TOKEN_PREFIX}.{issuer}.{card}.AAAA")).is_err());
+        let short_secret = URL_SAFE_NO_PAD.encode([0u8; 16]);
+        assert!(
+            parse_card_token(&format!(
+                "{CARD_TOKEN_PREFIX}.{issuer}.{card}.{short_secret}"
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -852,7 +1059,7 @@ mod tests {
         // Not expired yet.
         let challenge = [3u8; 32];
         let ctx = proof_ctx(issuer_id, token.card_id, challenge);
-        let (_, _, secret) = parse_card_token(&token.token).unwrap();
+        let (_, _, secret, _) = parse_card_token(&token.token).unwrap();
         let proof = compute_card_proof(&secret, &ctx);
         manager.verify_proof(&ctx, &proof).unwrap();
 
@@ -941,25 +1148,47 @@ mod tests {
             &encode_card_token(
                 holder_manager.issuer_id(),
                 token.card_id,
-                &[3u8; 32]
+                &[3u8; 32],
+                None,
             ),
             None,
         )
         .is_err());
 
         // Different secret with same ids rejected.
-        let conflicting = encode_card_token(issuer_id, token.card_id, &[1u8; 32]);
-        assert!(holder_manager
-            .import_outbound_card(&conflicting, None)
-            .is_err());
+        let conflicting = encode_card_token(issuer_id, token.card_id, &[1u8; 32], None);
+        assert!(
+            holder_manager
+                .import_outbound_card(&conflicting, None)
+                .is_err()
+        );
 
         // Remove works and only affects future selection.
         holder_manager
             .remove_outbound_card(issuer_id, token.card_id)
             .unwrap();
-        assert!(holder_manager
-            .pick_outbound_card(issuer_id, &[])
-            .is_none());
+        assert!(holder_manager.pick_outbound_card(issuer_id, &[]).is_none());
+    }
+
+    #[test]
+    fn token_expiry_hint_flows_into_outbound_card() {
+        let storage_a = MemoryCardStorage::new();
+        let storage_b = MemoryCardStorage::new();
+        let issuer = AccessCardManager::from_storage(storage_a);
+        let holder = AccessCardManager::from_storage(storage_b);
+        let expires_at = current_unix_timestamp() + 3600;
+
+        let token = issuer.issue_card("expiring", Some(expires_at)).unwrap();
+        let (_, _, _, token_expiry) = parse_card_token(&token.token).unwrap();
+        assert_eq!(token_expiry, Some(expires_at));
+
+        holder.import_outbound_card(&token.token, None).unwrap();
+        let view = holder
+            .list_outbound_cards()
+            .into_iter()
+            .find(|card| card.card_id == token.card_id)
+            .unwrap();
+        assert_eq!(view.issuer_expires_at, Some(expires_at));
     }
 
     #[test]
@@ -985,10 +1214,12 @@ mod tests {
             issuer_expires_at: Some(current_unix_timestamp() + 200),
             imported_at: 20,
         };
-        manager.state.lock().unwrap().outbound.insert(
-            (early.issuer_id, early.card_id),
-            early.clone(),
-        );
+        manager
+            .state
+            .lock()
+            .unwrap()
+            .outbound
+            .insert((early.issuer_id, early.card_id), early.clone());
         manager
             .state
             .lock()
@@ -1002,7 +1233,11 @@ mod tests {
         let picked = manager.pick_outbound_card(issuer, &[card_b]).unwrap();
         assert_eq!(picked.card_id, card_a);
         // All tried -> none.
-        assert!(manager.pick_outbound_card(issuer, &[card_a, card_b]).is_none());
+        assert!(
+            manager
+                .pick_outbound_card(issuer, &[card_a, card_b])
+                .is_none()
+        );
     }
 
     #[test]
@@ -1013,13 +1248,163 @@ mod tests {
         storage
             .store_failures
             .store(1, std::sync::atomic::Ordering::SeqCst);
-        // Persist fails but revocation still takes effect in memory.
-        let bindings = manager.revoke_card(&token.card_id).unwrap();
-        assert!(bindings.is_empty());
+        // Persist fails but revocation still takes effect in memory; the
+        // bindings are carried on the error so the caller still closes them.
+        match manager.revoke_card(&token.card_id) {
+            Err(CardManageError::Persist(_, bindings)) => assert!(bindings.is_empty()),
+            other => panic!("expected persist failure, got {other:?}"),
+        }
         assert_eq!(
             manager.issued_card_state(&token.card_id),
             Some(CardState::Revoked)
         );
+
+        // The GC sweep retries the failed write once storage recovers.
+        assert!(manager.collect_expired().is_empty());
+        let persisted: CardStoreFile =
+            serde_json::from_str(storage.data.lock().unwrap().as_deref().unwrap()).unwrap();
+        assert_eq!(persisted.issued_cards[0].state, CardState::Revoked);
+    }
+
+    #[test]
+    fn explicit_mutation_persist_failure_rolls_back_memory() {
+        let issuer_storage = MemoryCardStorage::new();
+        let issuer = AccessCardManager::from_storage(issuer_storage.clone());
+        let token = issuer.issue_card("portable", None).unwrap();
+
+        let storage = MemoryCardStorage::new();
+        let holder = AccessCardManager::from_storage(storage.clone());
+        storage.store_failures.store(1, Ordering::SeqCst);
+        let err = holder.issue_card("should-fail", None).unwrap_err();
+        assert!(err.contains("failed to persist"), "unexpected error: {err}");
+        assert!(holder.list_issued_cards().is_empty());
+
+        storage.store_failures.store(1, Ordering::SeqCst);
+        let err = holder.import_outbound_card(&token.token, None).unwrap_err();
+        assert!(err.contains("failed to persist"), "unexpected error: {err}");
+        assert!(holder.list_outbound_cards().is_empty());
+    }
+
+    #[test]
+    fn expired_card_is_fixated_on_load() {
+        let storage = MemoryCardStorage::new();
+        let now = current_unix_timestamp();
+        let card_id = Uuid::new_v4();
+        let file = CardStoreFile {
+            version: CARD_STORE_VERSION,
+            issuer_id: Uuid::new_v4(),
+            issued_cards: vec![IssuedCard {
+                card_id,
+                label: "stale".into(),
+                secret: encode_secret(&[4u8; 32]),
+                expires_at: Some(now - 5),
+                state: CardState::Active,
+                created_at: now - 100,
+                revoked_at: None,
+                expired_at: None,
+                last_used_at: None,
+            }],
+            outbound_cards: Vec::new(),
+        };
+        *storage.data.lock().unwrap() = Some(serde_json::to_string(&file).unwrap());
+
+        let manager = AccessCardManager::from_storage(storage.clone());
+        assert_eq!(
+            manager.issued_card_state(&card_id),
+            Some(CardState::Expired)
+        );
+        let persisted: CardStoreFile =
+            serde_json::from_str(storage.data.lock().unwrap().as_deref().unwrap()).unwrap();
+        assert_eq!(persisted.issued_cards[0].state, CardState::Expired);
+        assert!(persisted.issued_cards[0].expired_at.is_some());
+    }
+
+    #[test]
+    fn update_card_rejects_clock_expired_active_card() {
+        let storage = MemoryCardStorage::new();
+        let manager = AccessCardManager::from_storage(storage);
+        let now = current_unix_timestamp();
+        let token = manager.issue_card("race", Some(now + 100)).unwrap();
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.issued.get_mut(&token.card_id).unwrap().expires_at = Some(now - 1);
+        }
+        let err = manager
+            .update_card(&token.card_id, Some("extended".into()), Some(now + 500))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("expired"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            manager.issued_card_state(&token.card_id),
+            Some(CardState::Expired)
+        );
+    }
+
+    #[test]
+    fn outbound_selection_prefers_unexpired_then_unbounded_expiry() {
+        let storage = MemoryCardStorage::new();
+        let manager = AccessCardManager::from_storage(storage);
+        let issuer = Uuid::new_v4();
+        let now = current_unix_timestamp();
+        let insert = |card_id: u128, expires_at: Option<i64>, imported_at: i64| {
+            let card = OutboundCard {
+                issuer_id: issuer,
+                card_id: Uuid::from_u128(card_id),
+                secret: encode_secret(&[card_id as u8; 32]),
+                label: format!("card-{card_id}"),
+                issuer_expires_at: expires_at,
+                imported_at,
+            };
+            manager
+                .state
+                .lock()
+                .unwrap()
+                .outbound
+                .insert((issuer, card.card_id), card);
+        };
+        // Expired but imported last: still ranks behind unexpired cards.
+        insert(1, Some(now - 10), 30);
+        insert(2, Some(now + 100), 20);
+        // No expiry counts as the latest expiry regardless of import time.
+        insert(3, None, 10);
+
+        let picked = manager.pick_outbound_card(issuer, &[]).unwrap();
+        assert_eq!(picked.card_id, Uuid::from_u128(3));
+        let picked = manager
+            .pick_outbound_card(issuer, &[Uuid::from_u128(3)])
+            .unwrap();
+        assert_eq!(picked.card_id, Uuid::from_u128(2));
+        // If only the hint-expired card remains, it is still selectable.
+        let picked = manager
+            .pick_outbound_card(issuer, &[Uuid::from_u128(3), Uuid::from_u128(2)])
+            .unwrap();
+        assert_eq!(picked.card_id, Uuid::from_u128(1));
+    }
+
+    #[test]
+    fn last_used_is_flushed_by_gc_after_interval() {
+        let storage = MemoryCardStorage::new();
+        let manager = AccessCardManager::from_storage(storage.clone());
+        let token = manager.issue_card("used", None).unwrap();
+        let (_, _, secret, _) = parse_card_token(&token.token).unwrap();
+        let ctx = proof_ctx(manager.issuer_id(), token.card_id, [8u8; 32]);
+        let proof = compute_card_proof(&secret, &ctx);
+        manager.verify_proof(&ctx, &proof).unwrap();
+
+        // Before the lazy interval elapses, GC leaves the store alone.
+        manager.collect_expired();
+        let before: CardStoreFile =
+            serde_json::from_str(storage.data.lock().unwrap().as_deref().unwrap()).unwrap();
+        assert_eq!(before.issued_cards[0].last_used_at, None);
+
+        // Pretend the last successful persist was long ago.
+        manager.state.lock().unwrap().last_persisted_at = 0;
+        manager.collect_expired();
+        let after: CardStoreFile =
+            serde_json::from_str(storage.data.lock().unwrap().as_deref().unwrap()).unwrap();
+        assert!(after.issued_cards[0].last_used_at.is_some());
     }
 
     #[test]
@@ -1027,7 +1412,7 @@ mod tests {
         let storage = MemoryCardStorage::new();
         let manager = AccessCardManager::from_storage(storage);
         let token = manager.issue_card("binding", None).unwrap();
-        let (_, _, secret) = parse_card_token(&token.token).unwrap();
+        let (_, _, secret, _) = parse_card_token(&token.token).unwrap();
         let issuer_id = manager.issuer_id();
         let ctx = proof_ctx(issuer_id, token.card_id, [5u8; 32]);
         let proof = compute_card_proof(&secret, &ctx);

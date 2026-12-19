@@ -52,10 +52,7 @@ impl From<&RoutePeerInfo> for RoutePeerIdentity {
                 .feature_flag
                 .as_ref()
                 .is_some_and(|flags| flags.is_credential_peer),
-            secure_mode: info
-                .feature_flag
-                .as_ref()
-                .map(|flags| flags.secure_mode),
+            secure_mode: info.feature_flag.as_ref().map(|flags| flags.secure_mode),
         }
     }
 }

@@ -719,7 +719,8 @@ impl NetworkConfigExt for NetworkConfig {
             .map(|path| path.to_string_lossy().into_owned());
         if let Some(access_control) = config.get_access_control() {
             result.access_card_require_card = Some(access_control.require_card);
-            result.access_card_verify_card_on_outbound = Some(access_control.verify_card_on_outbound);
+            result.access_card_verify_card_on_outbound =
+                Some(access_control.verify_card_on_outbound);
             result.access_card_card_store_file = access_control
                 .card_store_file
                 .map(|path| path.to_string_lossy().into_owned());

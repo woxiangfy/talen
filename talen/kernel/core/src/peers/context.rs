@@ -602,6 +602,13 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    /// Counter incremented on every access-card authentication rejection this
+    /// node issues, labeled with the rejection reason; `None` disables the
+    /// metric.
+    fn card_auth_reject_counter(&self, _reason: &'static str) -> Option<CounterHandle> {
+        None
+    }
+
     fn stun_info(&self) -> StunInfo {
         StunInfo::default()
     }
@@ -935,10 +942,7 @@ impl PeerContext for CorePeerContext {
     }
 
     fn note_legacy_fallback(&self, peer_id: PeerId) -> bool {
-        self.legacy_fallback_warned
-            .lock()
-            .unwrap()
-            .insert(peer_id)
+        self.legacy_fallback_warned.lock().unwrap().insert(peer_id)
     }
 
     fn set_avoid_relay_data_preference(&self, avoid_relay_data: bool) -> bool {
@@ -1106,6 +1110,17 @@ impl PeerContext for CorePeerContext {
             MetricName::PeerSendQueueFull,
             LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name())),
         ))
+    }
+
+    fn card_auth_reject_counter(&self, reason: &'static str) -> Option<CounterHandle> {
+        Some(
+            self.stats_manager.get_counter(
+                MetricName::PeerCardAuthReject,
+                LabelSet::new()
+                    .with_label_type(LabelType::NetworkName(self.network_name()))
+                    .with_label_type(LabelType::RejectReason(reason)),
+            ),
+        )
     }
 
     fn recv_limiter(&self, network_name: &str, is_foreign_network: bool) -> Option<ArcByteLimiter> {

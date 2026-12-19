@@ -51,6 +51,7 @@ use crate::{
 use super::{
     BoxNicPacketFilter, BoxPeerPacketFilter, PacketRecvChanReceiver, PeerConnectionOrigin,
     PeerPacketFilter, PeerPacketFilterResult, PeerPacketIngress,
+    access_card_manager::{AccessCardManager, AccessCardStorage},
     acl::AclFilter,
     conn::{
         peer_conn::{PeerConn, PeerConnId},
@@ -62,7 +63,6 @@ use super::{
         PeerPacketPolicy, PeerStunInfoSource,
     },
     credential_manager::{CredentialManager, CredentialStorage},
-    access_card_manager::{AccessCardManager, AccessCardStorage},
     error::Error,
     foreign_network::client::ForeignNetworkClient,
     foreign_network::{ForeignNetworkEntryInfo, ForeignNetworkManager, ForeignNetworkRpcRegistrar},
@@ -404,9 +404,8 @@ pub(crate) async fn add_new_peer_conn(
     let peer_secure_mode = !conn_info.noise_remote_static_pubkey.is_empty();
 
     if local_secure_mode != peer_secure_mode {
-        let allowed_legacy_fallback = local_secure_mode
-            && !peer_secure_mode
-            && peer_conn.is_legacy_fallback_enabled();
+        let allowed_legacy_fallback =
+            local_secure_mode && !peer_secure_mode && peer_conn.is_legacy_fallback_enabled();
         if !allowed_legacy_fallback {
             return Err(Error::SecretKeyError(
                 "same-network peers must use the same secure mode".to_string(),
@@ -435,11 +434,15 @@ pub(crate) async fn add_new_peer_conn(
 
     // Access-card admission (plan 5.1): after identity/secure-mode checks,
     // before PeerMap registration. Attached-ring channels are exempt.
+    // Always invoke the auth phase for non-exempt connections, even without a
+    // local card store, so a remote `card_auth_required` fails fast instead of
+    // letting a connection linger until the peer times out.
     let card_exempt = peer_conn.is_attached();
     let card_mgr = access_card.filter(|_| !card_exempt);
-    let verified_card_id = match card_mgr.as_ref() {
-        Some(manager) => peer_conn.run_card_auth().await?,
-        None => None,
+    let verified_card_id = if card_exempt {
+        None
+    } else {
+        peer_conn.run_card_auth().await?
     };
 
     let peer_id = peer_conn.get_peer_id();
@@ -455,7 +458,12 @@ pub(crate) async fn add_new_peer_conn(
         if let Some(card_id) = verified_card_id {
             if !manager.register_binding(&card_id, peer_id, conn_id) {
                 if let Err(e) = peer_map.close_peer_conn(peer_id, &conn_id).await {
-                    tracing::warn!(?e, ?peer_id, ?conn_id, "failed to close conn whose card was revoked during admission");
+                    tracing::warn!(
+                        ?e,
+                        ?peer_id,
+                        ?conn_id,
+                        "failed to close conn whose card was revoked during admission"
+                    );
                 }
                 return Err(Error::SecretKeyError(
                     "access card was revoked or expired during admission".to_string(),
@@ -3475,11 +3483,7 @@ impl PeerPacketRouter {
                     .await;
             if use_legacy_fallback {
                 if let Err(e) = self.encryptor.decrypt(&mut ret) {
-                    tracing::warn!(
-                        ?from_peer_id,
-                        ?e,
-                        "legacy network-key decrypt failed"
-                    );
+                    tracing::warn!(?from_peer_id, ?e, "legacy network-key decrypt failed");
                     return;
                 }
             } else {

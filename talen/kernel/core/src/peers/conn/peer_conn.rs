@@ -52,8 +52,8 @@ use crate::{
         core_peer::peer::{PeerConnInfo, PeerConnStats},
         peer_rpc::{
             CardAuthChallengePb, CardAuthResponsePb, CardAuthResultPb, HandshakeRequest,
-            PeerConnNoiseMsg1Pb, PeerConnNoiseMsg2Pb, PeerConnNoiseMsg3Pb,
-            PeerConnSessionActionPb, PeerIdentityType, SecureAuthLevel,
+            PeerConnNoiseMsg1Pb, PeerConnNoiseMsg2Pb, PeerConnNoiseMsg3Pb, PeerConnSessionActionPb,
+            PeerIdentityType, SecureAuthLevel,
         },
     },
     tunnel::{
@@ -384,6 +384,9 @@ pub struct PeerConn {
 
     peer_session_store: Arc<PeerSessionStore>,
     my_encrypt_algo: String,
+    /// Challenge TTL for the card-auth challenger direction; constant in
+    /// production, shortened by tests to exercise timeout retries quickly.
+    card_challenge_ttl: Duration,
 }
 
 impl Debug for PeerConn {
@@ -427,8 +430,7 @@ impl PeerConn {
         let (ctrl_sender, _ctrl_receiver) = broadcast::channel(8);
 
         let secure_mode_cfg = context.secure_mode();
-        let fallback_cipher =
-            crate::peers::context::legacy_fallback_encryptor(context.as_ref());
+        let fallback_cipher = crate::peers::context::legacy_fallback_encryptor(context.as_ref());
         let session_filter = PeerSessionTunnelFilter::new_with_peer(
             my_peer_id,
             secure_mode_cfg
@@ -500,11 +502,15 @@ impl PeerConn {
 
             peer_session_store,
             my_encrypt_algo,
+            card_challenge_ttl: Duration::from_secs(CARD_CHALLENGE_TTL_SECS),
         }
     }
 
     fn local_features(&self) -> Vec<String> {
-        let mut features = vec![LIVENESS_ECHO_FEATURE.to_owned(), ACCESS_CARD_FEATURE.to_owned()];
+        let mut features = vec![
+            LIVENESS_ECHO_FEATURE.to_owned(),
+            ACCESS_CARD_FEATURE.to_owned(),
+        ];
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());
         }
@@ -1281,8 +1287,7 @@ impl PeerConn {
         self.record_control_rx(&remote_network_name, first_msg1_len);
 
         if let Some((expected_peer_id, expected_network_name)) = expected_legacy {
-            if remote_peer_id != expected_peer_id
-                || msg1_pb.a_network_name != expected_network_name
+            if remote_peer_id != expected_peer_id || msg1_pb.a_network_name != expected_network_name
             {
                 return Err(Error::WaitRespError(format!(
                     "noise upgrade identity mismatch: expected peer {expected_peer_id} network {expected_network_name}, got peer {remote_peer_id} network {}",
@@ -2030,18 +2035,23 @@ impl PeerConn {
     ) -> Result<(), Error> {
         let payload = payload.encode_to_vec();
         let mut pkt = ZCPacket::new_with_payload(&payload);
-        pkt.fill_peer_manager_hdr(
-            self.my_peer_id,
-            self.get_peer_id(),
-            packet_type as u8,
-        );
+        pkt.fill_peer_manager_hdr(self.my_peer_id, self.get_peer_id(), packet_type as u8);
         self.sink
             .send(pkt)
             .await
             .map_err(|e| Error::WaitRespError(format!("send card auth packet failed: {e:?}")))
     }
 
-    async fn send_card_failure(&self, reason: &str, retryable: bool) -> Result<(), Error> {
+    /// Counts a card-auth rejection for observability. Reasons match the
+    /// codes returned to the peer (`reject_reason` label).
+    fn record_card_reject(&self, reason: &'static str) {
+        if let Some(counter) = self.context.card_auth_reject_counter(reason) {
+            counter.inc();
+        }
+    }
+
+    async fn send_card_failure(&self, reason: &'static str, retryable: bool) -> Result<(), Error> {
+        self.record_card_reject(reason);
         self.send_card_packet(
             CardAuthResultPb {
                 ok: false,
@@ -2083,23 +2093,15 @@ impl PeerConn {
         }
     }
 
-    async fn recv_card_packet_typed<T: Message + Default + Debug>(
-        &self,
-        expected: PacketType,
-    ) -> Result<T, Error> {
-        let pkt = self.recv_card_auth_packet().await?;
-        let hdr = pkt.peer_manager_header().ok_or_else(|| {
-            Error::WaitRespError("card auth packet missing peer manager header".to_owned())
-        })?;
-        if hdr.packet_type != expected as u8 {
-            return Err(Error::WaitRespError(format!(
-                "unexpected packet type during card auth: {}",
-                hdr.packet_type
-            )));
-        }
-        T::decode(pkt.payload()).map_err(|e| {
-            Error::WaitRespError(format!("decode card auth packet failed: {e:?}"))
-        })
+    async fn send_card_challenge(&self, issuer_id: Uuid, challenge: [u8; 32]) -> Result<(), Error> {
+        self.send_card_packet(
+            CardAuthChallengePb {
+                issuer_id: issuer_id.as_bytes().to_vec(),
+                challenge: challenge.to_vec(),
+            },
+            PacketType::CardAuthChallenge,
+        )
+        .await
     }
 
     /// Executes the card-auth phase. Returns the card verified by our
@@ -2110,14 +2112,13 @@ impl PeerConn {
     /// connections (foreign/attached ring are exempt, see plan section 4.4).
     pub(crate) async fn run_card_auth(&mut self) -> Result<Option<Uuid>, Error> {
         let is_client = self.is_client.unwrap_or(true);
-        let Some(policy) = self.context.access_control() else {
-            return Ok(None);
-        };
-        let local_challenges = if is_client {
-            policy.verify_card_on_outbound
-        } else {
-            policy.require_card
-        };
+        let local_challenges = self.context.access_control().is_some_and(|policy| {
+            if is_client {
+                policy.verify_card_on_outbound
+            } else {
+                policy.require_card
+            }
+        });
         let remote_challenges = self
             .info
             .as_ref()
@@ -2137,17 +2138,16 @@ impl PeerConn {
                 peer_id = ?self.get_peer_id(),
                 "peer does not support {ACCESS_CARD_FEATURE}; rejecting card-auth-required connection"
             );
-            return Err(Error::WaitRespError(
-                REASON_UNSUPPORTED_PEER.to_string(),
-            ));
+            self.record_card_reject(REASON_UNSUPPORTED_PEER);
+            return Err(Error::WaitRespError(REASON_UNSUPPORTED_PEER.to_string()));
         }
 
         let network_name = self.context.network_name();
         let remote_peer_id = self.get_peer_id();
         let my_issuer_id = manager.issuer_id();
         let started_at = Instant::now();
-        let total_timeout =
-            Duration::from_secs(CARD_AUTH_TOTAL_TIMEOUT_SECS);
+        let total_timeout = Duration::from_secs(CARD_AUTH_TOTAL_TIMEOUT_SECS);
+        let challenge_ttl = self.card_challenge_ttl;
 
         // Challenger direction (we verify the peer's card).
         let mut outstanding: Option<([u8; 32], Instant)> = None;
@@ -2157,41 +2157,69 @@ impl PeerConn {
 
         // Holder direction (we answer the peer's challenge).
         let mut tried_cards: Vec<Uuid> = Vec::new();
+        // Card used in the last response; pushed onto `tried_cards` only when
+        // the challenger rejects the card itself (`invalid_proof` etc.), not
+        // on `timeout` retries — a lost response must not disqualify a valid
+        // card, otherwise a single-card holder answers every retry with an
+        // empty response and gets rejected.
+        let mut last_answered_card: Option<Uuid> = None;
+        let mut holder_attempts = 0usize;
         let mut holder_done = !remote_challenges;
 
         if local_challenges {
             let challenge = Self::new_card_challenge();
+            self.send_card_challenge(my_issuer_id, challenge).await?;
             outstanding = Some((challenge, Instant::now()));
             attempts = 1;
-            self.send_card_packet(
-                CardAuthChallengePb {
-                    issuer_id: my_issuer_id.as_bytes().to_vec(),
-                    challenge: challenge.to_vec(),
-                },
-                PacketType::CardAuthChallenge,
-            )
-            .await?;
         }
 
         loop {
             if challenger_done && holder_done {
                 break;
             }
-            let elapsed = started_at.elapsed();
-            if elapsed >= total_timeout {
+            let now = Instant::now();
+            let total_elapsed = now.saturating_duration_since(started_at);
+            if total_elapsed >= total_timeout {
+                self.record_card_reject(REASON_TIMEOUT);
                 return Err(Error::WaitRespError(format!(
                     "card auth timed out after {CARD_AUTH_TOTAL_TIMEOUT_SECS}s"
                 )));
             }
-            let remaining = total_timeout - elapsed;
-            let pkt = match timeout(remaining, self.recv_card_auth_packet()).await {
+
+            // Enforce the per-challenge TTL even when the peer never replies:
+            // rotate to a fresh challenge (or fail) instead of burning the
+            // whole phase budget on one lost packet.
+            if !challenger_done
+                && let Some((_, sent_at)) = outstanding
+                && now.saturating_duration_since(sent_at) >= challenge_ttl
+            {
+                tracing::debug!("card auth challenge timed out; retrying");
+                if attempts < CARD_AUTH_MAX_ATTEMPTS {
+                    self.send_card_failure(REASON_TIMEOUT, true).await?;
+                    attempts += 1;
+                    let new_challenge = Self::new_card_challenge();
+                    self.send_card_challenge(my_issuer_id, new_challenge)
+                        .await?;
+                    outstanding = Some((new_challenge, Instant::now()));
+                    continue;
+                }
+                self.send_card_failure(REASON_TIMEOUT, false).await?;
+                return Err(Error::WaitRespError(REASON_TOO_MANY_ATTEMPTS.to_string()));
+            }
+
+            let mut wait = total_timeout - total_elapsed;
+            if !challenger_done && let Some((_, sent_at)) = outstanding {
+                let ttl_remaining =
+                    challenge_ttl.saturating_sub(now.saturating_duration_since(sent_at));
+                wait = wait.min(ttl_remaining);
+            }
+            if wait.is_zero() {
+                continue;
+            }
+            let pkt = match timeout(wait, self.recv_card_auth_packet()).await {
                 Ok(Ok(pkt)) => pkt,
                 Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    return Err(Error::WaitRespError(format!(
-                        "card auth timed out after {CARD_AUTH_TOTAL_TIMEOUT_SECS}s"
-                    )));
-                }
+                Err(_) => continue,
             };
             let Some(hdr) = pkt.peer_manager_header() else {
                 continue;
@@ -2199,44 +2227,59 @@ impl PeerConn {
 
             match hdr.packet_type {
                 t if t == PacketType::CardAuthResponse as u8 => {
-                    if challenger_done {
-                        return Err(Error::WaitRespError(
-                            "unexpected card auth response".to_owned(),
-                        ));
+                    let Ok(response) = CardAuthResponsePb::decode(pkt.payload()) else {
+                        self.record_card_reject(REASON_MALFORMED);
+                        return Err(Error::WaitRespError(REASON_MALFORMED.to_string()));
+                    };
+
+                    // A response answers one specific challenge. Peers that
+                    // send the echo let us discard stale/reordered responses
+                    // without burning an attempt on invalid_proof; peers
+                    // without the echo (older versions) keep the strict
+                    // pre-echo handling below.
+                    let echoed_challenge =
+                        <[u8; 32]>::try_from(response.challenge_echo.as_slice()).ok();
+                    match echoed_challenge {
+                        Some(echo) => {
+                            let matches_outstanding = outstanding
+                                .as_ref()
+                                .is_some_and(|(challenge, _)| *challenge == echo);
+                            if !matches_outstanding {
+                                tracing::debug!(
+                                    "discarding card auth response for a non-outstanding challenge"
+                                );
+                                continue;
+                            }
+                        }
+                        None => {
+                            if challenger_done || outstanding.is_none() {
+                                return Err(Error::WaitRespError(
+                                    "unexpected card auth response".to_owned(),
+                                ));
+                            }
+                        }
                     }
                     let Some((challenge, sent_at)) = outstanding else {
                         return Err(Error::WaitRespError(
                             "card auth response without outstanding challenge".to_owned(),
                         ));
                     };
-                    let Ok(response) = CardAuthResponsePb::decode(pkt.payload()) else {
-                        return Err(Error::WaitRespError(REASON_MALFORMED.to_string()));
-                    };
 
                     let retryable = attempts < CARD_AUTH_MAX_ATTEMPTS;
 
                     // Challenge expired: treat like a timeout attempt.
-                    if sent_at.elapsed() > Duration::from_secs(CARD_CHALLENGE_TTL_SECS) {
+                    if sent_at.elapsed() > challenge_ttl {
                         tracing::debug!("card auth challenge expired; retrying");
-                        outstanding = None;
                         if retryable {
                             self.send_card_failure(REASON_TIMEOUT, true).await?;
                             attempts += 1;
                             let new_challenge = Self::new_card_challenge();
-                            self.send_card_packet(
-                                CardAuthChallengePb {
-                                    issuer_id: my_issuer_id.as_bytes().to_vec(),
-                                    challenge: new_challenge.to_vec(),
-                                },
-                                PacketType::CardAuthChallenge,
-                            )
-                            .await?;
+                            self.send_card_challenge(my_issuer_id, new_challenge)
+                                .await?;
                             outstanding = Some((new_challenge, Instant::now()));
                         } else {
                             self.send_card_failure(REASON_TIMEOUT, false).await?;
-                            return Err(Error::WaitRespError(
-                                REASON_TOO_MANY_ATTEMPTS.to_string(),
-                            ));
+                            return Err(Error::WaitRespError(REASON_TOO_MANY_ATTEMPTS.to_string()));
                         }
                         continue;
                     }
@@ -2251,6 +2294,7 @@ impl PeerConn {
                         Uuid::from_slice(&response.card_id),
                         <[u8; 32]>::try_from(response.proof.as_slice()),
                     ) else {
+                        self.record_card_reject(REASON_MALFORMED);
                         return Err(Error::WaitRespError(REASON_MALFORMED.to_string()));
                     };
                     let ctx = CardProofContext {
@@ -2274,23 +2318,17 @@ impl PeerConn {
                             .await?;
                             verified_card_id = Some(card_id);
                             challenger_done = true;
+                            outstanding = None;
                         }
                         Err(crate::peers::access_card_manager::CardVerifyError::Rejected(
                             reason,
                         )) => {
-                            outstanding = None;
                             if retryable {
                                 self.send_card_failure(reason, true).await?;
                                 attempts += 1;
                                 let new_challenge = Self::new_card_challenge();
-                                self.send_card_packet(
-                                    CardAuthChallengePb {
-                                        issuer_id: my_issuer_id.as_bytes().to_vec(),
-                                        challenge: new_challenge.to_vec(),
-                                    },
-                                    PacketType::CardAuthChallenge,
-                                )
-                                .await?;
+                                self.send_card_challenge(my_issuer_id, new_challenge)
+                                    .await?;
                                 outstanding = Some((new_challenge, Instant::now()));
                             } else {
                                 self.send_card_failure(reason, false).await?;
@@ -2310,22 +2348,30 @@ impl PeerConn {
                             "unexpected card auth challenge".to_owned(),
                         ));
                     }
+                    holder_attempts += 1;
+                    if holder_attempts > CARD_AUTH_MAX_ATTEMPTS {
+                        return Err(Error::WaitRespError(REASON_TOO_MANY_ATTEMPTS.to_string()));
+                    }
                     let Ok(challenge_pb) = CardAuthChallengePb::decode(pkt.payload()) else {
+                        self.record_card_reject(REASON_MALFORMED);
                         return Err(Error::WaitRespError(REASON_MALFORMED.to_string()));
                     };
                     let (Ok(issuer_id), Ok(challenge)) = (
                         Uuid::from_slice(&challenge_pb.issuer_id),
                         <[u8; 32]>::try_from(challenge_pb.challenge.as_slice()),
                     ) else {
+                        self.record_card_reject(REASON_MALFORMED);
                         return Err(Error::WaitRespError(REASON_MALFORMED.to_string()));
                     };
 
                     match manager.pick_outbound_card(issuer_id, &tried_cards) {
                         None => {
+                            last_answered_card = None;
                             self.send_card_packet(
                                 CardAuthResponsePb {
                                     card_id: Vec::new(),
                                     proof: Vec::new(),
+                                    challenge_echo: challenge.to_vec(),
                                 },
                                 PacketType::CardAuthResponse,
                             )
@@ -2344,11 +2390,12 @@ impl PeerConn {
                                 challenge,
                             };
                             let proof = compute_card_proof(&secret, &ctx);
-                            tried_cards.push(card.card_id);
+                            last_answered_card = Some(card.card_id);
                             self.send_card_packet(
                                 CardAuthResponsePb {
                                     card_id: card.card_id.as_bytes().to_vec(),
                                     proof: proof.to_vec(),
+                                    challenge_echo: challenge.to_vec(),
                                 },
                                 PacketType::CardAuthResponse,
                             )
@@ -2363,11 +2410,25 @@ impl PeerConn {
                         ));
                     }
                     let Ok(result) = CardAuthResultPb::decode(pkt.payload()) else {
+                        self.record_card_reject(REASON_MALFORMED);
                         return Err(Error::WaitRespError(REASON_MALFORMED.to_string()));
                     };
                     if result.ok {
+                        if holder_attempts == 0 {
+                            return Err(Error::WaitRespError(
+                                "unexpected card auth result".to_owned(),
+                            ));
+                        }
                         holder_done = true;
                     } else if result.retryable {
+                        // Only a rejection of the card itself advances to the
+                        // next card; `timeout` means the response never
+                        // arrived, so the same card must be offered again.
+                        if result.reason != REASON_TIMEOUT
+                            && let Some(card_id) = last_answered_card.take()
+                        {
+                            tried_cards.push(card_id);
+                        }
                         tracing::debug!(
                             reason = %result.reason,
                             "card auth rejected with retryable reason; waiting for new challenge"
@@ -2395,6 +2456,11 @@ impl PeerConn {
         let mut challenge = [0u8; 32];
         rand::Rng::fill_bytes(&mut rand::rng(), &mut challenge);
         challenge
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_card_challenge_ttl_for_test(&mut self, ttl: Duration) {
+        self.card_challenge_ttl = ttl;
     }
 }
 
@@ -2682,9 +2748,7 @@ mod tests {
 
     #[test]
     fn legacy_fallback_filter_encrypts_and_decrypts_data_and_rpc_with_network_key() {
-        use crate::tunnel::encrypt::{
-            create_encryptor, derive_key_128, derive_key_256,
-        };
+        use crate::tunnel::encrypt::{create_encryptor, derive_key_128, derive_key_256};
 
         let local_cipher = create_encryptor(
             "aes-gcm",

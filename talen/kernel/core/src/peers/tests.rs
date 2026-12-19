@@ -1,4 +1,7 @@
-use std::{pin::Pin, sync::Arc};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures::{SinkExt as _, StreamExt as _};
@@ -26,11 +29,15 @@ use crate::{
         recv_packet_envelope_from_chan,
         test_support::NoopPeerContext,
     },
+    proto::common::TunnelInfo,
     proto::peer_rpc::{
         PeerConnNoiseMsg1Pb, PeerConnNoiseMsg2Pb, PeerConnNoiseMsg3Pb, PeerConnSessionActionPb,
         PeerIdentityType, SecureAuthLevel,
     },
-    tunnel::{Tunnel, ZCPacketSink, ZCPacketStream, ring::create_ring_tunnel_pair},
+    tunnel::{
+        SplitTunnel, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
+        ring::create_ring_tunnel_pair,
+    },
 };
 
 struct RejectingRecvLimiter;
@@ -542,12 +549,9 @@ async fn peer_conn_secure_strict_server_rejects_legacy_handshake() {
     packet.fill_peer_manager_hdr(1, PeerId::default(), PacketType::HandShake as u8);
     sink.send(packet).await.unwrap();
 
-    let ret = timeout(
-        Duration::from_secs(1),
-        server.do_handshake_as_server(),
-    )
-    .await
-    .unwrap();
+    let ret = timeout(Duration::from_secs(1), server.do_handshake_as_server())
+        .await
+        .unwrap();
     assert!(
         matches!(ret, Err(Error::WaitRespError(ref msg)) if msg.contains("strict")),
         "{ret:?}"
@@ -1049,8 +1053,9 @@ async fn peer_map_reselects_cached_connection_after_close() {
 // ==================== access-card authentication ====================
 
 use crate::config::AccessControlConfig;
+use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
 use crate::peers::access_card_manager::{
-    AccessCardManager, AccessCardStorage, REASON_NO_CARD, REASON_UNSUPPORTED_PEER,
+    AccessCardManager, AccessCardStorage, REASON_NO_CARD, encode_card_token,
 };
 
 struct TestCardStorage(std::sync::Mutex<Option<String>>);
@@ -1072,10 +1077,23 @@ impl AccessCardStorage for TestCardStorage {
     }
 }
 
-#[derive(Default)]
 struct CardAuthTestContext {
     policy: Option<AccessControlConfig>,
     manager: Option<Arc<AccessCardManager>>,
+    stats: StatsManager,
+    /// Every rejection reason passed to `card_auth_reject_counter`, in order.
+    reject_reasons: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Default for CardAuthTestContext {
+    fn default() -> Self {
+        Self {
+            policy: None,
+            manager: None,
+            stats: StatsManager::new(),
+            reject_reasons: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 impl PeerContext for CardAuthTestContext {
@@ -1090,6 +1108,14 @@ impl PeerContext for CardAuthTestContext {
     fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
         self.manager.clone()
     }
+
+    fn card_auth_reject_counter(&self, reason: &'static str) -> Option<CounterHandle> {
+        self.reject_reasons.lock().unwrap().push(reason);
+        Some(self.stats.get_counter(
+            MetricName::PeerCardAuthReject,
+            LabelSet::new().with_label_type(LabelType::RejectReason(reason)),
+        ))
+    }
 }
 
 fn card_test_manager() -> Arc<AccessCardManager> {
@@ -1102,7 +1128,12 @@ async fn card_auth_handshake_pair(
 ) -> (PeerConn, PeerConn) {
     let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = PeerConn::new(1, Arc::new(client_ctx), client_tunnel, peer_session_store.clone());
+    let mut client = PeerConn::new(
+        1,
+        Arc::new(client_ctx),
+        client_tunnel,
+        peer_session_store.clone(),
+    );
     let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel, peer_session_store);
     let (client_ret, server_ret) = tokio::join!(
         client.do_handshake_as_client(),
@@ -1129,16 +1160,21 @@ async fn card_auth_succeeds_when_server_requires_card() {
             card_store_file: None,
         }),
         manager: Some(server_manager.clone()),
+        ..Default::default()
     };
     let client_ctx = CardAuthTestContext {
         policy: Some(AccessControlConfig::default()),
         manager: Some(client_manager),
+        ..Default::default()
     };
 
+    let server_rejects = server_ctx.reject_reasons.clone();
     let (mut client, mut server) = card_auth_handshake_pair(client_ctx, server_ctx).await;
     let (client_ret, server_ret) = tokio::join!(client.run_card_auth(), server.run_card_auth());
     assert_eq!(client_ret.unwrap(), None);
     assert_eq!(server_ret.unwrap().unwrap(), token.card_id);
+    // A successful auth records no rejections.
+    assert!(server_rejects.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1162,10 +1198,12 @@ async fn card_auth_mutual_challenge_succeeds() {
     let server_ctx = CardAuthTestContext {
         policy: Some(mutual_policy()),
         manager: Some(server_manager.clone()),
+        ..Default::default()
     };
     let client_ctx = CardAuthTestContext {
         policy: Some(mutual_policy()),
         manager: Some(client_manager.clone()),
+        ..Default::default()
     };
 
     let (mut client, mut server) = card_auth_handshake_pair(client_ctx, server_ctx).await;
@@ -1187,11 +1225,13 @@ async fn card_auth_rejects_holder_without_card() {
             card_store_file: None,
         }),
         manager: Some(server_manager),
+        ..Default::default()
     };
     // Client has policy but no manager: holder side cannot answer at all.
     let client_ctx = CardAuthTestContext {
         policy: Some(AccessControlConfig::default()),
         manager: None,
+        ..Default::default()
     };
 
     let (mut client, mut server) = card_auth_handshake_pair(client_ctx, server_ctx).await;
@@ -1215,6 +1255,40 @@ async fn card_auth_rejects_holder_without_card() {
 }
 
 #[tokio::test]
+async fn card_auth_fails_fast_when_policy_unset_but_server_requires_card() {
+    let server_manager = card_test_manager();
+    let _token = server_manager.issue_card("nobody-holds", None).unwrap();
+    let server_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig {
+            require_card: true,
+            verify_card_on_outbound: false,
+            card_store_file: None,
+        }),
+        manager: Some(server_manager),
+        ..Default::default()
+    };
+    // No local `[access_control]` policy and no card store, as on a node that
+    // never configured cards connecting to a card-requiring peer.
+    let client_ctx = CardAuthTestContext::default();
+
+    let (mut client, mut server) = card_auth_handshake_pair(client_ctx, server_ctx).await;
+    let client_ret = client.run_card_auth().await;
+    drop(client);
+    let server_ret = timeout(Duration::from_secs(3), server.run_card_auth())
+        .await
+        .unwrap();
+    let client_err = client_ret.unwrap_err().to_string();
+    assert!(
+        client_err.contains("card store is not configured"),
+        "client error: {client_err}"
+    );
+    assert!(
+        server_ret.is_err(),
+        "server should reject the closed connection"
+    );
+}
+
+#[tokio::test]
 async fn card_auth_skipped_without_policy() {
     let (mut client, mut server) = card_auth_handshake_pair(
         CardAuthTestContext::default(),
@@ -1224,4 +1298,295 @@ async fn card_auth_skipped_without_policy() {
     let (client_ret, server_ret) = tokio::join!(client.run_card_auth(), server.run_card_auth());
     assert_eq!(client_ret.unwrap(), None);
     assert_eq!(server_ret.unwrap(), None);
+}
+
+// ---- lossy-link simulation: transform the holder's card-auth responses in
+// flight to exercise the challenger's retry and echo-discard paths ----
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use prost::Message as _;
+
+use crate::proto::peer_rpc::CardAuthResponsePb;
+
+struct TransformCardResponseTunnel {
+    info: Option<TunnelInfo>,
+    split: std::sync::Mutex<Option<SplitTunnel>>,
+}
+
+impl Tunnel for TransformCardResponseTunnel {
+    fn split(&self) -> SplitTunnel {
+        self.split
+            .lock()
+            .unwrap()
+            .take()
+            .expect("split can only be called once")
+    }
+
+    fn info(&self) -> Option<TunnelInfo> {
+        self.info.clone()
+    }
+}
+
+struct MpscForwardSink {
+    sender: tokio::sync::mpsc::Sender<ZCPacket>,
+}
+
+impl futures::Sink<ZCPacket> for MpscForwardSink {
+    type Error = TunnelError;
+
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: ZCPacket) -> Result<(), Self::Error> {
+        self.get_mut()
+            .sender
+            .try_send(item)
+            .map_err(|_| TunnelError::InternalError("transform tunnel channel closed".to_owned()))
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn is_card_auth_response(pkt: &ZCPacket) -> bool {
+    pkt.peer_manager_header()
+        .is_some_and(|hdr| hdr.packet_type == PacketType::CardAuthResponse as u8)
+}
+
+/// Wraps a tunnel so every outgoing `CardAuthResponse` packet passes through
+/// `transform`; a `None` return drops the packet. Handshake, challenge and
+/// result traffic stays immediate.
+fn wrap_transform_card_response(
+    tunnel: Box<dyn Tunnel>,
+    transform: Arc<dyn Fn(ZCPacket) -> Option<ZCPacket> + Send + Sync>,
+) -> Box<dyn Tunnel> {
+    let info = tunnel.info();
+    let (stream, mut inner_sink) = tunnel.split();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<ZCPacket>(64);
+    tokio::spawn(async move {
+        while let Some(pkt) = receiver.recv().await {
+            let Some(pkt) = transform(pkt) else {
+                continue;
+            };
+            if inner_sink.feed(pkt).await.is_err() || inner_sink.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    Box::new(TransformCardResponseTunnel {
+        info,
+        split: std::sync::Mutex::new(Some((
+            stream,
+            Box::pin(MpscForwardSink { sender }) as Pin<Box<dyn ZCPacketSink>>,
+        ))),
+    })
+}
+
+/// The holder's first response is lost and the challenge TTL fires before the
+/// challenger gives up: the holder must re-offer the SAME card on the retry
+/// (a timeout does not disqualify a card), otherwise a single-card holder
+/// answers every retry with an empty response and is rejected.
+#[tokio::test]
+async fn card_auth_survives_lost_response_with_challenge_retry() {
+    let server_manager = card_test_manager();
+    let client_manager = card_test_manager();
+    let token = server_manager.issue_card("device-a", None).unwrap();
+    client_manager
+        .import_outbound_card(&token.token, None)
+        .unwrap();
+
+    let server_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig {
+            require_card: true,
+            verify_card_on_outbound: false,
+            card_store_file: None,
+        }),
+        manager: Some(server_manager.clone()),
+        ..Default::default()
+    };
+    let client_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig::default()),
+        manager: Some(client_manager),
+        ..Default::default()
+    };
+
+    let peer_session_store = Arc::new(PeerSessionStore::new());
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped_for_transform = dropped.clone();
+    let client_tunnel = wrap_transform_card_response(
+        client_tunnel,
+        Arc::new(move |pkt| {
+            if is_card_auth_response(&pkt)
+                && dropped_for_transform.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return None;
+            }
+            Some(pkt)
+        }),
+    );
+    let server_rejects = server_ctx.reject_reasons.clone();
+    let mut client = PeerConn::new(
+        1,
+        Arc::new(client_ctx),
+        client_tunnel,
+        peer_session_store.clone(),
+    );
+    let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel, peer_session_store);
+    let (client_hs, server_hs) = tokio::join!(
+        client.do_handshake_as_client(),
+        server.do_handshake_as_server()
+    );
+    client_hs.unwrap();
+    server_hs.unwrap();
+    server.set_card_challenge_ttl_for_test(Duration::from_millis(200));
+
+    let (client_auth, server_auth) = tokio::join!(client.run_card_auth(), server.run_card_auth());
+    assert_eq!(client_auth.unwrap(), None);
+    assert_eq!(server_auth.unwrap().unwrap(), token.card_id);
+    // First response dropped, the retry response passed through.
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    // The lost response is counted as one challenger-side timeout rejection.
+    assert_eq!(*server_rejects.lock().unwrap(), ["timeout"]);
+}
+
+/// A response whose challenge echo does not match the outstanding challenge
+/// is discarded without burning an attempt or failing the handshake.
+#[tokio::test]
+async fn card_auth_discards_response_with_mismatched_challenge_echo() {
+    let server_manager = card_test_manager();
+    let client_manager = card_test_manager();
+    let token = server_manager.issue_card("device-a", None).unwrap();
+    client_manager
+        .import_outbound_card(&token.token, None)
+        .unwrap();
+
+    let server_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig {
+            require_card: true,
+            verify_card_on_outbound: false,
+            card_store_file: None,
+        }),
+        manager: Some(server_manager.clone()),
+        ..Default::default()
+    };
+    let client_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig::default()),
+        manager: Some(client_manager),
+        ..Default::default()
+    };
+
+    let peer_session_store = Arc::new(PeerSessionStore::new());
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let corrupted = Arc::new(AtomicUsize::new(0));
+    let corrupted_for_transform = corrupted.clone();
+    let client_tunnel = wrap_transform_card_response(
+        client_tunnel,
+        Arc::new(move |mut pkt| {
+            if is_card_auth_response(&pkt)
+                && corrupted_for_transform.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                let (from_peer_id, to_peer_id, packet_type) = {
+                    let hdr = pkt.peer_manager_header().unwrap();
+                    (
+                        hdr.from_peer_id.get(),
+                        hdr.to_peer_id.get(),
+                        hdr.packet_type,
+                    )
+                };
+                let mut response = CardAuthResponsePb::decode(pkt.payload()).unwrap();
+                response.challenge_echo = vec![0u8; 32];
+                pkt = ZCPacket::new_with_payload(&response.encode_to_vec());
+                pkt.fill_peer_manager_hdr(from_peer_id, to_peer_id, packet_type);
+            }
+            Some(pkt)
+        }),
+    );
+    let server_rejects = server_ctx.reject_reasons.clone();
+    let mut client = PeerConn::new(
+        1,
+        Arc::new(client_ctx),
+        client_tunnel,
+        peer_session_store.clone(),
+    );
+    let mut server = PeerConn::new(2, Arc::new(server_ctx), server_tunnel, peer_session_store);
+    let (client_hs, server_hs) = tokio::join!(
+        client.do_handshake_as_client(),
+        server.do_handshake_as_server()
+    );
+    client_hs.unwrap();
+    server_hs.unwrap();
+    server.set_card_challenge_ttl_for_test(Duration::from_millis(200));
+
+    // The corrupted-echo response is discarded, the challenger TTL-retries,
+    // and the holder's second response (correct echo) completes the auth.
+    let (client_auth, server_auth) = tokio::join!(client.run_card_auth(), server.run_card_auth());
+    assert_eq!(client_auth.unwrap(), None);
+    assert_eq!(server_auth.unwrap().unwrap(), token.card_id);
+    // First response corrupted, the retry response passed through untouched.
+    assert_eq!(corrupted.load(Ordering::SeqCst), 2);
+    // The discarded stale response burns no attempt; only the TTL retry is
+    // counted as a timeout rejection.
+    assert_eq!(*server_rejects.lock().unwrap(), ["timeout"]);
+}
+
+/// A card rejected for its content (`invalid_proof`) advances the holder to
+/// the next card, unlike timeout retries which re-offer the same card.
+#[tokio::test]
+async fn card_auth_invalid_proof_advances_to_next_card() {
+    let server_manager = card_test_manager();
+    let client_manager = card_test_manager();
+    let issuer_id = server_manager.issuer_id();
+    let wrong_card = server_manager.issue_card("wrong-secret", None).unwrap();
+    let good_card = server_manager.issue_card("good", None).unwrap();
+    // Import the good card first: with equal expiry hints the later-imported
+    // wrong card is picked first.
+    client_manager
+        .import_outbound_card(&good_card.token, None)
+        .unwrap();
+    client_manager
+        .import_outbound_card(
+            &encode_card_token(issuer_id, wrong_card.card_id, &[9u8; 32], None),
+            None,
+        )
+        .unwrap();
+
+    let server_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig {
+            require_card: true,
+            verify_card_on_outbound: false,
+            card_store_file: None,
+        }),
+        manager: Some(server_manager.clone()),
+        ..Default::default()
+    };
+    let client_ctx = CardAuthTestContext {
+        policy: Some(AccessControlConfig::default()),
+        manager: Some(client_manager),
+        ..Default::default()
+    };
+
+    let server_rejects = server_ctx.reject_reasons.clone();
+    let (mut client, mut server) = card_auth_handshake_pair(client_ctx, server_ctx).await;
+    let (client_ret, server_ret) = tokio::join!(client.run_card_auth(), server.run_card_auth());
+    assert_eq!(client_ret.unwrap(), None);
+    assert_eq!(server_ret.unwrap().unwrap(), good_card.card_id);
+    // The wrong card produced exactly one invalid_proof rejection.
+    assert_eq!(*server_rejects.lock().unwrap(), ["invalid_proof"]);
 }

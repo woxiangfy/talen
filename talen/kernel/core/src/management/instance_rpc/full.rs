@@ -4,15 +4,14 @@ use talen_proto::{
     api::{
         config::ConfigRpc,
         instance::{
-            AccessCardManageRpc, AccessCardView, AclManageRpc, ConnectorManageRpc,
-            CredentialInfo, CredentialManageRpc, GenerateCredentialRequest,
-            GenerateCredentialResponse, GetAclStatsRequest, GetAclStatsResponse,
-            GetPrometheusStatsRequest, GetPrometheusStatsResponse, GetStatsRequest,
-            GetStatsResponse, GetVpnPortalInfoRequest, GetVpnPortalInfoResponse,
-            GetWhitelistRequest, GetWhitelistResponse, ImportOutboundAccessCardRequest,
-            ImportOutboundAccessCardResponse, IssueAccessCardRequest,
-            IssueAccessCardResponse, ListCredentialsRequest, ListCredentialsResponse,
-            ListIssuedAccessCardsRequest, ListIssuedAccessCardsResponse,
+            AccessCardManageRpc, AccessCardView, AclManageRpc, ConnectorManageRpc, CredentialInfo,
+            CredentialManageRpc, GenerateCredentialRequest, GenerateCredentialResponse,
+            GetAclStatsRequest, GetAclStatsResponse, GetPrometheusStatsRequest,
+            GetPrometheusStatsResponse, GetStatsRequest, GetStatsResponse, GetVpnPortalInfoRequest,
+            GetVpnPortalInfoResponse, GetWhitelistRequest, GetWhitelistResponse,
+            ImportOutboundAccessCardRequest, ImportOutboundAccessCardResponse,
+            IssueAccessCardRequest, IssueAccessCardResponse, ListCredentialsRequest,
+            ListCredentialsResponse, ListIssuedAccessCardsRequest, ListIssuedAccessCardsResponse,
             ListMappedListenerRequest, ListMappedListenerResponse, ListOutboundAccessCardsRequest,
             ListOutboundAccessCardsResponse, ListPortForwardRequest, ListPortForwardResponse,
             MappedListener, MappedListenerManageRpc, MetricSnapshot, OutboundAccessCardView,
@@ -412,8 +411,7 @@ fn access_card_state_str(state: CardState) -> &'static str {
 }
 
 fn parse_uuid_argument(value: &str, argument: &str) -> rpc_types::error::Result<uuid::Uuid> {
-    uuid::Uuid::parse_str(value)
-        .map_err(|_| anyhow::anyhow!("invalid {argument}: {value}").into())
+    uuid::Uuid::parse_str(value).map_err(|_| anyhow::anyhow!("invalid {argument}: {value}").into())
 }
 
 #[async_trait::async_trait]

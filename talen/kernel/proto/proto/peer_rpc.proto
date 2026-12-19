@@ -340,6 +340,10 @@ message CardAuthChallengePb {
 message CardAuthResponsePb {
   bytes card_id = 1; // empty means no matching outbound card
   bytes proof = 2;
+  // Echo of the challenge this response answers. Lets the challenger discard
+  // stale/reordered responses without burning an attempt. Empty for peers
+  // predating this field (they keep the strict legacy handling).
+  bytes challenge_echo = 3;
 }
 
 message CardAuthResultPb {
