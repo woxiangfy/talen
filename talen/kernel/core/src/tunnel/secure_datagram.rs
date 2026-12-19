@@ -549,7 +549,7 @@ impl SecureDatagramSession {
             }
         }
 
-        let key = self.hkdf_traffic_key(epoch, dir);
+        let mut key = self.hkdf_traffic_key(epoch, dir);
         let mut key_128 = [0u8; 16];
         key_128.copy_from_slice(&key[..16]);
 
@@ -560,8 +560,6 @@ impl SecureDatagramSession {
             send_cipher: Some(create_encryptor(&self.send_cipher_algorithm, key_128, key)),
             recv_cipher: Some(create_encryptor(&self.recv_cipher_algorithm, key_128, key)),
         };
-        let mut key = key;
-        let mut key_128 = key_128;
         key.zeroize();
         key_128.zeroize();
         let ret = slot.get_encryptor(is_send);
