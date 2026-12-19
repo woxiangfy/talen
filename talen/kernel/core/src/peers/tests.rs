@@ -1553,16 +1553,19 @@ async fn card_auth_invalid_proof_advances_to_next_card() {
     let server_manager = card_test_manager();
     let client_manager = card_test_manager();
     let issuer_id = server_manager.issuer_id();
-    let wrong_card = server_manager.issue_card("wrong-secret", None).unwrap();
-    let good_card = server_manager.issue_card("good", None).unwrap();
-    // Import the good card first: with equal expiry hints the later-imported
-    // wrong card is picked first.
+    let now = crate::peers::access_card_manager::current_unix_timestamp();
+    let wrong_card = server_manager
+        .issue_card("wrong-secret", Some(now + 200))
+        .unwrap();
+    let good_card = server_manager.issue_card("good", Some(now + 100)).unwrap();
+    // Prefer the wrong card first by giving it a later expiry hint; import
+    // timestamps have one-second precision and cannot order imports reliably.
     client_manager
         .import_outbound_card(&good_card.token, None)
         .unwrap();
     client_manager
         .import_outbound_card(
-            &encode_card_token(issuer_id, wrong_card.card_id, &[9u8; 32], None),
+            &encode_card_token(issuer_id, wrong_card.card_id, &[9u8; 32], Some(now + 200)),
             None,
         )
         .unwrap();
