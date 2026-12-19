@@ -3,14 +3,14 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | 维护中（每次跟踪/移植按 §1 流程执行并更新） |
-| 同步策略版本 | 2026-12-16 v2（差异台账 + 五阶段流程 + 分级门禁 + 提交前检查清单） |
+| 同步策略版本 | 2026-12-19 v3（差异台账 + 五阶段流程 + 分级门禁 + 提交前检查清单 + §1.5 分区跟踪黑/白/灰名单） |
 | 上游仓库 | https://github.com/EasyTier/EasyTier |
 | 我们的基线 | 上游 main 快照 `d6a1b6d`（2026-12-05）；版本号仍为 2.7.1（派生自 EasyTier 2.7.1 系列，源码包含 v2.7.1 tag 之后到 `d6a1b6d` 的提交） |
-| 上次检查窗口 | 已连续覆盖 `d6a1b6d..f7d6fc8`：12-10～12-12 补查 12 个 + 12-13～12-15 8 个，共 20 个提交 |
-| 检查覆盖到的上游提交 | `f7d6fc8`（2026-12-15，`perf(tunnel): grow framed read buffers on demand (#2990)`） |
-| 上次检查时间 | 2026-12-17 20:40 +08:00（复查 main 仍为 `f7d6fc8`，无新合并提交；开放 PR 见 §3.2） |
-| **下次起点** | **`f7d6fc8..main` 中 2026-12-16 起的新提交**；若上游历史被改写，则按日期重新取 2026-12-13 之后的全部提交并与此表去重 |
-| 实现进度 | 低风险批次 5 项已移植（`0c33b54`）+ 基线测试稳定性修复 `d0dbf98`；开放 PR `#3008`/`#3007`/`#3001` 已本地移植（见 §3.2/§5，待推送 CI） |
+| 上次检查窗口 | 已连续覆盖 `d6a1b6d..f7d6fc8`：12-10～12-12 补查 12 个 + 12-13～12-15 8 个，共 20 个提交；12-17～12-19 新合入 9 个已发现并登记待评估（§3.3，未推进水位） |
+| 检查覆盖到的上游提交 | `f7d6fc8`（2026-12-15，`perf(tunnel): grow framed read buffers on demand (#2990)`）；复查时上游 `main` 已到 `0fbd4e8`（2026-12-19） |
+| 上次检查时间 | 2026-12-19 18:05 +08:00（复查 `main` 已前进到 `0fbd4e8`：`f7d6fc8` 之后新合入 9 个，全部为 perf/fix、**无安全模式提交**，登记见 §3.3；安全模式路径自本轮起列入黑名单，见 §1.5） |
+| **下次起点** | **`f7d6fc8..main` 中 2026-12-16 起的新提交**（已发现的 12-17～12-19 共 9 个见 §3.3，尚未评估，水位仍为 `f7d6fc8`）；若上游历史被改写，则按日期重新取 2026-12-13 之后的全部提交并与此表去重 |
+| 实现进度 | 低风险批次 5 项已移植（`0c33b54`）+ 基线测试稳定性修复 `d0dbf98`；开放 PR `#3008`/`#3007`/`#3001` 已按 PR head 移植（`a36dc3e`/`099fadc`/`6e657d1`，CI 已随 `b2d32ff` 全绿；其中 `#3007`/`#3001` 上游已合入，见 §3.3）；上游安全模式栈已于 `c5d5a30` 整体删除，改走 `require_e2e`（P1–P3） |
 
 > 本文档只记录「上游改了什么、我们是否能用、用到哪一步」，不替代 `docs/upstream-residue.md`
 > （残留清理清单）和 `docs/secure-mode-migration.md`（安全模式迁移方案）。
@@ -31,7 +31,7 @@
 | 有序哈希容器替换（`d0ea7f7`） | `ordered_hash_map::OrderedHashMap` → `indexmap::IndexMap`（如 `peers/route/peer_ospf_route.rs` 的 `peer_infos` / `conn_map`） | **两者语义不同**：`OrderedHashMap::insert` 更新已有 key 会移到表尾，`IndexMap::insert` 保持原位。移植若触达有序表（同步行、缓存、OSPF 行）、依赖遍历顺序/游标的逻辑，必须逐个更新点核对顺序不变量：需要移尾时显式 `shift_remove` 后再 `insert`，删除也统一用 `shift_remove`，并补确定性顺序测试 |
 | 依赖 / 构建裁剪 | 已移除 `windivert`；proto 构建 `zip = 8.6 default-features=false` + `deflate-flate2-zlib-rs`（已满足 `176eca1`）；本地调整过 `git-version` 等依赖；`Cargo.lock` 独立 | 不要整段照搬上游 `Cargo.toml` / `Cargo.lock`；依赖升级按 `docs/cargo-dependency-plan.md` 单独评估，不随 bugfix 夹带 |
 | 模块裁剪 | 无 `resolv_conf.rs`、`gateway/relay.rs`、WASI host、`easytier-web` / `easytier-uptime` / `easytier-go` / `easytier-js` 等 | 依赖缺失模块的提交不能整体套用；只拆内核可独立部分，否则标记「不适用/需适配」等模块补齐再跟 |
-| 安全模式 API 代差 | 会话实现仍为上游 2.7.1（`d6a1b6d` 之前）形态，未含 `f16ab65` 的密封 root / 候选会话准入 | 安全模式相关提交按整组设计（`f16ab65`→`db03ec3`→`4f73dab`），不单独拆取；引用其新类型/能力的提交（如 `01905ce` 的凭据信任校验）需降级适配或等整包落地 |
+| 安全模式栈已删除（黑名单，2026-12-19） | `c5d5a30`（P0）整体删除上游 secure_mode 栈：`peers/conn/peer_session.rs`、`peers/credential_manager.rs`、`peer_conn` / `relay_peer_map` 的 Noise 握手与会话路径、`peer_rpc.proto` 的 `PeerConnNoiseMsg*` / `RelayNoiseMsg*`、`PeerFeatureFlag.secure_mode=12` 与 `is_credential_peer=8`（已 reserved）；加密改走自有 `require_e2e`（P1–P3：`a5e04e4` / `5df750e` / `b8c7e9c`） | 上游安全模式 / Noise 会话 / credential 相关提交（已合入 `4efa852` / `f16ab65` / `db03ec3` / `4f73dab`，仍开放的 `#2976` / `#2979`）**不适用、不移植**，不得把已删栈带回；`01905ce` 未取的凭据信任校验随该栈一并放弃。共享 message 新字段须防撞号：本仓已用 `HandshakeRequest.e2e_required = 8`、`PeerFeatureFlag.require_e2e = 13` |
 | feature 门控差异 | 产品未启用 `management` / `socks5` / `kcp` / `magic-dns` 等；CI 与本地默认构建覆盖面不同 | 先确认受影响 feature 是否在 CI/产品构建面内；至少对触达 feature 做 `cargo check --tests`，不能只测默认 feature |
 | 其它本地改动 | 注释、warning 清理、可见性/工具链配置等存在小改 | cherry-pick 前做三方比对，上下文不匹配就手工回移，不以「上游只有这一个文件」为由覆盖 |
 
@@ -44,8 +44,9 @@
    历史被改写时按上次检查时间重新枚举并按 SHA 去重。
 2. 每条记录 SHA、日期、标题（PR），逐条读 diff；对复杂提交再读 PR 页拿动机、验证说明、混跑/兼容注意事项。
 3. 识别提交关系：是否成组、是否有前置依赖、是否 revert/部分 cherry-pick、是否混有无关重构。
-4. 在 §3 表登记一行并归类（状态图例见 §3 表头），写清「改了什么、为什么用/不用、依赖是什么」；
-   未读完/结论未定不要推进水位。
+4. 先按 §1.5 分区分流：黑名单只登记「不适用（安全模式栈已删除）」不读 diff，灰名单只登记「仅观察」，
+   白名单才逐条读 diff；在 §3 表登记一行并归类（状态图例见 §3 表头），写清「改了什么、为什么用/不用、
+   依赖是什么」；未读完/结论未定不要推进水位。
 
 **Stage 2 可移植性评估（Assess）**
 
@@ -124,6 +125,23 @@
 2. 每条更新 §3 状态（已移植 / 已部分移植 / 整包 / 建议跟 / 可选 / 不适用 / 已满足）与本仓提交号、验证证据。
 3. 更新顶部「检查窗口 / 覆盖提交 / 检查时间 / 下次起点」与 §5；工作区记忆同步追加一条本轮记录。
 
+### 1.5 分区跟踪：黑名单 / 白名单 / 灰名单（2026-12-19 起）
+
+上游不是所有改动都值得跟。Stage 1 登记前先按本节分流，避免在已分叉的子系统上做无效移植：
+
+| 分区 | 范围 | 处置 |
+|---|---|---|
+| **黑名单（不跟）** | 上游 secure_mode / Noise 会话 / credential peer 栈：`peers/conn/peer_session.rs`、`peers/credential_manager.rs`、`peer_conn.rs` 的 Noise 握手与会话路径、`relay_peer_map.rs` 的 Noise 部分、`peer_rpc.proto` 的 `PeerConnNoiseMsg*` / `RelayNoiseMsg*` / `PeerConnSessionActionPb`、`PeerFeatureFlag.secure_mode` 与 `is_credential_peer`（本仓已 reserved 8/12）、vpn-portal 的 Noise 密钥脱敏、`docs/peer_session_root_key_protection.md` 一类文档 | 本仓已于 `c5d5a30` 整体删除该栈，加密改走自有 `require_e2e`（P1–P3）。相关提交（已合入 `4efa852` / `f16ab65` / `db03ec3` / `4f73dab` 及仍开放的 `#2976` / `#2979`）**一律不移植**，§3 不再逐条评估；上游提交只碰黑名单路径即判「不适用（安全模式栈已删除）」，混合提交只拆出非安全模式部分 |
+| **白名单（继续跟）** | 共享内核路径的性能与 bugfix：`peers/conn/peer.rs` / `peer_map.rs`、`peers/route/*`（OSPF 路由与同步）、`tunnel/framed.rs`、RPC 队列 / ring、`dns`、`connectivity`、IPv6 广播、`tun`、`proxy`、`packet/flow`、CLI / config 等 | 按 §1.2 五阶段正常跟踪移植；每条仍须过 §1.1 差异台账与 §1.3 门禁 |
+| **灰名单（按需 / 暂缓）** | 大型新功能与架构变更：DERP overlay peers（#3009–#3012）、可插拔外部 transport（#2935）、foreign-network 中继流量统计 / 配额（#2998）、zone-scoped meshing（#2960）、HTTP(S) 拉取 TOML（#2883）、web / GUI / wasi / go 等 | 默认只登记「仅观察」，不排期；产品明确需要时再按整组设计评估。本仓未引入的 crate（web / uptime / go / js）直接「不适用」 |
+
+补充规则：
+
+- **判定看路径而不是标题**：白名单提交若引用了黑名单类型 / 字段（如 `01905ce` 里的凭据信任校验），按 §1.1 降级拆取纯逻辑部分。
+- **proto 字段号防撞**：本仓已用 `HandshakeRequest.e2e_required = 8`（上游现为 1–6）、`PeerFeatureFlag.require_e2e = 13`（8/12 已 reserved）；上游后续给共享 message 加字段前须核对字段号。
+- **不再维护「安全模式 API 代差」**：上游安全模式后续演进（strict、能力位等）与 `require_e2e` 无关，仅在需要参考设计思路时阅读。
+- **定期复核分区**：每轮跟踪时顺带看一眼黑名单路径是否被上游删除或重构；若某天本仓删除 `require_e2e` 或重新引入上游安全模式，再调整本节。
+
 ---
 
 ## 2. 当前进度与水位
@@ -135,7 +153,8 @@
 - 已连续覆盖区间：`d6a1b6d..f7d6fc8`，共 **20** 个提交：
   - 2026-12-10～12-12：12 个（2026-12-16 补查，见 §2.1、§3.1）
   - 2026-12-13～12-15：8 个（首轮跟踪，见 §3）
-- 上游 head（检查时）：`f7d6fc8`。
+- 水位（已评估的最后一个提交）：`f7d6fc8`（2026-12-15）。2026-12-19 复查时上游 `main` 已到 `0fbd4e8`：
+  `f7d6fc8` 之后新合入 9 个（12-17～12-19，全部为 perf/fix、无安全模式提交），已登记 §3.3 待评估，**尚未推进水位**。
 - 下次需重查：任何提交时间晚于 2026-12-16 04:41 +08:00，或位于 `f7d6fc8` 之后的新提交；不要因为
   「上次只看到 f7d6fc8」而假设上游没有改写历史，按日期再扫一遍列表最稳妥。
 
@@ -209,17 +228,44 @@
 
 | PR / 分支 | 状态 | 标题 | 本地核对结论与建议 |
 |---|---|---|---|
-| #3008 `9ae93a1`（base main，含 `4205cc5`） | open → 已本地移植 | fix(peers): avoid PeerMap mutual-dial race and Peer::close_peer_conn shutdown panic | **已移植**（P1）。本地原为 `get().is_none()` + 无条件 `insert` 的 TOCTOU 形态（并发互拨覆盖先建 `Peer`、重复 `PeerAdded`；并发删除时 `.get().unwrap()` panic），`close_peer_conn` 为 `.send(...).await.unwrap()`。移植：`peer.rs` 新增 `pending_admissions`/`announced` 与 `AtomicUsize`，`close_peer_conn` 忽略发送失败；`peer_map.rs` 改 `entry()` + `begin_admission`（`guarden::guard::ContextGuard`）+ `remove_idle_peer`，`clean_peer_without_conn` 改走空闲清理。**本地适配**：本仓无安全模式 `commit_session` API，无法用「会话已消费」触发 `add_peer_conn` 失败，准入失败/挂起清理改为验证 `pending_admissions` 保护与 `PeerAdded` 只发一次，另补 `close_peer_conn` 在 close listener 退出后不 panic 测试；`admin_context` 夹具改用 `NoopPeerContext`。验证见 §5。 |
-| #3007 `6d75ec1`（base main） | open → 已本地移植 | fix(peers): scope IPv6 subnet broadcast to local CIDR and honor enable_ipv6 | **已移植**（P1）。原 `is_all_peers_broadcast_ipv6` 按目的地址重建 `Ipv6Inet` 判 `last_address()`，并把未配置 ipv6 时默认长度当 64（任何远端 `/64` 末地址都算全网广播，`/127`、`/128` 误判）；`get_msg_dst_peer_ipv6` 未检查 `enable_ipv6`。移植：改为匹配 `self.context.ipv6()` 本地前缀 `network_length() < 127 && last_address()`，并在 `get_msg_dst_peer_ipv6` 开头对 `!flags().enable_ipv6` 返回 `(Vec::new(), false)`。**本地适配**：portable 夹具直接构造 `Flags::default()` 绕过 TOML 默认解析（`enable_ipv6` 为 false，生产 TOML 默认 true），故新增测试的启用分支与既有 `nic_filter_rewritten_ipv6_destination_controls_routing` 夹具显式置 `enable_ipv6 = true`，并增加 `Ipv6BroadcastRoute` 让禁用分支可观测（而不是空路由恒等通过）。验证见 §5。 |
-| #3001 `a37ce1c`（base main） | open → 已本地移植 | fix(connectivity): jitter retries for offline manual peers | **已移植**（P2）。`RetryBackoff` 由固定 `delay` 改为 `base_delay` + deadline 抖动（`base_delay..=2×base_delay`，封顶后 45–60s），保留快速首连；失败重连不再锁步。**本地适配**：本仓 `rand = 0.10.2`，用 `rand::rng().random_range(range)` + `rand::RngExt` 替代上游 `thread_rng().gen_range`；`offline_connector_backs_off_independently_until_recovery` 测试同步为区间断言。验证见 §5。 |
+| #3008 `9ae93a1`（base main，含 `4205cc5`） | open（12-18 上游仍有更新，待复查）→ 已本地移植（`a36dc3e`） | fix(peers): avoid PeerMap mutual-dial race and Peer::close_peer_conn shutdown panic | **已移植**（P1）。本地原为 `get().is_none()` + 无条件 `insert` 的 TOCTOU 形态（并发互拨覆盖先建 `Peer`、重复 `PeerAdded`；并发删除时 `.get().unwrap()` panic），`close_peer_conn` 为 `.send(...).await.unwrap()`。移植：`peer.rs` 新增 `pending_admissions`/`announced` 与 `AtomicUsize`，`close_peer_conn` 忽略发送失败；`peer_map.rs` 改 `entry()` + `begin_admission`（`guarden::guard::ContextGuard`）+ `remove_idle_peer`，`clean_peer_without_conn` 改走空闲清理。**本地适配**：本仓无安全模式 `commit_session` API，无法用「会话已消费」触发 `add_peer_conn` 失败，准入失败/挂起清理改为验证 `pending_admissions` 保护与 `PeerAdded` 只发一次，另补 `close_peer_conn` 在 close listener 退出后不 panic 测试；`admin_context` 夹具改用 `NoopPeerContext`。验证见 §5。 |
+| #3007 `6d75ec1`（base main） | 上游已合入 `0fbd4e8`（12-19）→ 已本地移植（`099fadc`，合入版与 head 的增量待核对） | fix(peers): scope IPv6 subnet broadcast to local CIDR and honor enable_ipv6 | **已移植**（P1）。原 `is_all_peers_broadcast_ipv6` 按目的地址重建 `Ipv6Inet` 判 `last_address()`，并把未配置 ipv6 时默认长度当 64（任何远端 `/64` 末地址都算全网广播，`/127`、`/128` 误判）；`get_msg_dst_peer_ipv6` 未检查 `enable_ipv6`。移植：改为匹配 `self.context.ipv6()` 本地前缀 `network_length() < 127 && last_address()`，并在 `get_msg_dst_peer_ipv6` 开头对 `!flags().enable_ipv6` 返回 `(Vec::new(), false)`。**本地适配**：portable 夹具直接构造 `Flags::default()` 绕过 TOML 默认解析（`enable_ipv6` 为 false，生产 TOML 默认 true），故新增测试的启用分支与既有 `nic_filter_rewritten_ipv6_destination_controls_routing` 夹具显式置 `enable_ipv6 = true`，并增加 `Ipv6BroadcastRoute` 让禁用分支可观测（而不是空路由恒等通过）。验证见 §5。 |
+| #3001 `a37ce1c`（base main） | 上游已合入 `a231619`（12-17）→ 已本地移植（`6e657d1`，合入版与 head 的增量待核对） | fix(connectivity): jitter retries for offline manual peers | **已移植**（P2）。`RetryBackoff` 由固定 `delay` 改为 `base_delay` + deadline 抖动（`base_delay..=2×base_delay`，封顶后 45–60s），保留快速首连；失败重连不再锁步。**本地适配**：本仓 `rand = 0.10.2`，用 `rand::rng().random_range(range)` + `rand::RngExt` 替代上游 `thread_rng().gen_range`；`offline_connector_backs_off_independently_until_recovery` 测试同步为区间断言。验证见 §5。 |
 | #3000 `e74ac76`（base main） | open，12-17 | fix(quic): release idle accepted UDP sessions | 可选（P2，仅 `quic` feature）。本地 `listener/transport.rs:107-110` 的 acceptor 循环仍把 `TunnelError::Shutdown` 当错误返回，`native/src/tunnel/quic.rs:535-596` 的 `run_quic_accepted_session` 无 idle 释放（最后一个连接结束后 Quinn endpoint 与会话许可长期滞留）。产品 `tl/tlm` 未启用 `quic`，只影响内核/CLI 的 quic 构建面。 |
 | #3006 `a669181`（base main） | open，12-16 | fix(easytier): include smoltcp, icmp-proxy, and magic-dns in runtime proxy_enabled | 低优先（产品路径不受影响）。本地 `native/src/instance/config.rs:53` 同上游旧形态，但产品走 `compact_runtime_core_host_config`（`:74` 已按 `cfg!(feature = "smoltcp")` 置 true），仅非 compact 的内核 CLI 在「关掉 kcp/quic 但开 smoltcp/icmp-proxy」自定义组合下受影响；改动 1 文件 +20/-1，可顺手跟。 |
-| #2987 `6e82331`（base `perf/rpc-control-queues`） | open，12-17 | perf(rpc): store boxed packets in internal rings | 仅观察。父 PR #2986 及同系列 #2988/#2989/#2985 均未合入，分支未对 main；内部 ring 改 `Box<ZCPacket>`（测例 31.6MiB→4.0MiB，多连接场景）。等整组合入 main 后再评估。 |
+| #2987 `6e82331`（base `perf/rpc-control-queues`） | 已合入该分支（12-18），未进 main；父 PR #2986 仍开放，同系列 #2989/#2985 已合入 main（§3.3）、#2988 已关闭未合入 | perf(rpc): store boxed packets in internal rings | 仅观察。内部 ring 改 `Box<ZCPacket>`（测例 31.6MiB→4.0MiB，多连接场景）；分支未对 main，等 #2986 合入后再与 `614150a` 一起评估。 |
 | #3009～#3012 | open，12-17 | feat: DERP overlay peers 系列（4 个 PR） | 仅观察。新增无地址 overlay peer / DERP 发现连接 / core+CLI / web 配置整套新功能，未合入，不属本轮 bugfix 范围。 |
 | #2998 / #2935 | open，12-16 | foreign-network relay 流量统计限额 / 可插拔外部 transport seam | 仅观察。大型功能新增（+2835/-26、+1179/-37），均未合入；仅在产品有对应需求时再评估。 |
 
 > 说明：更早日期的开放 PR（#2976/#2977/#2978/#2979、#2981/#2985/#2986/#2988/#2989、#2898 等）本轮未逐条重评；
-> 其中 #2976/#2979 与已合入的安全模式提交（`f16ab65`/`db03ec3`）主题重叠，后续需确认是否已被覆盖。
+> 其中 #2976/#2979 与已合入的安全模式提交（`f16ab65`/`db03ec3`）主题重叠且同属安全模式栈，按 §1.5 黑名单**不再跟**；
+> #2977/#2981/#2985/#2989 已于 12-18～12-19 合入 main（转入 §3.3 待评估）；#2987 合入的是 `perf/rpc-control-queues`
+> 分支、#2988 已关闭未合入（均未进 main）；#2978（vpn-portal）、#2986（tunnel/RPC 队列压缩）仍开放，未评估。
+
+### 3.3 2026-12-17～12-19 新合入提交（12-19 发现，待评估，不计入水位）
+
+2026-12-19 复查上游 `main` 已到 `0fbd4e8`；`f7d6fc8` 之后新合入 **9 个**，全部为 perf/fix、**无安全模式提交**。
+本轮只做登记与初判，未读 diff、未做三方比对，**水位仍为 `f7d6fc8`**：
+
+| 日期 | 提交 | 标题（PR） | 状态 | 初判与待办（Stage 2 复核后再定论） |
+|---|---|---|---|---|
+| 12-17 | `a231619` | fix(connectivity): jitter retries for offline manual peers (#3001) | 已移植（按 PR head，合入版待核对） | 即 §3.2 `#3001`，本地 `6e657d1`；比对 `a231619` 与 PR head `a37ce1c` 无增量即可关项 |
+| 12-18 | `5f91dbd` | fix(core): accept tcp:// URLs for --rpc-portal (#2972) | 待评估（白名单） | 内核 CLI 的 `--rpc-portal` URL 解析，预计单文件；核对本仓同位置是否同源 |
+| 12-18 | `e4099d3` | fix(quic): release idle accepted UDP sessions (#3000) | 待评估（白名单，仅 `quic` feature） | 即 §3.2 `#3000` 的合入版；产品 `tl/tlm` 未启用 `quic`，仅内核/CLI 的 quic 构建面，低优先 |
+| 12-18 | `8651be7` | perf(core): use two shards for small maps on low-core hosts (#2985) | 待评估（白名单，性能） | 低核主机小 map 两分片；需看是否新引入上游 map 封装、与本地 `IndexMap`/容器现状的适配量 |
+| 12-18 | `ebfaa34` | fix(dns): concatenate multi-string TXT chunks and expose resolve_txt_all (#2977) | 待评估（白名单） | DNS TXT 多段拼接 + 新 API；核对我们 DNS 路径是否启用及受影响面 |
+| 12-18 | `614150a` | perf(rpc): reduce preallocated internal ring capacity (#2981) | 待评估（白名单，性能） | 与 12-15 已移植的 `e87a3b6` / `01905ce` 同一性能线；同系列父 PR `#2986` 仍开放（base main），注意后续是否成组 |
+| 12-19 | `9c5421a` | perf(ospf): share route indexes across next-hop policies (#2989) | 待评估（白名单，性能，高风险路径） | 触及 `route/peer_ospf_route.rs`（本仓已改 `IndexMap`，且 `d0dbf98` 刚修过同步行移尾不变量）；移植前按 §1.1 核对顺序语义并跑高并发 stress |
+| 12-19 | `2134a45` | fix(easytier): include smoltcp, icmp-proxy, and magic-dns in runtime proxy_enabled (#3006) | 待评估（白名单，低优先） | 即 §3.2 `#3006` 的合入版；产品走 `compact_runtime_core_host_config` 已满足，仅内核 CLI 自定义 feature 组合受影响 |
+| 12-19 | `0fbd4e8` | fix(peers): scope IPv6 subnet broadcast to local CIDR and honor enable_ipv6 (#3007) | 已移植（按 PR head，合入版待核对） | 即 §3.2 `#3007`，本地 `099fadc`；比对 `0fbd4e8` 与 PR head `6d75ec1` 无增量即可关项 |
+
+> 方向背景（2026-12-19 只读核查，不作为跟踪依据）：上游自 v2.7.1（11-15）以来 main 共 72 个提交
+> （fix 47 / feat 10 / perf 7 / deps 3 / 其余 test 2 + refactor/chore/build 各 1），其中触及 `easytier-core` 34 个、
+> `easytier-proto` 5 个；安全模式相关仅 `4efa852` / `f16ab65` / `db03ec3` / `4f73dab` 4 个（集中 12-13～12-14）。
+> 上游当前主线为内核性能（RPC / tunnel / OSPF / map）与跨子系统健壮性修复；开放 PR 方向为 DERP overlay peers
+> （#3009–#3012）、可插拔外部 transport（#2935）、foreign-network 中继流量统计/配额（#2998）、zone-scoped meshing
+> （#2960）、HTTP(S) 拉取 TOML（#2883）等大型功能（§1.5 灰名单），安全相关只剩 `#2976`/`#2979` 两个 12-13 后未动的
+> 旧 PR（与已合入 `#2980`/`#2982` 重叠，归黑名单）。
 
 ---
 
@@ -227,12 +273,16 @@
 
 1. **低风险性能/健壮性（2026-12-16 已完成）**：`f7d6fc8` → `e87a3b6` → `01905ce` 纯查询优化部分
    → `0cb3971` / `fd07fe4`。均已在本地工作区落地并记录验证情况（见 §3 表状态列）。
-2. **安全模式整体回移**（列入安全模式路线图时）：`f16ab65` → `db03ec3` → `4f73dab` 作为一组，
-   含 proto 新可选字段、能力位与测试；落地后再把 `01905ce` 的凭据信任/密钥长度校验对齐。
-   若不准备启用安全模式，这组暂不动，保持「已分析、未移植」。
+2. ~~安全模式整体回移~~ **已作废（2026-12-19）**：本仓已用 `c5d5a30` 删除上游 secure_mode 栈并改走
+   `require_e2e`（P1–P3），`f16ab65` / `db03ec3` / `4f73dab` 及上游后续安全模式提交按 §1.5 黑名单不再跟，
+   `01905ce` 未取的凭据信任校验一并放弃；**不要回移**。
 3. **12-10～12-12 补查项**：`5c6fc28`（KCP/SOCKS5 修复）按内核 P2 排期；`454979c` / `92523c8` /
    `0d77b45` 是功能新增、`5bcac06` 是依赖刷新，按需求再排；`0897615` / 其它 web、go 提交不适用，
    `176eca1` 已满足。
+4. **12-17～12-19 新合入 9 个（§3.3，待评估，水位仍 `f7d6fc8`）**：`a231619` / `0fbd4e8` 为 §3.2 移植项的
+   合入版，核对与 PR head 无增量即关项；白名单候选 `5f91dbd`、`8651be7`、`ebfaa34`、`614150a`、`9c5421a` 按 §1.2
+   逐条读 diff 评估（`9c5421a` 涉 OSPF 有序表，需按 §1.3 P1 门禁跑高并发 stress；`614150a` 注意与仍开放的
+   `#2986` 是否成组）；`e4099d3` 仅 `quic` feature、`2134a45` 仅内核 CLI，低优先。
 
 ---
 
@@ -305,3 +355,15 @@
   流程（Scan/Assess/Port/Verify/Land）、§1.3 风险分级验证门禁与提交前检查清单、§1.4 快速路径；
   明确三方比对、先红后绿回归测试、高并发 stress、平台限制如实标注、CI 失败须先判基线/回归不得无证据
   归因 flaky 等要求。检查水位、提交结论与既有移植结果不变。
+- **2026-12-19（策略更新与上游方向核查，未改代码）**：只读核查上游方向——main 自 v2.7.1（11-15）以来
+  72 个提交（fix 47 / feat 10 / perf 7 / deps 3 / 其余 5；触及 `easytier-core` 34 个、`easytier-proto` 5 个），
+  安全模式相关仅 `4efa852` / `f16ab65` / `db03ec3` / `4f73dab` 4 个（集中 12-13～12-14）；`f7d6fc8` 之后
+  新合入 9 个（12-17～12-19）全是 perf/fix、无安全模式提交；开放 PR 方向为 DERP overlay（#3009–#3012）、
+  外部 transport（#2935）、foreign relay 配额（#2998）、zone meshing（#2960）、HTTP 配置（#2883）等大型功能。
+  据此更新文档：§1.1「安全模式 API 代差」改为「安全模式栈已删除（黑名单，`c5d5a30`，改走 `require_e2e`）」
+  并补 proto 字段撞号约束（`HandshakeRequest.e2e_required=8`、`PeerFeatureFlag.require_e2e=13`）；新增 §1.5
+  分区跟踪（黑/白/灰名单）并在 Stage 1 第 4 步加入分区分流；§2 水位行、§3.2 状态（`#3007`→`0fbd4e8`、
+  `#3001`→`a231619` 上游已合入；`#3008` 上游 12-18 有更新待复查；`#2976`/`#2979` 归黑名单；`#2987`/`#2988`
+  未进 main、`#2986` 仍开放）、§4 第 2 条作废；
+  新增 §3.3 登记新合入 9 个（待评估，水位仍为 `f7d6fc8`）；同步记录 12-17 三项移植已推送
+  （`a36dc3e`/`099fadc`/`6e657d1`，CI 随 `b2d32ff` 全绿）。未修改任何代码。
