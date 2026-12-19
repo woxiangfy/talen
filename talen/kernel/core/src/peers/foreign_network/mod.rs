@@ -94,6 +94,8 @@ fn build_foreign_peer_context(
 
     let mut feature_flags = parent_context_dyn.feature_flags();
     feature_flags.is_public_server = true;
+    // Foreign network contexts never declare or negotiate E2E.
+    feature_flags.require_e2e = false;
     feature_flags.avoid_relay_data =
         desired_foreign_avoid_relay_data(&parent_context_dyn, relay_data);
 

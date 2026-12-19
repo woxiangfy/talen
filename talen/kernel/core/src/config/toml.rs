@@ -7,6 +7,7 @@ use std::{
 };
 
 use super::DhcpConfig;
+use super::E2eConfig;
 pub use super::{EncryptionAlgorithm, gateway::PortForwardConfig};
 #[cfg(feature = "rich-config-errors")]
 use ariadne::{CharSet, Config as AriadneConfig, IndexType, Label, Report, ReportKind, Source};
@@ -150,6 +151,11 @@ pub trait ConfigLoader: Send + Sync {
         None
     }
     fn set_access_control(&self, _access_control: Option<AccessControlConfig>) {}
+
+    fn get_e2e_config(&self) -> E2eConfig {
+        E2eConfig::default()
+    }
+    fn set_e2e_config(&self, _config: E2eConfig) {}
 
     fn get_network_config_source(&self) -> ConfigSource {
         ConfigSource::User
@@ -426,6 +432,7 @@ struct Config {
     stun_servers_v6: Option<Vec<String>>,
 
     access_control: Option<AccessControlConfig>,
+    e2e: Option<E2eConfig>,
     source: Option<ConfigSourceConfig>,
 }
 
@@ -979,6 +986,14 @@ impl ConfigLoader for TomlConfig {
         self.config.lock().unwrap().access_control = access_control;
     }
 
+    fn get_e2e_config(&self) -> E2eConfig {
+        self.config.lock().unwrap().e2e.clone().unwrap_or_default()
+    }
+
+    fn set_e2e_config(&self, config: E2eConfig) {
+        self.config.lock().unwrap().e2e = Some(config);
+    }
+
     fn get_network_config_source(&self) -> ConfigSource {
         self.config
             .lock()
@@ -1457,6 +1472,56 @@ socketMark = "0"
             i32::from(CompressionAlgoPb::Zstd)
         );
         assert_eq!(reloaded_flags.socket_mark, Some(0));
+    }
+
+    #[test]
+    fn e2e_section_defaults_to_disabled_and_round_trips() {
+        let absent = TomlConfigLoader::default();
+        assert_eq!(absent.get_e2e_config(), E2eConfig::default());
+        assert!(!absent.get_e2e_config().require);
+
+        let configured = TomlConfigLoader::new_from_str(
+            r#"
+[e2e]
+require = true
+algorithms = ["aes-128-gcm", "aes-256-gcm"]
+session_max_lifetime_sec = 1800
+rekey_grace_sec = 45
+compress_min_payload_bytes = 0
+pending_queue_max_packets = 4
+pending_queue_max_bytes = 4096
+pending_queue_ttl_ms = 500
+"#,
+        )
+        .unwrap();
+        let e2e = configured.get_e2e_config();
+        assert!(e2e.require);
+        assert_eq!(
+            e2e.algorithms,
+            [
+                crate::config::E2eAlgorithm::Aes128Gcm,
+                crate::config::E2eAlgorithm::Aes256Gcm
+            ]
+        );
+        assert_eq!(e2e.session_max_lifetime_sec, 1800);
+        assert_eq!(e2e.rekey_grace_sec, 45);
+        assert_eq!(e2e.compress_min_payload_bytes, 0);
+        assert_eq!(e2e.pending_queue_max_packets, 4);
+        assert_eq!(e2e.pending_queue_max_bytes, 4096);
+        assert_eq!(e2e.pending_queue_ttl_ms, 500);
+
+        #[cfg(feature = "config-write")]
+        {
+            let dumped = configured.dump();
+            assert!(dumped.contains("[e2e]"), "{dumped}");
+            assert_eq!(
+                TomlConfigLoader::new_from_str(&dumped)
+                    .unwrap()
+                    .get_e2e_config(),
+                e2e
+            );
+            assert!(!TomlConfigLoader::default().dump().contains("[e2e]"));
+        }
     }
 
     #[test]

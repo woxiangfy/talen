@@ -198,6 +198,8 @@ impl CoreInstanceConfig {
         let instance_id = config.get_id();
         let identity: crate::config::NetworkIdentity = config.get_network_identity().into();
         let network_name = identity.network_name.clone();
+        let e2e = config.get_e2e_config();
+        e2e.validate_for_network(identity.network_secret.as_deref())?;
         let socket_context = SocketContext::default()
             .with_socket_mark(flags.socket_mark)
             .with_netns(config.get_netns().map(NetNamespace::new));
@@ -268,6 +270,7 @@ impl CoreInstanceConfig {
                     MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK,
                 hmac_secret_digest: false,
                 access_control: access_control.clone(),
+                e2e: e2e.clone(),
             });
         if let Some(access_control) = &access_control {
             let policy_enabled =
@@ -654,6 +657,67 @@ disable_p2p = true
             1
         );
         assert!(normalized.peer.snapshot.flags.disable_p2p);
+    }
+
+    #[test]
+    fn e2e_require_requires_network_secret_and_maps_to_route_feature_flag() {
+        let config = TomlConfig::new_from_str(
+            r#"
+[network_identity]
+network_name = "e2e-net"
+network_secret = "e2e-secret"
+
+[e2e]
+require = true
+"#,
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        assert!(normalized.peer.snapshot.e2e.require);
+        assert!(normalized.peer.snapshot.runtime.feature_flags.require_e2e);
+
+        let without_secret = TomlConfig::new_from_str(
+            r#"
+[network_identity]
+network_name = "e2e-net"
+network_secret = ""
+
+[e2e]
+require = true
+"#,
+        )
+        .unwrap();
+        let error = CoreInstanceConfig::from_toml(&without_secret).unwrap_err();
+        assert!(error.to_string().contains("network_secret"), "{error}");
+
+        let default = CoreInstanceConfig::from_toml(&TomlConfig::default()).unwrap();
+        assert!(!default.peer.snapshot.e2e.require);
+        assert!(!default.peer.snapshot.runtime.feature_flags.require_e2e);
+    }
+
+    #[test]
+    fn e2e_rejects_empty_or_unknown_algorithm_lists() {
+        let config = TomlConfig::new_from_str(
+            r#"
+[network_identity]
+network_name = "e2e-net"
+network_secret = "e2e-secret"
+
+[e2e]
+algorithms = []
+"#,
+        )
+        .unwrap();
+        let error = CoreInstanceConfig::from_toml(&config).unwrap_err();
+        assert!(error.to_string().contains("algorithms"), "{error}");
+
+        let unknown = TomlConfig::new_from_str(
+            r#"
+[e2e]
+algorithms = ["chacha20"]
+"#,
+        );
+        assert!(unknown.is_err());
     }
 
     #[test]

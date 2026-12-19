@@ -11,7 +11,7 @@ use talen_proto::common::{Flags, PeerFeatureFlag, StunInfo};
 
 use crate::proto::acl::{Acl, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule};
 
-use super::{AccessControlConfig, CoreConfig, NetworkIdentity};
+use super::{AccessControlConfig, CoreConfig, E2eConfig, NetworkIdentity};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AclRuleConfig {
@@ -234,6 +234,9 @@ pub struct PeerRuntimeSnapshot {
     pub max_direct_conns_per_peer_in_foreign_network: usize,
     pub hmac_secret_digest: bool,
     pub access_control: Option<AccessControlConfig>,
+    /// E2E policy for this network context. Foreign contexts always carry the
+    /// default (disabled) configuration.
+    pub e2e: E2eConfig,
 }
 
 impl PeerRuntimeSnapshot {
@@ -250,6 +253,7 @@ impl PeerRuntimeSnapshot {
             max_direct_conns_per_peer_in_foreign_network: 3,
             hmac_secret_digest: false,
             access_control: None,
+            e2e: E2eConfig::default(),
         }
     }
 }

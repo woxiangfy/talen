@@ -57,6 +57,7 @@ pub(crate) struct NoopPeerContext {
     network_identity: NetworkIdentity,
     flags: Flags,
     acl_group_declarations: Vec<crate::config::peers::PeerGroupIdentity>,
+    e2e: crate::config::E2eConfig,
 }
 
 impl NoopPeerContext {
@@ -65,6 +66,7 @@ impl NoopPeerContext {
             network_identity,
             flags: Flags::default(),
             acl_group_declarations: Vec::new(),
+            e2e: crate::config::E2eConfig::default(),
         }
     }
 
@@ -78,6 +80,11 @@ impl NoopPeerContext {
         declarations: Vec<crate::config::peers::PeerGroupIdentity>,
     ) -> Self {
         self.acl_group_declarations = declarations;
+        self
+    }
+
+    pub(crate) fn with_e2e_config(mut self, e2e: crate::config::E2eConfig) -> Self {
+        self.e2e = e2e;
         self
     }
 }
@@ -99,6 +106,10 @@ impl PeerContext for NoopPeerContext {
 
     fn acl_group_declarations(&self) -> Vec<crate::config::peers::PeerGroupIdentity> {
         self.acl_group_declarations.clone()
+    }
+
+    fn e2e_config(&self) -> crate::config::E2eConfig {
+        self.e2e.clone()
     }
 }
 

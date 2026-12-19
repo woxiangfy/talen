@@ -125,6 +125,15 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
 
     set_network_flags(&mut result, config.get_flags_patch());
     result.acl = config.get_acl();
+    let e2e = config.get_e2e_config();
+    result.e2e_require = Some(e2e.require);
+    result.e2e_algorithms = e2e.algorithms.iter().map(ToString::to_string).collect();
+    result.e2e_session_max_lifetime_sec = Some(e2e.session_max_lifetime_sec);
+    result.e2e_rekey_grace_sec = Some(e2e.rekey_grace_sec);
+    result.e2e_compress_min_payload_bytes = Some(e2e.compress_min_payload_bytes as u64);
+    result.e2e_pending_queue_max_packets = Some(e2e.pending_queue_max_packets as u64);
+    result.e2e_pending_queue_max_bytes = Some(e2e.pending_queue_max_bytes as u64);
+    result.e2e_pending_queue_ttl_ms = Some(e2e.pending_queue_ttl_ms);
 
     result
 }

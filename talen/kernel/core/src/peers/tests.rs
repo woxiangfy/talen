@@ -79,11 +79,11 @@ async fn peer_conn_handshake_over_memory_tunnel() {
     assert_eq!(server.get_peer_id(), 1);
     assert_eq!(
         client.get_conn_info().features,
-        ["liveness-echo-v1", "access-card-v1"]
+        ["liveness-echo-v1", "access-card-v1", "talen-e2e-v1"]
     );
     assert_eq!(
         server.get_conn_info().features,
-        ["liveness-echo-v1", "access-card-v1"]
+        ["liveness-echo-v1", "access-card-v1", "talen-e2e-v1"]
     );
 }
 
@@ -471,6 +471,7 @@ struct CardAuthTestContext {
     stats: StatsManager,
     /// Every rejection reason passed to `card_auth_reject_counter`, in order.
     reject_reasons: Arc<Mutex<Vec<&'static str>>>,
+    e2e: crate::config::E2eConfig,
 }
 
 impl Default for CardAuthTestContext {
@@ -480,6 +481,7 @@ impl Default for CardAuthTestContext {
             manager: None,
             stats: StatsManager::new(),
             reject_reasons: Arc::new(Mutex::new(Vec::new())),
+            e2e: crate::config::E2eConfig::default(),
         }
     }
 }
@@ -491,6 +493,10 @@ impl PeerContext for CardAuthTestContext {
 
     fn access_control(&self) -> Option<AccessControlConfig> {
         self.policy.clone()
+    }
+
+    fn e2e_config(&self) -> crate::config::E2eConfig {
+        self.e2e.clone()
     }
 
     fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
@@ -524,6 +530,25 @@ async fn card_auth_handshake_pair(
     client_ret.unwrap();
     server_ret.unwrap();
     (client, server)
+}
+
+#[tokio::test]
+async fn handshake_exchanges_e2e_capability_and_requirement_flag() {
+    let client_ctx = CardAuthTestContext {
+        e2e: crate::config::E2eConfig {
+            require: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (client, server) = card_auth_handshake_pair(client_ctx, Default::default()).await;
+
+    assert!(client.remote_supports_e2e());
+    assert!(server.remote_supports_e2e());
+    // The server observes the client's declaration; the relaxed server
+    // advertises `false` back.
+    assert!(server.remote_e2e_required());
+    assert!(!client.remote_e2e_required());
 }
 
 #[tokio::test]

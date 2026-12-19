@@ -78,6 +78,7 @@ pub struct PeerRuntimeSnapshotInput {
     pub max_direct_conns_per_peer_in_foreign_network: usize,
     pub hmac_secret_digest: bool,
     pub access_control: Option<crate::config::AccessControlConfig>,
+    pub e2e: crate::config::E2eConfig,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,6 +127,7 @@ impl PeerRuntimeSnapshot {
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
             access_control,
+            e2e,
         } = input;
         let feature_flags = PeerFeatureFlag {
             kcp_input: !flags.disable_kcp_input,
@@ -136,6 +138,7 @@ impl PeerRuntimeSnapshot {
             need_p2p: flags.need_p2p,
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
+            require_e2e: e2e.require,
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
@@ -183,6 +186,7 @@ impl PeerRuntimeSnapshot {
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
             access_control,
+            e2e,
         }
     }
 
@@ -455,6 +459,15 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    /// Per-node E2E policy; defaults to disabled (`require = false`).
+    fn e2e_config(&self) -> crate::config::E2eConfig {
+        crate::config::E2eConfig::default()
+    }
+
+    fn require_e2e(&self) -> bool {
+        self.e2e_config().require
+    }
+
     /// Access-card manager when a card store is configured.
     fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
         None
@@ -636,6 +649,10 @@ impl PeerContext for CorePeerContext {
         self.snapshot().access_control.clone()
     }
 
+    fn e2e_config(&self) -> crate::config::E2eConfig {
+        self.snapshot().e2e.clone()
+    }
+
     fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {
         self.access_cards.clone()
     }
@@ -716,6 +733,7 @@ impl PeerContext for CorePeerContext {
         flags.avoid_relay_data = snapshot.flags.disable_relay_data
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
+        flags.require_e2e = snapshot.e2e.require;
         flags
     }
 
@@ -956,6 +974,7 @@ pub(crate) mod tests {
             ospf_update_my_foreign_network_interval_sec: 17,
             max_direct_conns_per_peer_in_foreign_network: 5,
             hmac_secret_digest: true,
+            e2e: crate::config::E2eConfig::default(),
         }
     }
 
@@ -1052,6 +1071,29 @@ pub(crate) mod tests {
                 group_secret: "ops-secret".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn host_input_projects_e2e_declaration_into_feature_flag_and_context() {
+        let baseline =
+            PeerRuntimeSnapshot::from_host_input(host_snapshot_input(Flags::default(), None));
+        assert!(!baseline.e2e.require);
+        assert!(!baseline.runtime.feature_flags.require_e2e);
+
+        let mut input = host_snapshot_input(Flags::default(), None);
+        input.e2e.require = true;
+        let snapshot = PeerRuntimeSnapshot::from_host_input(input);
+        assert!(snapshot.e2e.require);
+        assert!(snapshot.runtime.feature_flags.require_e2e);
+
+        let context = CorePeerContext::new(
+            submitted_config(snapshot),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+        assert!(context.require_e2e());
+        assert!(context.e2e_config().require);
+        assert!(context.feature_flags().require_e2e);
     }
 
     #[test]

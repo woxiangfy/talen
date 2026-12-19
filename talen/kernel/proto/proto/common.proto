@@ -262,6 +262,9 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
+  // Peer declares it requires E2E-protected data plane (advisory routing hint,
+  // never a security authority; stripped flags may at most cause drops).
+  bool require_e2e = 13;
 
   // 8 (is_credential_peer) / 12 (secure_mode) removed with the secure_mode
   // credential ecosystem; numbers kept reserved, never reused.

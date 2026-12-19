@@ -998,6 +998,104 @@ source = "web"
         instance.stop().await;
     }
 
+    #[cfg(feature = "management")]
+    #[tokio::test]
+    async fn e2e_require_patch_hot_updates_runtime_and_feature_flag() {
+        use talen_proto::api::config::InstanceConfigPatch;
+
+        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
+        let config = TomlConfig::new_from_str(
+            r#"
+instance_name = "e2e-patch"
+
+[network_identity]
+network_name = "e2e-network"
+network_secret = "network-secret"
+"#,
+        )
+        .unwrap();
+        let instance =
+            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
+        instance.start().await.unwrap();
+        let initial = instance.runtime_config.snapshot();
+        assert!(!initial.peer.e2e.require);
+        assert!(!initial.peer.runtime.feature_flags.require_e2e);
+
+        crate::management::apply_config_patch(
+            &instance,
+            InstanceConfigPatch {
+                e2e_require: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(instance.toml_config().unwrap().get_e2e_config().require);
+        let enabled = instance.runtime_config.snapshot();
+        assert!(enabled.peer.e2e.require);
+        assert!(enabled.peer.runtime.feature_flags.require_e2e);
+
+        crate::management::apply_config_patch(
+            &instance,
+            InstanceConfigPatch {
+                e2e_require: Some(false),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(!instance.toml_config().unwrap().get_e2e_config().require);
+        let disabled = instance.runtime_config.snapshot();
+        assert!(!disabled.peer.e2e.require);
+        assert!(!disabled.peer.runtime.feature_flags.require_e2e);
+        instance.stop().await;
+    }
+
+    #[cfg(feature = "management")]
+    #[tokio::test]
+    async fn e2e_require_patch_without_network_secret_is_rejected() {
+        use talen_proto::api::config::InstanceConfigPatch;
+
+        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
+        let config = TomlConfig::new_from_str(
+            r#"
+instance_name = "e2e-patch-no-secret"
+
+[network_identity]
+network_name = "e2e-network"
+"#,
+        )
+        .unwrap();
+        let instance =
+            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
+        instance.start().await.unwrap();
+
+        let error = crate::management::apply_config_patch(
+            &instance,
+            InstanceConfigPatch {
+                e2e_require: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("network_secret"),
+            "unexpected config patch error: {error:#}"
+        );
+        assert!(!instance.toml_config().unwrap().get_e2e_config().require);
+        let snapshot = instance.runtime_config.snapshot();
+        assert!(!snapshot.peer.e2e.require);
+        assert!(!snapshot.peer.runtime.feature_flags.require_e2e);
+        instance.stop().await;
+    }
+
     #[cfg(all(feature = "management", feature = "vpn-portal"))]
     #[tokio::test]
     async fn portal_client_patch_restores_durable_state_after_failures() {

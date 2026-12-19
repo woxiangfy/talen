@@ -311,6 +311,9 @@ message HandshakeRequest {
   // Sender will issue an access-card challenge after the base handshake for
   // this connection role. Dynamic per-connection policy, not a capability.
   optional bool card_auth_required = 7;
+  // Sender requires end-to-end encrypted data-plane sessions with this peer.
+  // Dynamic policy (hot-updatable), not a capability; older peers ignore it.
+  optional bool e2e_required = 8;
 }
 
 // Access-card authentication payloads, carried as peer-manager packets

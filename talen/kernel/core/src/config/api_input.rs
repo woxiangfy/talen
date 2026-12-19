@@ -143,6 +143,7 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "port_forward",
     "acl",
     "access_control",
+    "e2e",
 ];
 
 #[cfg(all(
@@ -457,6 +458,51 @@ impl NetworkConfigExt for NetworkConfig {
             }));
         }
 
+        if self.e2e_require.is_some()
+            || !self.e2e_algorithms.is_empty()
+            || self.e2e_session_max_lifetime_sec.is_some()
+            || self.e2e_rekey_grace_sec.is_some()
+            || self.e2e_compress_min_payload_bytes.is_some()
+            || self.e2e_pending_queue_max_packets.is_some()
+            || self.e2e_pending_queue_max_bytes.is_some()
+            || self.e2e_pending_queue_ttl_ms.is_some()
+        {
+            let mut e2e = cfg.get_e2e_config();
+            if let Some(require) = self.e2e_require {
+                e2e.require = require;
+            }
+            if !self.e2e_algorithms.is_empty() {
+                e2e.algorithms = self
+                    .e2e_algorithms
+                    .iter()
+                    .map(|algorithm| algorithm.parse())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| anyhow::anyhow!("invalid [e2e] algorithm: {error}"))?;
+            }
+            if let Some(value) = self.e2e_session_max_lifetime_sec {
+                e2e.session_max_lifetime_sec = value;
+            }
+            if let Some(value) = self.e2e_rekey_grace_sec {
+                e2e.rekey_grace_sec = value;
+            }
+            if let Some(value) = self.e2e_compress_min_payload_bytes {
+                e2e.compress_min_payload_bytes = usize::try_from(value)
+                    .context("e2e compress_min_payload_bytes does not fit in usize")?;
+            }
+            if let Some(value) = self.e2e_pending_queue_max_packets {
+                e2e.pending_queue_max_packets = usize::try_from(value)
+                    .context("e2e pending_queue_max_packets does not fit in usize")?;
+            }
+            if let Some(value) = self.e2e_pending_queue_max_bytes {
+                e2e.pending_queue_max_bytes = usize::try_from(value)
+                    .context("e2e pending_queue_max_bytes does not fit in usize")?;
+            }
+            if let Some(value) = self.e2e_pending_queue_ttl_ms {
+                e2e.pending_queue_ttl_ms = value;
+            }
+            cfg.set_e2e_config(e2e);
+        }
+
         if let Some(ipv6_public_addr_provider) = self.ipv6_public_addr_provider {
             cfg.set_ipv6_public_addr_provider(ipv6_public_addr_provider);
         }
@@ -668,6 +714,15 @@ impl NetworkConfigExt for NetworkConfig {
                 .card_store_file
                 .map(|path| path.to_string_lossy().into_owned());
         }
+        let e2e = config.get_e2e_config();
+        result.e2e_require = Some(e2e.require);
+        result.e2e_algorithms = e2e.algorithms.iter().map(ToString::to_string).collect();
+        result.e2e_session_max_lifetime_sec = Some(e2e.session_max_lifetime_sec);
+        result.e2e_rekey_grace_sec = Some(e2e.rekey_grace_sec);
+        result.e2e_compress_min_payload_bytes = Some(e2e.compress_min_payload_bytes as u64);
+        result.e2e_pending_queue_max_packets = Some(e2e.pending_queue_max_packets as u64);
+        result.e2e_pending_queue_max_bytes = Some(e2e.pending_queue_max_bytes as u64);
+        result.e2e_pending_queue_ttl_ms = Some(e2e.pending_queue_ttl_ms);
         set_network_flags(&mut result, config.get_flags_patch());
         result.acl = config.get_acl();
 
@@ -1396,5 +1451,72 @@ disableP2p = false
             Some(false)
         );
         assert!(flags.get("disableP2p").is_none());
+    }
+
+    #[test]
+    fn e2e_fields_round_trip_through_network_config() {
+        let input = NetworkConfig {
+            e2e_require: Some(true),
+            e2e_algorithms: vec!["aes-128-gcm".to_owned()],
+            e2e_session_max_lifetime_sec: Some(900),
+            e2e_rekey_grace_sec: Some(12),
+            e2e_compress_min_payload_bytes: Some(0),
+            e2e_pending_queue_max_packets: Some(3),
+            e2e_pending_queue_max_bytes: Some(2048),
+            e2e_pending_queue_ttl_ms: Some(750),
+            ..standalone_config()
+        };
+        let config = input.gen_config().unwrap();
+        let e2e = config.get_e2e_config();
+        assert!(e2e.require);
+        assert_eq!(e2e.algorithms, [crate::config::E2eAlgorithm::Aes128Gcm]);
+        assert_eq!(e2e.session_max_lifetime_sec, 900);
+        assert_eq!(e2e.rekey_grace_sec, 12);
+        assert_eq!(e2e.compress_min_payload_bytes, 0);
+        assert_eq!(e2e.pending_queue_max_packets, 3);
+        assert_eq!(e2e.pending_queue_max_bytes, 2048);
+        assert_eq!(e2e.pending_queue_ttl_ms, 750);
+
+        let output = NetworkConfig::new_from_config(&config).unwrap();
+        assert_eq!(output.e2e_require, Some(true));
+        assert_eq!(output.e2e_algorithms, ["aes-128-gcm"]);
+        assert_eq!(output.e2e_session_max_lifetime_sec, Some(900));
+        assert_eq!(output.e2e_rekey_grace_sec, Some(12));
+        assert_eq!(output.e2e_compress_min_payload_bytes, Some(0));
+        assert_eq!(output.e2e_pending_queue_max_packets, Some(3));
+        assert_eq!(output.e2e_pending_queue_max_bytes, Some(2048));
+        assert_eq!(output.e2e_pending_queue_ttl_ms, Some(750));
+
+        assert!(
+            NetworkConfig {
+                e2e_algorithms: vec!["chacha20".to_owned()],
+                ..standalone_config()
+            }
+            .gen_config()
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "browser-config")]
+    #[test]
+    fn browser_merge_preserves_e2e_tuning_when_switching_require() {
+        let original = r#"
+[network_identity]
+network_name = "e2e-net"
+network_secret = "secret"
+
+[e2e]
+require = false
+session_max_lifetime_sec = 1200
+"#;
+        let parsed = TomlConfigLoader::new_from_str(original).unwrap();
+        let mut network_config = NetworkConfig::new_from_config(&parsed).unwrap();
+        network_config.e2e_require = Some(true);
+
+        let merged = merge_network_config_toml(original, &network_config).unwrap();
+        let parsed = TomlConfigLoader::new_from_str(&merged).unwrap();
+        let e2e = parsed.get_e2e_config();
+        assert!(e2e.require);
+        assert_eq!(e2e.session_max_lifetime_sec, 1200);
     }
 }

@@ -121,6 +121,15 @@ message NetworkConfig {
   optional bool access_card_require_card = 81;
   optional bool access_card_verify_card_on_outbound = 82;
   optional string access_card_card_store_file = 83;
+  // E2E declaration switch and tuning (`[e2e]` section).
+  optional bool e2e_require = 84;
+  repeated string e2e_algorithms = 85;
+  optional uint64 e2e_session_max_lifetime_sec = 86;
+  optional uint64 e2e_rekey_grace_sec = 87;
+  optional uint64 e2e_compress_min_payload_bytes = 88;
+  optional uint64 e2e_pending_queue_max_packets = 89;
+  optional uint64 e2e_pending_queue_max_bytes = 90;
+  optional uint64 e2e_pending_queue_ttl_ms = 91;
 
   // 71 (managed_credentials) removed with the secure_mode credential ecosystem.
   reserved 71;

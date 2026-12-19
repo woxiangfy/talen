@@ -34,7 +34,7 @@ use crate::peers::{
     traffic_metrics::data_packet_payload_len,
 };
 use crate::{
-    config::PeerId,
+    config::{E2E_FEATURE, PeerId},
     foundation::stats::CounterHandle,
     packet::{PacketType, ZCPacket},
     peers::error::Error,
@@ -232,6 +232,7 @@ impl PeerConn {
         let mut features = vec![
             LIVENESS_ECHO_FEATURE.to_owned(),
             ACCESS_CARD_FEATURE.to_owned(),
+            E2E_FEATURE.to_owned(),
         ];
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());
@@ -376,13 +377,18 @@ impl PeerConn {
         is_client: bool,
     ) -> Result<(), Error> {
         let network = self.context.network_identity();
+        let network_name = network_name_override.unwrap_or_else(|| network.network_name.clone());
+        // Declare the local requirement only for same-network handshakes; a
+        // foreign-network reply (`fg-*` echo name) never carries `require_e2e`.
+        let e2e_required = network_name == network.network_name && self.context.require_e2e();
         let mut req = HandshakeRequest {
             magic: MAGIC,
             my_peer_id: self.my_peer_id,
             version: VERSION,
             features: self.local_features(),
-            network_name: network_name_override.unwrap_or_else(|| network.network_name.clone()),
+            network_name,
             card_auth_required: Some(self.card_auth_required_as(is_client)),
+            e2e_required: Some(e2e_required),
             ..Default::default()
         };
 
@@ -851,6 +857,42 @@ impl PeerConn {
         self.info
             .as_ref()
             .is_some_and(|info| info.features.iter().any(|f| f == ACCESS_CARD_FEATURE))
+    }
+
+    pub(crate) fn remote_supports_e2e(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|info| info.features.iter().any(|f| f == E2E_FEATURE))
+    }
+
+    /// The peer's `e2e_required` declaration learned from the handshake.
+    /// Consumed by session negotiation in the next E2E milestone.
+    #[allow(dead_code)]
+    pub(crate) fn remote_e2e_required(&self) -> bool {
+        self.info
+            .as_ref()
+            .and_then(|info| info.e2e_required)
+            .unwrap_or(false)
+    }
+
+    /// Direct-connection admission for the E2E declaration: a node that
+    /// requires E2E rejects peers whose handshake lacks `talen-e2e-v1`.
+    /// Runs before access-card auth and PeerMap registration; attached-ring
+    /// connections are exempt.
+    pub(crate) fn check_e2e_direct_admission(&self) -> Result<(), Error> {
+        if self.is_attached() || !self.context.require_e2e() {
+            return Ok(());
+        }
+        if self.remote_supports_e2e() {
+            return Ok(());
+        }
+        tracing::info!(
+            peer_id = ?self.get_peer_id(),
+            "peer does not support {E2E_FEATURE}; rejecting e2e-required connection"
+        );
+        Err(Error::WaitRespError(format!(
+            "peer does not support {E2E_FEATURE}; rejecting e2e-required connection"
+        )))
     }
 
     async fn send_card_packet<T: Message + Debug>(
@@ -1463,5 +1505,54 @@ mod tests {
             );
             assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
         }
+    }
+
+    #[tokio::test]
+    async fn e2e_direct_admission_rejects_legacy_peers_and_exempts_attached() {
+        use crate::config::E2eConfig;
+
+        let require_ctx = || {
+            NoopPeerContext::default().with_e2e_config(E2eConfig {
+                require: true,
+                ..Default::default()
+            })
+        };
+        let make = |ctx: NoopPeerContext, origin: PeerConnectionOrigin| {
+            let (tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+            PeerConn::new_with_peer_id_hint_and_origin(1, Arc::new(ctx), tunnel, None, origin)
+        };
+        let remote_info = |features: Vec<&str>| HandshakeRequest {
+            magic: MAGIC,
+            my_peer_id: 2,
+            version: VERSION,
+            features: features.into_iter().map(ToOwned::to_owned).collect(),
+            network_secret_digest: vec![0u8; std::mem::size_of::<NetworkSecretDigest>()],
+            ..Default::default()
+        };
+
+        let mut conn = make(require_ctx(), PeerConnectionOrigin::Listener);
+        assert!(conn.check_e2e_direct_admission().is_err());
+        conn.info = Some(remote_info(vec!["liveness-echo-v1"]));
+        assert!(!conn.remote_supports_e2e());
+        assert!(conn.check_e2e_direct_admission().is_err());
+        conn.info = Some(remote_info(vec![E2E_FEATURE]));
+        assert!(conn.remote_supports_e2e());
+        assert!(conn.check_e2e_direct_admission().is_ok());
+
+        let mut attached = make(require_ctx(), PeerConnectionOrigin::Attached);
+        attached.info = Some(remote_info(Vec::new()));
+        assert!(attached.check_e2e_direct_admission().is_ok());
+
+        let mut relaxed = make(NoopPeerContext::default(), PeerConnectionOrigin::Listener);
+        relaxed.info = Some(remote_info(Vec::new()));
+        assert!(relaxed.check_e2e_direct_admission().is_ok());
+    }
+
+    #[tokio::test]
+    async fn local_features_advertise_e2e_capability_and_required_flag_tracks_context() {
+        let (tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+        let conn = PeerConn::new(1, Arc::new(NoopPeerContext::default()), tunnel);
+        assert!(conn.local_features().iter().any(|f| f == E2E_FEATURE));
+        assert!(!conn.context.require_e2e());
     }
 }

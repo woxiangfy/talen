@@ -114,6 +114,9 @@ where
             prefer_peer_relay: patch.prefer_peer_relay,
             ..Default::default()
         });
+        if let Some(require) = patch.e2e_require {
+            patch_e2e(&candidate, require);
+        }
         if let Some(enabled) = patch.ipv6_public_addr_provider {
             candidate.set_ipv6_public_addr_provider(enabled);
             provider_config_changed = true;
@@ -197,6 +200,12 @@ where
     #[cfg(not(feature = "public-ipv6-provider"))]
     let _ = provider_config_changed;
     Ok(())
+}
+
+fn patch_e2e(config: &TomlConfig, require: bool) {
+    let mut e2e = config.get_e2e_config();
+    e2e.require = require;
+    config.set_e2e_config(e2e);
 }
 
 fn patch_dns(
@@ -609,6 +618,29 @@ mod tests {
                 groups: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn e2e_patch_flips_require_and_preserves_tuning() {
+        let config = TomlConfig::new_from_str(
+            r#"
+[e2e]
+session_max_lifetime_sec = 1200
+algorithms = ["aes-128-gcm"]
+"#,
+        )
+        .unwrap();
+        assert!(!config.get_e2e_config().require);
+
+        patch_e2e(&config, true);
+        let enabled = config.get_e2e_config();
+        assert!(enabled.require);
+        assert_eq!(enabled.session_max_lifetime_sec, 1200);
+        assert_eq!(enabled.algorithms, [crate::config::E2eAlgorithm::Aes128Gcm]);
+
+        patch_e2e(&config, false);
+        assert!(!config.get_e2e_config().require);
+        assert_eq!(config.get_e2e_config().session_max_lifetime_sec, 1200);
     }
 
     #[test]

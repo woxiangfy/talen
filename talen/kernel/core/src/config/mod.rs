@@ -6,6 +6,7 @@ pub mod api;
 pub mod api_input;
 mod dhcp;
 pub mod dns;
+pub mod e2e;
 mod encryption;
 pub mod gateway;
 pub mod peers;
@@ -14,6 +15,7 @@ pub mod toml;
 
 pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
+pub use e2e::{E2E_FEATURE, E2eAlgorithm, E2eConfig};
 pub use encryption::EncryptionAlgorithm;
 pub use toml::AccessControlConfig;
 

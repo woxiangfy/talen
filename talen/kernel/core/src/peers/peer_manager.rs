@@ -381,6 +381,11 @@ pub(crate) async fn add_new_peer_conn(
         ));
     }
 
+    // E2E direct-connection admission: a node declaring `[e2e] require = true`
+    // rejects peers whose handshake lacks the `talen-e2e-v1` capability. Runs
+    // before card auth and PeerMap registration; attached ring is exempt.
+    peer_conn.check_e2e_direct_admission()?;
+
     // Access-card admission (plan 5.1): after identity checks,
     // before PeerMap registration. Attached-ring channels are exempt.
     // Always invoke the auth phase for non-exempt connections, even without a
