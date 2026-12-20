@@ -50,6 +50,15 @@ where
     // expand and validate every instance before any of them starts.
     let prepared = prepare_entry(&options)?;
     init_logging(&prepared.log)?;
+    // The rolling file sink buffers lines and flushes on a short timer; flush
+    // explicitly on every exit path of this function (including errors).
+    struct FlushLogOnDrop;
+    impl Drop for FlushLogOnDrop {
+        fn drop(&mut self) {
+            et_log::flush();
+        }
+    }
+    let _flush_log = FlushLogOnDrop;
     let instances = entry::expand_instances(&prepared.entry, &options.config)?;
 
     // Reserve the query endpoint before touching the network. A duplicate

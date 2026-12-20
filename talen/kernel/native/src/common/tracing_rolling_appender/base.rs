@@ -79,7 +79,7 @@ pub struct RollingFileAppenderBaseBuilder {
     filename: String,
     max_filecount: usize,
     current_filesize: u64,
-    writer_opt: Option<LineWriter<File>>,
+    writer_opt: Option<BufWriter<File>>,
 }
 
 impl Default for RollingFileAppenderBaseBuilder {

@@ -90,8 +90,21 @@ impl tracing::Subscriber for EventSubscriber {
     fn exit(&self, _span: &Id) {}
 
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
-        if metadata.is_event() {
-            Interest::sometimes()
+        if !metadata.is_event() {
+            return Interest::never();
+        }
+        // When neither sink can be reloaded at runtime, a callsite's enabled
+        // state is fixed for the process lifetime. Caching it here lets
+        // tracing skip disabled callsites (e.g. debug/trace at the default
+        // info level) without an `enabled` round-trip on every event.
+        if self.logger.file.dynamic() {
+            return Interest::sometimes();
+        }
+        if self
+            .logger
+            .enabled(metadata.target(), tracing_level(metadata.level()))
+        {
+            Interest::always()
         } else {
             Interest::never()
         }

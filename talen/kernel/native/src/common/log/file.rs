@@ -10,7 +10,7 @@ use crate::common::{
 };
 
 use super::level_rank;
-use super::{TargetFilter, format_line, level_is_enabled, parse_level};
+use super::{level_is_enabled, parse_level};
 
 pub(super) struct FileSink {
     output: Option<FileOutput>,
@@ -25,7 +25,6 @@ struct FileOutput {
 
 struct FileState {
     level: LevelFilter,
-    filter: TargetFilter,
 }
 
 impl FileSink {
@@ -37,6 +36,12 @@ impl FileSink {
     }
 
     pub(super) fn from_config(config: FileLoggerConfig, reload: bool) -> anyhow::Result<Self> {
+        // The file level comes from the explicit setting alone. `RUST_LOG` is a
+        // console convenience; letting it reach the file sink means an operator
+        // who asked for `info` gets an almost empty log file because the
+        // environment happens to set `RUST_LOG=warn`, with nothing in the log
+        // to explain why. For the same reason the file sink uses no target
+        // prefix filters: one default level for every target.
         let level = config
             .level
             .as_deref()
@@ -59,30 +64,24 @@ impl FileSink {
             .build()
             .context("failed to initialize rolling file appender")?;
 
-        let filter = file_filter(level);
-        let max_level = AtomicU8::new(level_rank(filter.max_level()));
+        let max_level = AtomicU8::new(level_rank(level));
         Ok(Self {
             output: Some(FileOutput {
                 appender: FileAppenderWrapper::new(file_appender),
                 max_level,
-                state: parking_lot::RwLock::new(FileState { level, filter }),
+                state: parking_lot::RwLock::new(FileState { level }),
             }),
             reload,
         })
     }
 
-    pub(super) fn enabled(&self, target: &str, level: Level) -> bool {
-        self.output.as_ref().is_some_and(|output| {
-            level_is_enabled(output.max_level.load(Ordering::Acquire), level)
-                && output.state.read().filter.enabled(target, level)
-        })
-    }
-
-    pub(super) fn max_level(&self) -> LevelFilter {
+    pub(super) fn enabled(&self, _target: &str, level: Level) -> bool {
+        // The file sink always uses a single default level for every target,
+        // so reading `state` would only repeat the cached atomic rank check
+        // below. Skipping the RwLock keeps the per-event path lock-free.
         self.output
             .as_ref()
-            .map(|output| output.state.read().filter.max_level())
-            .unwrap_or(LevelFilter::Off)
+            .is_some_and(|output| level_is_enabled(output.max_level.load(Ordering::Acquire), level))
     }
 
     pub(super) fn max_level_rank(&self) -> u8 {
@@ -96,10 +95,9 @@ impl FileSink {
         self.reload && self.output.is_some()
     }
 
-    pub(super) fn emit(&self, timestamp: &str, level: Level, target: &str, message: &str) {
+    pub(super) fn emit_line(&self, line: &[u8], now: &chrono::DateTime<chrono::Local>) {
         if let Some(output) = &self.output {
-            let line = format_line(timestamp, level, target, message, false);
-            let _ = output.appender.write_all(line.as_bytes());
+            let _ = output.appender.write_line(line, now);
         }
     }
 
@@ -114,13 +112,11 @@ impl FileSink {
             .as_ref()
             .filter(|_| self.reload)
             .context("logger reloader is not initialized")?;
-        let filter = file_filter(level);
-        let file_max_filter = filter.max_level();
-        let file_max_level = level_rank(file_max_filter);
-        let active_max_filter = console_max_level.max(file_max_filter);
+        let file_max_level = level_rank(level);
+        let active_max_filter = console_max_level.max(level);
 
         let mut state = output.state.write();
-        *state = FileState { level, filter };
+        *state = FileState { level };
         output.max_level.store(file_max_level, Ordering::Release);
         active_max_level.store(level_rank(active_max_filter), Ordering::Release);
         log::set_max_level(active_max_filter);
@@ -150,7 +146,7 @@ impl FileSink {
     pub(super) fn assert_level_state(&self, console_max_level: u8, active_max_level: u8) {
         let output = self.output.as_ref().expect("file logger is open");
         let state = output.state.read();
-        let file_max_level = level_rank(state.filter.max_level());
+        let file_max_level = level_rank(state.level);
         assert_eq!(output.max_level.load(Ordering::Relaxed), file_max_level);
         assert_eq!(active_max_level, console_max_level.max(file_max_level));
         assert_eq!(
@@ -158,12 +154,4 @@ impl FileSink {
             console_max_level.max(file_max_level)
         );
     }
-}
-
-fn file_filter(level: LevelFilter) -> TargetFilter {
-    // The file level comes from the explicit setting alone. `RUST_LOG` is a
-    // console convenience; letting it reach the file sink means an operator who
-    // asked for `info` gets an almost empty log file because the environment
-    // happens to set `RUST_LOG=warn`, with nothing in the log to explain why.
-    TargetFilter::with_default(level)
 }

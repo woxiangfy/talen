@@ -5,8 +5,13 @@ use chrono::prelude::*;
 use std::{
     convert::TryFrom,
     fs::{self, File, OpenOptions},
-    io::{self, LineWriter, Write},
+    io::{self, BufWriter, Write},
     path::Path,
+    sync::{
+        Arc, Condvar, Mutex, Once, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 /// Determines when a file should be "rolled over".
@@ -62,10 +67,10 @@ where
     filename: String,
     max_filecount: usize,
     current_filesize: u64,
-    // Line buffering keeps a log file readable while the process runs. A plain
-    // BufWriter held whole lines in memory until the buffer filled up, which
-    // made a live node look like it was logging nothing at all.
-    writer_opt: Option<LineWriter<File>>,
+    // Larger buffering cuts per-line write syscalls. Freshness for live readers
+    // is provided by `FileAppenderWrapper`'s timed flush; callers that use the
+    // appender directly must flush explicitly (or drop it, which flushes).
+    writer_opt: Option<BufWriter<File>>,
 }
 
 impl<RC> RollingFileAppender<RC>
@@ -147,7 +152,7 @@ where
                     open_options.open(path)?
                 }
             };
-            self.writer_opt = Some(LineWriter::new(new_file));
+            self.writer_opt = Some(BufWriter::with_capacity(FILE_BUFFER_CAPACITY, new_file));
             self.current_filesize = path.metadata().map_or(0, |m| m.len());
         }
         Ok(())
@@ -194,24 +199,148 @@ where
     }
 }
 
+/// File write buffer capacity before an automatic flush happens.
+const FILE_BUFFER_CAPACITY: usize = 64 * 1024;
+/// Maximum age of buffered log bytes before the flusher writes them out.
+const FILE_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+struct FileAppenderInner {
+    appender: parking_lot::Mutex<RollingFileAppenderBase>,
+    dirty: AtomicBool,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileAppenderWrapper {
-    appender: std::sync::Arc<parking_lot::Mutex<RollingFileAppenderBase>>,
+    inner: Arc<FileAppenderInner>,
 }
 
 impl FileAppenderWrapper {
     pub fn new(appender: RollingFileAppenderBase) -> Self {
         Self {
-            appender: std::sync::Arc::new(parking_lot::Mutex::new(appender)),
+            inner: Arc::new(FileAppenderInner {
+                appender: parking_lot::Mutex::new(appender),
+                dirty: AtomicBool::new(false),
+            }),
         }
     }
 
-    pub fn write_all(&self, buf: &[u8]) -> std::io::Result<()> {
-        self.appender.lock().write_all(buf)
+    pub fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+        let result = self.inner.appender.lock().write_all(buf);
+        if result.is_ok() {
+            mark_dirty(&self.inner);
+        }
+        result
     }
 
-    pub fn flush(&self) -> std::io::Result<()> {
-        self.appender.lock().flush()
+    /// Writes a preformatted log line using an already-read timestamp so the
+    /// rolling condition does not query the clock a second time.
+    pub fn write_line(&self, buf: &[u8], now: &DateTime<Local>) -> io::Result<()> {
+        let result = self
+            .inner
+            .appender
+            .lock()
+            .write_with_datetime(buf, now)
+            .map(|_| ());
+        if result.is_ok() {
+            mark_dirty(&self.inner);
+        }
+        result
+    }
+
+    pub fn flush(&self) -> io::Result<()> {
+        flush_inner(&self.inner)
+    }
+}
+
+struct FlushRegistry {
+    appenders: Vec<Weak<FileAppenderInner>>,
+}
+
+fn registry() -> &'static (Mutex<FlushRegistry>, Condvar) {
+    static REGISTRY: OnceLock<(Mutex<FlushRegistry>, Condvar)> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        (
+            Mutex::new(FlushRegistry {
+                appenders: Vec::new(),
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+fn ensure_flusher() {
+    static SPAWNED: Once = Once::new();
+    SPAWNED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("talen-log-flush".to_owned())
+            .spawn(flush_loop);
+    });
+}
+
+fn mark_dirty(inner: &Arc<FileAppenderInner>) {
+    if inner.dirty.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    ensure_flusher();
+    let (lock, cv) = registry();
+    let mut registry = lock.lock().unwrap_or_else(|error| error.into_inner());
+    if !registry.appenders.iter().any(|weak| {
+        weak.upgrade()
+            .is_some_and(|existing| Arc::ptr_eq(&existing, inner))
+    }) {
+        registry.appenders.push(Arc::downgrade(inner));
+    }
+    cv.notify_all();
+}
+
+fn flush_inner(inner: &FileAppenderInner) -> io::Result<()> {
+    // Clearing `dirty` under the appender lock keeps the invariant that clean
+    // means flushed: writers only mark dirty after their buffered write, and
+    // once `dirty` is false again the writer's next swap registers a new cycle.
+    let mut appender = inner.appender.lock();
+    inner.dirty.store(false, Ordering::Release);
+    appender.flush()
+}
+
+/// Flushes dirty appenders once per [`FILE_FLUSH_INTERVAL`]. The thread blocks
+/// on a condvar while no appender is dirty, so it costs no idle wakeups.
+fn flush_loop() {
+    let (lock, cv) = registry();
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        let mut pending: Vec<Arc<FileAppenderInner>> = Vec::new();
+        guard.appenders.retain(|weak| {
+            let Some(inner) = weak.upgrade() else {
+                return false;
+            };
+            if inner.dirty.load(Ordering::Acquire) {
+                pending.push(inner);
+            }
+            true
+        });
+
+        if pending.is_empty() {
+            deadline = None;
+            let _guard = cv.wait(guard).unwrap_or_else(|error| error.into_inner());
+            continue;
+        }
+
+        let flush_at = *deadline.get_or_insert_with(|| Instant::now() + FILE_FLUSH_INTERVAL);
+        let now = Instant::now();
+        if now < flush_at {
+            let (_guard, _) = cv
+                .wait_timeout(guard, flush_at - now)
+                .unwrap_or_else(|error| error.into_inner());
+            continue;
+        }
+
+        drop(guard);
+        deadline = None;
+        for inner in pending {
+            let _ = flush_inner(&inner);
+        }
     }
 }
 

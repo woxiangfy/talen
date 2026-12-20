@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     fmt::{self, Write as _},
     io::{self, IsTerminal, Write as _},
     sync::{
@@ -56,6 +57,13 @@ macro_rules! __log__ {
 __log__!(const LOG_TARGET = "CORE");
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
+
+/// Flushes buffered log output (currently the rolling file sink).
+pub fn flush() {
+    if let Some(logger) = LOGGER.get() {
+        logger.flush_file();
+    }
+}
 
 pub fn init_console() -> anyhow::Result<()> {
     install(Logger::new(
@@ -278,19 +286,104 @@ impl Logger {
     }
 
     fn max_level(&self) -> LevelFilter {
-        self.console.max_level().max(self.file.max_level())
+        level_filter_from_rank(self.console_max_level.max(self.file.max_level_rank()))
     }
 
     fn emit(&self, level: Level, target: &str, message: &str) {
+        self.emit_message(
+            level,
+            target,
+            format_args!("{message}"),
+            "",
+            !message.is_empty(),
+        );
+    }
+
+    fn emit_args(&self, level: Level, target: &str, message: fmt::Arguments<'_>) {
+        self.emit_message(level, target, message, "", true);
+    }
+
+    fn emit_fields(&self, level: Level, target: &str, message: &str, fields: &str) {
+        self.emit_message(
+            level,
+            target,
+            format_args!("{message}"),
+            fields,
+            !message.is_empty(),
+        );
+    }
+
+    fn emit_message(
+        &self,
+        level: Level,
+        target: &str,
+        message: fmt::Arguments<'_>,
+        fields: &str,
+        has_message: bool,
+    ) {
         let console_enabled = self.console_enabled(target, level);
         let file_enabled = self.file.enabled(target, level);
         if !console_enabled && !file_enabled {
             return;
         }
 
-        let timestamp = timestamp_rfc3339_local();
+        LINE_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                self.emit_with_scratch(
+                    &mut scratch,
+                    level,
+                    target,
+                    message,
+                    fields,
+                    has_message,
+                    console_enabled,
+                    file_enabled,
+                );
+            } else {
+                let mut scratch = LineScratch::new();
+                self.emit_with_scratch(
+                    &mut scratch,
+                    level,
+                    target,
+                    message,
+                    fields,
+                    has_message,
+                    console_enabled,
+                    file_enabled,
+                );
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_with_scratch(
+        &self,
+        scratch: &mut LineScratch,
+        level: Level,
+        target: &str,
+        message: fmt::Arguments<'_>,
+        fields: &str,
+        has_message: bool,
+        console_enabled: bool,
+        file_enabled: bool,
+    ) {
+        let now = chrono::Local::now();
+        let LineScratch { timestamp, line } = scratch;
+        timestamp.clear();
+        write_timestamp_local(timestamp, &now);
+
         if console_enabled {
-            let line = format_line(&timestamp, level, target, message, self.color);
+            line.clear();
+            render_line(
+                line,
+                timestamp,
+                level,
+                target,
+                message,
+                fields,
+                has_message,
+                self.color,
+            );
             let _ = if matches!(level, Level::Error | Level::Warn) {
                 io::stderr().lock().write_all(line.as_bytes())
             } else {
@@ -299,7 +392,18 @@ impl Logger {
         }
 
         if file_enabled {
-            self.file.emit(&timestamp, level, target, message);
+            line.clear();
+            render_line(
+                line,
+                timestamp,
+                level,
+                target,
+                message,
+                fields,
+                has_message,
+                false,
+            );
+            self.file.emit_line(line.as_bytes(), &now);
         }
     }
 
@@ -325,6 +429,17 @@ fn level_rank(level: LevelFilter) -> u8 {
         LevelFilter::Info => 3,
         LevelFilter::Debug => 4,
         LevelFilter::Trace => 5,
+    }
+}
+
+fn level_filter_from_rank(rank: u8) -> LevelFilter {
+    match rank {
+        0 => LevelFilter::Off,
+        1 => LevelFilter::Error,
+        2 => LevelFilter::Warn,
+        3 => LevelFilter::Info,
+        4 => LevelFilter::Debug,
+        _ => LevelFilter::Trace,
     }
 }
 
@@ -369,7 +484,7 @@ impl log::Log for Logger {
             return;
         }
         if self.enabled(target, level) {
-            self.emit(level, target, &record.args().to_string());
+            self.emit_args(level, target, *record.args());
         }
     }
 
@@ -378,8 +493,33 @@ impl log::Log for Logger {
     }
 }
 
+#[cfg(test)]
 fn format_line(timestamp: &str, level: Level, target: &str, message: &str, color: bool) -> String {
     let mut line = String::with_capacity(timestamp.len() + target.len() + message.len() + 32);
+    render_line(
+        &mut line,
+        timestamp,
+        level,
+        target,
+        format_args!("{message}"),
+        "",
+        !message.is_empty(),
+        color,
+    );
+    line
+}
+
+/// Renders one log line into a reusable buffer.
+fn render_line(
+    out: &mut String,
+    timestamp: &str,
+    level: Level,
+    target: &str,
+    message: fmt::Arguments<'_>,
+    fields: &str,
+    has_message: bool,
+    color: bool,
+) {
     if color {
         let color = match level {
             Level::Error => "\x1b[31m",
@@ -388,19 +528,70 @@ fn format_line(timestamp: &str, level: Level, target: &str, message: &str, color
             Level::Debug => "\x1b[34m",
             Level::Trace => "\x1b[90m",
         };
-        let _ = writeln!(
-            line,
+        let _ = write!(
+            out,
             "{timestamp} {color}{level:<5}\x1b[0m {target}: {message}"
         );
     } else {
-        let _ = writeln!(line, "{timestamp} {level:<5} {target}: {message}");
+        let _ = write!(out, "{timestamp} {level:<5} {target}: {message}");
     }
-    line
+    if !fields.is_empty() {
+        if has_message {
+            out.push(' ');
+        }
+        out.push_str(fields);
+    }
+    out.push('\n');
+}
+
+/// Formats the local RFC 3339 timestamp directly into the reusable buffer so
+/// steady-state logging does not allocate.
+fn write_timestamp_local(out: &mut String, now: &chrono::DateTime<chrono::Local>) {
+    let _ = write!(out, "{}", now.format("%Y-%m-%dT%H:%M:%S%.3f%:z"));
 }
 
 /// 日志时间戳跟随本机时区，并显式写出 UTC 偏移，便于跨时区比对。
+#[cfg(test)]
 fn timestamp_rfc3339_local() -> String {
-    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
+    let mut timestamp = String::new();
+    write_timestamp_local(&mut timestamp, &chrono::Local::now());
+    timestamp
+}
+
+struct EventScratch {
+    message: String,
+    fields: String,
+}
+
+impl EventScratch {
+    const fn new() -> Self {
+        Self {
+            message: String::new(),
+            fields: String::new(),
+        }
+    }
+}
+
+thread_local! {
+    /// Per-thread reusable buffers for formatting an event's message and
+    /// structured fields; avoids per-event `String` allocations on the hot path.
+    static EVENT_SCRATCH: RefCell<EventScratch> = const { RefCell::new(EventScratch::new()) };
+    /// Per-thread reusable timestamp and rendered line buffers.
+    static LINE_SCRATCH: RefCell<LineScratch> = const { RefCell::new(LineScratch::new()) };
+}
+
+struct LineScratch {
+    timestamp: String,
+    line: String,
+}
+
+impl LineScratch {
+    const fn new() -> Self {
+        Self {
+            timestamp: String::new(),
+            line: String::new(),
+        }
+    }
 }
 
 fn tracing_level(level: &tracing::Level) -> Level {
@@ -420,38 +611,45 @@ fn emit_event(logger: &Logger, event: &Event<'_>) {
         return;
     }
 
-    let mut fields = EventFields::default();
-    event.record(&mut fields);
-    logger.emit(level, metadata.target(), &fields.finish());
+    let handled = EVENT_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            return false;
+        };
+        scratch.message.clear();
+        scratch.fields.clear();
+        let EventScratch { message, fields } = &mut *scratch;
+        let mut visitor = EventFields { message, fields };
+        event.record(&mut visitor);
+        logger.emit_fields(level, metadata.target(), message, fields);
+        true
+    });
+    if !handled {
+        let mut scratch = EventScratch::new();
+        let EventScratch { message, fields } = &mut scratch;
+        let mut visitor = EventFields { message, fields };
+        event.record(&mut visitor);
+        logger.emit_fields(level, metadata.target(), message, fields);
+    }
 }
 
-#[derive(Default)]
-struct EventFields {
-    message: Option<String>,
-    fields: String,
+struct EventFields<'a> {
+    message: &'a mut String,
+    fields: &'a mut String,
 }
 
-impl EventFields {
+impl EventFields<'_> {
     fn write_field(&mut self, field: &Field, value: impl fmt::Display) {
         if !self.fields.is_empty() {
             self.fields.push(' ');
         }
         let _ = write!(self.fields, "{}={value}", field.name());
     }
-
-    fn finish(self) -> String {
-        match (self.message, self.fields.is_empty()) {
-            (Some(message), false) => format!("{message} {}", self.fields),
-            (Some(message), true) => message,
-            (None, _) => self.fields,
-        }
-    }
 }
 
-impl Visit for EventFields {
+impl Visit for EventFields<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
+            let _ = write!(self.message, "{value:?}");
         } else {
             self.write_field(field, format_args!("{value:?}"));
         }
@@ -459,7 +657,7 @@ impl Visit for EventFields {
 
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
-            self.message = Some(value.to_owned());
+            self.message.push_str(value);
         } else {
             self.write_field(field, format_args!("{value:?}"));
         }
@@ -748,5 +946,121 @@ mod tests {
         assert!(content.contains("tracing-event answer=42"));
         assert!(content.contains("direct-log-record"));
         assert!(!content.contains("ignored-span"));
+    }
+
+    #[test]
+    #[cfg(feature = "management")]
+    fn file_sink_flushes_buffered_lines_on_timer_without_explicit_flush() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_path = temp_dir.path().join("timed-flush.log");
+        let config = FileLoggerConfig {
+            level: Some("info".to_owned()),
+            file: Some("timed-flush.log".to_owned()),
+            dir: Some(temp_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let file = FileSink::from_config(config, false).unwrap();
+        let logger = Logger::new(TargetFilter::off(), file);
+
+        logger.emit(Level::Info, LOG_TARGET, "buffered-timer-marker");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if content.contains("buffered-timer-marker") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "buffered line was never flushed by the timer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(not(feature = "tracing"))]
+    macro_rules! test_metadata {
+        ($meta:ident, $callsite:ident, $name:literal, $target:literal, $level:expr) => {
+            static $callsite: tracing::callsite::DefaultCallsite =
+                tracing::callsite::DefaultCallsite::new(&$meta);
+            static $meta: tracing::Metadata<'static> = tracing::metadata! {
+                name: $name,
+                target: $target,
+                level: $level,
+                fields: &[],
+                callsite: &$callsite,
+                kind: tracing::metadata::Kind::EVENT,
+            };
+        };
+    }
+
+    #[test]
+    #[cfg(not(feature = "tracing"))]
+    fn static_callsite_interest_matches_fixed_levels() {
+        use tracing::Subscriber as _;
+
+        test_metadata!(
+            STATIC_INFO_META,
+            STATIC_INFO_CALLSITE,
+            "static-interest-info",
+            "CORE",
+            tracing::Level::INFO
+        );
+        test_metadata!(
+            STATIC_DEBUG_META,
+            STATIC_DEBUG_CALLSITE,
+            "static-interest-debug",
+            "CORE",
+            tracing::Level::DEBUG
+        );
+        test_metadata!(
+            STATIC_OTHER_META,
+            STATIC_OTHER_CALLSITE,
+            "static-interest-other",
+            "other",
+            tracing::Level::INFO
+        );
+
+        let logger = Box::leak(Box::new(Logger::new(
+            TargetFilter::with_default(LevelFilter::Info),
+            FileSink::disabled(),
+        )));
+        let subscriber = tracing_backend::EventSubscriber::new(logger);
+
+        assert!(subscriber.register_callsite(&STATIC_INFO_META).is_always());
+        assert!(subscriber.register_callsite(&STATIC_DEBUG_META).is_never());
+        // `with_default(Info)` is a global level, not a target-scoped filter.
+        assert!(subscriber.register_callsite(&STATIC_OTHER_META).is_always());
+    }
+
+    #[test]
+    #[cfg(all(feature = "management", not(feature = "tracing")))]
+    fn reloadable_file_sink_keeps_callsites_runtime_filtered() {
+        use tracing::Subscriber as _;
+
+        test_metadata!(
+            DYNAMIC_DEBUG_META,
+            DYNAMIC_DEBUG_CALLSITE,
+            "dynamic-interest-debug",
+            "CORE",
+            tracing::Level::DEBUG
+        );
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = FileLoggerConfig {
+            level: Some("info".to_owned()),
+            file: Some("dynamic-interest.log".to_owned()),
+            dir: Some(temp_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let file = FileSink::from_config(config, true).unwrap();
+        let logger = Box::leak(Box::new(Logger::new(TargetFilter::off(), file)));
+        let subscriber = tracing_backend::EventSubscriber::new(logger);
+
+        assert!(
+            subscriber
+                .register_callsite(&DYNAMIC_DEBUG_META)
+                .is_sometimes()
+        );
     }
 }

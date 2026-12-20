@@ -21,6 +21,7 @@ pub fn setup_panic_handler() {
         let panic_count = PANIC_COUNT.with(|c| *c.borrow());
         if panic_count > 1 {
             log::error!("panic happened more than once, exit immediately");
+            log::flush();
             std::process::exit(1);
         }
 
@@ -94,6 +95,9 @@ pub fn setup_panic_handler() {
         write_err(sep);
         write_err(format!("{:#?}", backtrace::Backtrace::force_capture()));
 
+        // The rolling file sink buffers lines and flushes on a short timer;
+        // flush here so the log that led up to an abort is not lost.
+        log::flush();
         std::process::exit(1);
     }));
 }
