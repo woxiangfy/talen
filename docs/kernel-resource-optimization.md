@@ -2,7 +2,7 @@
 
 > 范围：`talen/kernel/core`（`talen-core`）、`talen/kernel/native`（`talen-native`），必要时涉及 `talen/kernel/proto`（`talen-proto`）。
 > 目标：降低 CPU 占用、内存占用/分配次数、锁与原子争用、后台唤醒与定时器功耗、系统调用与数据拷贝。
-> 状态：2026-12-20 基于只读静态分析整理；截至 2026-12-20 已实施 P0-1 / P0-2 / P0-3 / P0-4 / P1-1（含复审后小修）、P1-7 复核修正、P2-1（产品切换 ring-crypto，基准实测），P1-2 复审后暂缓/不做，其余未实施；实施后请在文末「实施记录」登记。
+> 状态：2026-12-20 基于只读静态分析整理；截至 2026-12-20 已实施 P0-1 / P0-2 / P0-3 / P0-4 / P1-1（含复审后小修）、P1-7 复核修正、P2-1（产品切换 ring-crypto，基准实测）、P1-6 第一批（E2E 热路径与周期任务收敛，Linux 实测），P1-2 复审后暂缓/不做，其余未实施；实施后请在文末「实施记录」登记。
 > 约定：优先级 P0 = 高收益低风险、局部改动；P1 = 中等收益、需基准/回归验证；P2 = 结构性、按部署形态评估。
 
 ---
@@ -173,7 +173,7 @@
 - **预期收益**：peer 数量大或路由抖动频繁时，降低同步任务 CPU 与分配峰值。
 - **风险与验证**：需严格保证与全量重建结果一致（可保留全量路径做影子对比测试）；现有 OSPF 路由测试 + 拓扑抖动压测。
 
-### P1-6 心跳与周期任务收敛（功耗）
+### P1-6 心跳与周期任务收敛（功耗）（🟡 部分实施 2026-12-20：E2E 热路径与周期任务）
 
 - **位置**（部分示例，非全部）：
   - `talen/kernel/core/src/foundation/task.rs`（`reap_joinset_background` 1s 轮询，被 hole punch、udp socket_array、dataplane、port_forward、socks5、foreign_network、rpc server 等多处使用）；
@@ -186,6 +186,26 @@
   - 空闲期降频（指数退避到分钟级），状态变化用 notify/channel 唤醒；
   - 无 STUN server/无连接/无活跃会话时停止或拉长轮询；
   - 多个固定 ticker 合并到统一调度点，减少定时器数量与唤醒次数。
+- **已实施（2026-12-20，E2E 第一批）**：
+  - **配置读取去分配**：新增 `#[derive(Copy)] E2eHotConfig`（`config/e2e.rs`），`PeerContext`/`E2eSessionHost` 新增默认方法 `e2e_hot_config()`，`CorePeerContext` 实现为在 `config.with_snapshot` 内直接提取标量（`E2eConfig` 含 `Vec<E2eAlgorithm>`，原实现每包/每轮 `e2e_config()` 都克隆一份）。`requires_protection`、`outbound_mode`、`local_require`、`compress_min_payload_bytes`、`enqueue_pending`、`take_ready_pending`、`sync_peer` 均改读 `e2e_hot_config()`；`rekey` 截止时间抽为 `E2eHotConfig::rekey_deadline_after_install()`，计算式保持不变，`sync_peer` 只在上一会话确实过期时才 `prune_expired` 并重读快照。
+  - **策略判定短路**：`requires_protection` 先读本地 `require` 与 peer 快照的 `must_e2e`，非候选直接返回（常见非 E2E 路径不再查 attached ring）；`outbound_mode` 同样先判 `has_policy`（无 active 会话、无 must_e2e、非本地 require）直接 `Legacy`，避免为未启用 E2E 的 peer 做快照与 attached 查询。
+  - **500ms 周期同步冷热判定**：`E2eSessionManager::needs_periodic_sync()` 仅当 `local_require()` 或任一 peer 存在 `must_e2e / active / previous / negotiating` 时为真；`start_e2e_tasks` 的 500ms ticker 在冷态只判断一次布尔值，不再 spawn `sync_all`（任务本身仍按 500ms 唤醒一次；如后续 profile 仍显著，可进一步改为 notify 驱动）。
+  - **无变化不写快照**：`update_peer_remote_flags` 先比较当前 `local_required / remote_supports_e2e / remote_required`，三者均未变化时跳过 `ArcSwap` 写回（原实现每次周期同步都为每个 peer 重写新 `Arc<PeerE2eState>`）。
+  - **pending 队列事件驱动**：`start_e2e_tasks` 的 pending flush 任务在队列为空时 `notify.notified().await` 无限等待（原实现每 250ms 醒来轮询一次）；队列非空时 `notify` 或 250ms 兜底 select（保留 TTL 到期语义）。三处 `notify_waiters()` 改为 `notify_one()`，避免单等待者场景漏通知。
+  - **单测**：`pending_tracking_reflects_buffered_packets_only`、`periodic_sync_skips_state_rewrite_when_flags_are_unchanged`、`periodic_sync_goes_cold_only_without_require_or_e2e_state`。
+- **Linux 实测（2026-12-20，提交 `8db1e87`）**：
+  - 环境：Debian 13（内核 6.12）/ AMD Ryzen 7 8745HS 4 vCPU / 3.9GB；`tlm` release（`-C force-frame-pointers=yes`、保留符号、mold 链接）；两 netns 经 veth 直连，两实例 peer 经 tcp 11010 直连，`dev_name=tun0`；iperf3 UDP 200 Mbit/s、1280B（19531 pps）、0 丢包。
+  - 空闲（60s `/proc/PID/stat` + `status`，每实例）：
+
+    | 指标 | 修改前 | 第一轮后（E2eHotConfig+pending 阻塞） | 第二轮后（本提交） |
+    |---|---|---|---|
+    | CPU | 0.12% | 0.08% / 0.07% | 0.05% / 0.05% |
+    | vctx/s | 24.5 | 14.5 | 14.6 / 14.8 |
+    | RSS / 线程 | 13.3MB / 3 | 13.2MB / 3 | 13.2MB / 3 |
+
+  - 空闲 `perf record -e cpu-clock -F 100000 -g -p <pid>`（30s，按 tokio task 聚合）：500ms ticker `start_e2e_tasks::{closure#0}::{closure#1}` 由基线 7.3% → 第一轮 8.79% → 本提交 **3.16%**；250ms pending 轮询 `{closure#0}::{closure#2}` 由基线 6.9% → 第一轮 2.53% → 本提交已跌出前 25（<0.7%）。剩余空闲热点为 `maintain_session_tasks` 3.0%、`update_my_peer_info_routine` 2.6%、`session_task` 2.6%、`run_accepted_task_runner` 1.5%、`reap_joinset_background` 1.3% 等（绝对量已 <0.02ms/s 每项）。
+  - 负载（200 Mbit/s UDP）：A 62.67% / B 67.20%（修改前 62% / 66.5%，波动范围内），吞吐 200 Mbit/s、0/273440 丢包，无回归。
+- **未做**：`maintain_session_tasks`（1s 轮询）、`update_my_peer_info_routine`（1s 定时刷新）、`session_task`（1s 路由同步）、`run_accepted_task_runner`（1s 空转 reap）、`reap_joinset_background`（1s 空转）、`PeerCenter`/`ManualConnectorManager`/`PeerTaskManager` 等 1s 级任务（均有 profile 证据但涉及路由收敛/清理超时语义，需逐项评估）。
 - **预期收益**：显著降低待机/空闲时的 CPU 占用与定时器唤醒（对移动端/后台常驻部署功耗最直接）。
 - **风险与验证**：清理延迟、探测实时性可能略降；需逐项确认超时语义（如连接关闭、路由收敛时间）并通过长时空闲功耗/RSS 对比验证。
 
@@ -254,7 +274,21 @@
 - **预期收益**：高 PPS 下降低队列操作开销；延迟/吞吐权衡需实测。
 - **风险与验证**：背压语义与超时行为必须保持；隧道层单测 + 压测。
 
-### P2-5 其他候选
+### P2-5 RingSocket 每包跨 runtime 唤醒（Linux 负载实测证据）
+
+- **位置**：`talen/kernel/core/src/socket/ring.rs`（`RingSocketSender::force_send` / `try_send`，底层 `async_ringbuf::AsyncHeapRb`）、`talen/kernel/core/src/tunnel/ring.rs`（`RingSink`）、`talen/kernel/native/src/instance/shared_virtual_nic/dispatcher.rs`（`SharedVirtualNicDispatcherTask::run`、`send_to_member`）、`talen/kernel/native/src/instance/virtual_nic.rs`（`NicCtx::do_forward_peers_to_nic`）。
+- **实测证据（2026-12-20 Linux，200Mbit/s 1280B UDP，perf `-F 1999 -g`）**：
+  - A（发送侧）用户态按 task 聚合：`SharedVirtualNicDispatcherTask::run` 30.7%、`do_forward_nic_to_peers_task` 11.4%、`MpscTunnel` 43.2%；顶层叶子符号 `_raw_spin_unlock_irq` 19.8%（栈为 `RingSink::start_send → async_ringbuf 唤醒 → tokio current_thread Handle::schedule → eventfd_write`）+ `_raw_spin_unlock_irqrestore` 19.3%（`sock_def_readable/tcp_data_queue` 收包路径）。
+  - B（接收侧）：`_raw_spin_unlock_irqrestore` 26.0%，其中 `try_to_wake_up/futex_wake` 14.7%，主要来自 `do_forward_peers_to_nic → RingSink::start_send → wake_by_val`（10.3%）；`sock_def_readable/__udp_enqueue_schedule_skb` 10.9%。
+  - 含义：共享虚拟网卡 dispatcher 与成员实例分属不同 runtime/线程，数据面每包经 RingSocket 投递一次即触发一次跨线程唤醒（A 侧 current_thread runtime 为 `eventfd_write` 系统调用，B 侧为 futex 唤醒），加上 `SharedVirtualNicDispatcherTask` 与 `NicCtx` 两侧各自轮询/转发的固定开销，是本拓扑下最大的一块可优化 CPU（粗估两侧合计约 20%~30%）。
+- **优化方向（按侵入性排序）**：
+  1. **批量投递 + 单次唤醒**：将 dispatcher 从 TUN 读到的连续包（或 `do_forward_peers_to_nic` 批量取的包）合并为 `ZCPacket::batch` 或扩展 RingSocket 提供 `push_many`（底层 write_index 一次推进、唤醒一次）；需同步让 RingStream 消费侧展开 batch（目前仅 `MpscTunnelReceiver::dequeue` 与 RPC `bidirect` 展开）。
+  2. **合并唤醒（coalescing）**：`async_ringbuf` 每次 `Producer::set_write_index` 都 `AtomicWaker::wake()`；可评估用自有 SPSC 队列 + 仅在消费侧已 park 时唤醒（一次唤醒后到消费侧重新注册前不再唤醒），或确认 tokio waker 本身已在 NOTIFIED 状态短路后实际收益（需用唤醒计数验证）。
+  3. **共享 runtime / 同线程调度**：若 dispatcher 与成员实例运行在同一 runtime/线程（P2-3 `--shared-runtime` 方向），大部分 Ring 唤醒可退化为同线程任务调度（无 eventfd/futex 系统调用）；需评估隔离性与阻塞风险。
+- **预期收益**：高 PPS 负载下降低跨线程唤醒与内核自旋开销（当前负载下每实例 CPU 60%+，此项占比最大）。
+- **风险与验证**：涉及 RingSocket 并发语义、批量包展开与背压/保序；需 RingSocket/RingTunnel/MpscTunnel/shared_virtual_nic 单测 + 200M UDP 对比 CPU%/pps/丢包/延迟与 vctx 次数。
+
+### P2-6 其他候选
 
 - `RpcTransport::send` / `peer_advertisement`（`peer_manager.rs`）：每包/每次同步都查 `get_route_peer_info` 并可选加密、走 `send_msg_directly` 回环，评估缓存与合并。
 - FEC（`peers/conn/fec/`）：RX 延迟分配 decoder 的行为确认；`FEC_MAX_OVERHEAD` 对 MTU 的影响已有处理。
@@ -266,7 +300,7 @@
 ## 4. 建议实施顺序与验证方式
 
 1. **先做 P0-1 / P0-2 / P0-3 / P0-4**：改动局部、易测试，直接减少每包锁/分配与固定唤醒。
-2. **再做 P1-6（周期任务收敛）**：对功耗收益最大，但需逐项核对超时语义。
+2. **再做 P1-6（周期任务收敛）**：对功耗收益最大，但需逐项核对超时语义（E2E 第一批已实施并经 Linux 实测；剩余 1s 级任务按 profile 证据逐项评估，高 PPS 负载则优先看 P2-5）。
 3. **P1-1 日志（已实施，冻结不扩展）、P1-3 UDP/代理、P1-4 smoltcp、P1-5 路由**：各自独立，可按 profile 结果选择；P1-2（压缩）复审后暂缓/不做（见 P1-2 节）。
 4. **P2 视部署形态推进**：多实例/高吞吐/低功耗目标不同，优先级不同（P2-1 已按基准结论实施：产品切换 `ring-crypto`）。
 
@@ -307,3 +341,6 @@
 | 2026-12-20 | P1-7 `TunStream` 复核修正 | 完成 | `virtual_nic.rs`：抽 `poll_next_tun_packet`；头部前缀 `resize(payload_offset, 0)` 替代未初始化 `set_len`；容量判断改按剩余容量 `capacity() - len()` 并校验 `spare.len() >= READ_LEN`（修 2500≤capacity<2500+offset 时越界）；尾部 spare 语义不变；新增 `tun_stream_exposes_zeroed_header_before_payload_arrives`、`tun_stream_reads_full_mtu_when_spare_capacity_is_tight` |
 | 2026-12-20 | P1-7 验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-native --lib instance::virtual_nic`（4 passed, 2 ignored） |
 | 2026-12-20 | 文档订正 + 复审记录提交 | 完成 | P1-6 删除已过时的 traffic metrics GC 10ms 项（现为事件驱动）；P2-1 订正“纯软件后端”前提（aes 0.8.4/polyval 0.6.2 运行时 AES-NI/CLMUL/NEON）；P0/P1-1 复审修正拆为 3 个提交（`e7706fc` core、`e7773b3` 日志、`27e03a4` 文档） |
+| 2026-12-20 | P1-6 E2E 热路径与周期任务收敛（第一批） | 完成 | `config/e2e.rs` 新增 `Copy` 的 `E2eHotConfig`（含 `rekey_deadline_after_install`）；`peers/context.rs`/`e2e/manager.rs` 新增 `e2e_hot_config()` 并改造 `requires_protection`/`outbound_mode`/pending/rekey 等热路径；`e2e/manager.rs` 新增 `has_pending`/`needs_periodic_sync`，`update_peer_remote_flags` 无变化跳过写，3 处 `notify_waiters`→`notify_one`；`peer_manager.rs` 500ms ticker 冷态跳过 spawn `sync_all`、pending flush 空闲阻塞等待；新增 3 个单测；提交 `8db1e87` |
+| 2026-12-20 | P1-6 第一批 Linux 实测验证 | 通过 | Linux 测试机（Debian 13 / Ryzen 7 8745HS 4vCPU）：空闲 CPU 0.12%→0.08%→0.05%，vctx/s 24.5→14.6~14.8，RSS 13.2MB；空闲 profile 500ms ticker 7.3%→3.16%、250ms pending 轮询 6.9%→跌出前 25；200M UDP 负载 A/B 62.67%/67.20%、0/273440 丢包（无回归）。负载 profile 发现新热点见 P2-5 |
+| 2026-12-20 | 验证（本地） | 通过 | `cargo fmt --check`、`cargo test -p talen-core --lib`（1047 passed, 1 ignored） |
