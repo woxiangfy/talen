@@ -2,7 +2,7 @@
 
 > 范围：`talen/kernel/core`（`talen-core`）、`talen/kernel/native`（`talen-native`），必要时涉及 `talen/kernel/proto`（`talen-proto`）。
 > 目标：降低 CPU 占用、内存占用/分配次数、锁与原子争用、后台唤醒与定时器功耗、系统调用与数据拷贝。
-> 状态：2026-12-20 基于只读静态分析整理，**尚无已实施项**；实施后请在文末「实施记录」登记。
+> 状态：2026-12-20 基于只读静态分析整理；截至 2026-12-20 已实施 P0-1 / P0-2 / P0-3 / P0-4 / P1-1（含复审后小修），P1-2 复审后暂缓/不做，其余未实施；实施后请在文末「实施记录」登记。
 > 约定：优先级 P0 = 高收益低风险、局部改动；P1 = 中等收益、需基准/回归验证；P2 = 结构性、按部署形态评估。
 
 ---
@@ -47,12 +47,13 @@
   - 改为 `AtomicU64` 计数器 + `fetch_add`（每连接/每 key 一个），按需在边界检查回绕；
   - 多线程压缩/加密场景可考虑 per-thread 或分片计数器（注意 nonce 唯一性语义与重放/重启规则）；
   - 保留现有 `with_prefix` / `with_prefix_and_counter` 行为与测试。
-- **实施（2026-12-20）**：
-  - `state: AtomicU64` 打包 `(generation << 32) | counter`，`next_nonce` 用 CAS 循环每次只递增一次；读取 `generation` 与 `counter` 来自同一原子字，96-bit nonce 映射保持单射。
-  - 有效前缀 = `boot_prefix XOR generation`（boot_prefix 仍是构造时随机 64-bit）；`counter == u32::MAX` 槽位照旧跳过并推进 generation，线格式仍为 `prefix(8B) || counter(4B)` 12 字节不变。`generation` 用尽前（2^64 包）会 `assert!`。
-  - 新增多线程唯一性/回绕单测 `network_nonce_rotation_is_unique_across_threads`；原有前缀/回绕测试保持通过。
-- **预期收益**：消除数据面每包一次互斥锁；高 PPS 多线程场景减少争用。
-- **风险与验证**：nonce 唯一性/回绕语义已由单测覆盖；加密互通测试通过（AES-GCM 现有用例）。与旧版互通不受影响（nonce 仅随包携带）。
+- **实施（2026-12-20，含复审修正）**：
+  - `state: AtomicU64` 打包 `(generation << 32) | counter`，`next_nonce` 每包一次 `fetch_add(1)`（wait-free；`(g, u32::MAX) + 1` 自然进位为 `(g+1, 0)`，正好完成换前缀），读取 `generation` 与 `counter` 来自同一原子字，96-bit nonce 映射保持单射；`Relaxed` 对单原子修改序足够。
+  - 有效前缀 = `boot_prefix XOR generation`（boot_prefix 仍是构造时随机 64-bit）；`counter == u32::MAX` 槽位照旧跳过并推进 generation，线格式仍为 `prefix(8B) || counter(4B)` 12 字节不变。`generation` 用尽（2^64 包）时 panic（旧实现为无限换随机前缀、不 panic；该边界实际不可达）。
+  - 语义差异说明：generation 只改变前缀低 32 位（高 32 位在实例生命周期内固定），与旧实现“回绕时重新随机 64-bit 前缀”不同；但单实例内保证无碰撞（旧实现有约 `G^2/2^65` 生日碰撞），跨实例/重启碰撞期望与旧实现同阶（约 `G_A*G_B/2^64`），且 nonce 明文随包携带，确定性不构成安全问题。
+  - 单测：`network_nonce_rotation_is_unique_across_threads` 加强为 8 线程 × 64 次、跨一次回绕并逐项比对精确 nonce 集合；新增 `network_nonce_exhaustion_panics_instead_of_reusing_nonces` 覆盖耗尽分支；原有前缀/回绕测试保持通过。
+- **预期收益**：消除数据面每包一次互斥锁；高 PPS 多线程场景减少争用（无竞争互斥锁本身约 10–20ns，收益有限；CAS 循环在多线程争用时可能自旋，故用 `fetch_add`）。
+- **风险与验证**：nonce 唯一性/回绕/耗尽语义已由单测覆盖；加密互通测试通过（AES-GCM 现有用例）。与旧版互通不受影响（nonce 仅随包携带）。
 
 ### P0-3 `Peer::new` 无条件 5s 任务按需启动（✅ 已实施 2026-12-20）
 
@@ -64,10 +65,12 @@
 - **实施（2026-12-20）**：
   - `default_conn_clear_task` 改为 `Arc<Mutex<Option<AbortOnDropHandle<()>>>>`，创建 peer 时不再 spawn。
   - `add_peer_conn` 在 `conns.len() > 1` 时调用 `ensure_default_conn_clear_task()` 惰性启动（5s 周期逻辑保持不变：>1 连接清 `default_conn` 缓存、按近 5s 数据活跃度设置 `fast_ping`）。
-  - 关闭事件监听器移除连接后若 `conns.len() <= 1`，或收到 shutdown 通知时，abort 任务并清零 `data_active` 与剩余连接的 `fast_ping`。
+  - 关闭事件监听器移除连接后若 `conns.len() <= 1`，或收到 shutdown 通知时，调用 `stop_default_conn_clear_task` 停止任务并清零 `data_active` 与剩余连接的 `fast_ping`。
   - 新增单测 `default_conn_clear_task_runs_only_while_multiple_conns_exist`。
+  - **复审修正（2026-12-20）**：① `ensure_default_conn_clear_task` 启动任务前先 `data_active.store(false)`，避免单连接期间积累的 `data_active=true`（当时无人消费）让首个 5s tick 把全部连接的 `fast_ping` 误置 true；② shutdown 分支改调 `stop_default_conn_clear_task`，使代码与文档一致（实际清零 `data_active` 与剩余连接 `fast_ping`）；新增单测 `starting_clear_task_discards_stale_activity_and_shutdown_clears_fast_ping`。
+  - **复审修正二（2026-12-20）**：③ `conns.len()` 与任务槽迁移存在 TOCTOU：原实现 `add_peer_conn` 与 close 监听都在锁外判长度、锁内改槽，二者交错时可能「2 连接却把任务停掉」（`default_conn` 不再每 5s 刷新、`fast_ping` 冻结）或「单连接却把任务启起」（5s 唤醒常驻，部分抵消优化）；现 `ensure_*` 在任务锁内重查 `len > 1`，`stop_*` 在任务锁内以 `len <= 1` 决定是否摘除句柄，两侧共用同一把锁串行化；④ stop 改为 `abort` 后 `await` 被中止任务，再在 `len <= 1 && slot.is_none()` 下清理 `data_active`/`fast_ping`，避免 abort 是异步的——tick 恰在执行中时可在 stop 清零后把 `fast_ping` 写回 true 并因任务已中止而永久残留（单连接退化为 1s 快 ping）；⑤ shutdown 改用无条件 `shutdown_default_conn_clear_task`（不受 `len > 1` 守卫约束）；close 监听循环把可能 `await` 的状态迁移移出 `select!` 分支；新增单测 `clear_task_transitions_are_guarded_by_connection_count`（覆盖单连接调 ensure 不启动、多连接调 stop 不停止、2→1→2 停止与干净重启）。
 - **预期收益**：单连接/空闲 peer 不再每 5s 唤醒与遍历 `conns`；每 peer 省一个常驻定时任务。
-- **风险与验证**：仅影响 `fast_ping`/默认连接缓存刷新起点（从创建后 5s 变为第二条连接建立后 5s），语义与周期不变；peer 相关测试通过。
+- **风险与验证**：仅影响 `fast_ping`/默认连接缓存刷新起点（从创建后 5s 变为第二条连接建立后 5s），语义与周期不变；peer 相关测试通过（12 passed）。
 
 ### P0-4 `AesGcmCipher::decrypt` 失败路径去掉 `println!`（✅ 已实施 2026-12-20）
 
@@ -86,10 +89,10 @@
 
 - **位置**：`talen/kernel/native/src/common/log/mod.rs`、`file.rs`、`tracing_backend.rs`、`common/tracing_rolling_appender/*`
 - **现状**：
-  - `Logger::emit` 每条日志 `record.args().to_string()` 一次，再 `format_line()` 拼一次 `String`（两条分配）；
-  - 控制台直接 `io::stderr()/stdout().lock().write_all(...)`，无缓冲，每条一次写系统调用；
-  - 文件 sink 用 `LineWriter<File>`（行缓冲），每行一次 `write` syscall，且整个 appender 位于 `parking_lot::Mutex` 内；
-  - `EventSubscriber::enabled` / `max_level_hint` 每事件读 `state.read()` 或 `max_level.load`；默认级别 `Info`。
+  - `Logger::emit` 每条日志 `record.args().to_string()` 一次，再 `format_line()` 拼一次 `String`（两条分配，双 sink 时控制台与文件各拼一份）。
+  - 控制台直接 `io::stderr()/stdout().lock().write_all(...)`，无缓冲，每条一次写系统调用。
+  - 文件 sink 用 `LineWriter<File>`（行缓冲），每行一次 `write` syscall，且整个 appender 位于 `parking_lot::Mutex` 内。
+  - `EventSubscriber::enabled` 每事件进 `FileSink::enabled`：级别通过 `max_level` 原子检查后还要读 `state` RwLock 再做 target 过滤；`max_level_hint` 只在订阅者注册/兴趣缓存重建时读取 `file.max_level()`（读 `state` 锁，非每事件）；默认级别 `Info`。
 - **优化方向**：
   - 复用线程局部 `String` 缓冲，`write!` 直接拼行；控制台外包 `BufWriter` 批量 flush；
   - 文件 sink 改大块缓冲（如 64KB）按阈值/定时 flush（权衡崩溃丢失窗口）；
@@ -97,26 +100,33 @@
 - **实施（2026-12-20）**：
   - **格式化为零稳态分配**：`log/mod.rs` 新增线程局部复用缓冲（`EVENT_SCRATCH`：message/fields；`LINE_SCRATCH`：timestamp/line）。`emit_event` 用 `write!`/`push_str` 直接写入复用缓冲，字段与 message 直接拼成一行，不再 `to_owned`/`format!` 两次；`log::Log::log` 直接以 `record.args()` 格式化进行缓冲（仅 WINTUN 错误降级路径保留 `to_string()`）；时间戳用 `now.format(...)` 写入复用缓冲，`Local::now()` 每行只取一次并复用给文件 sink（不再二次取时钟）；`chrono` 格式与 `to_rfc3339_opts(Millis)` 等价（既有时间戳长度/解析测试通过）。复用缓冲用 `try_borrow_mut`，重入时回退临时缓冲避免 panic。
   - **热路径去锁**：`FileSink::enabled` 不再每事件 `state.read()`（文件 sink 始终是单一默认级别、无 target 前缀），只用原子 `max_level` rank；`Logger::max_level` 改用预存的 console rank + 文件原子 rank（`max_level_hint` 不再读锁）；文件 `FileState` 只保留 `level`。
-  - **静态 callsite 兴趣缓存**：`EventSubscriber::register_callsite` 在文件 sink 不可动态 reload（`file.dynamic() == false`，产品默认路径）时按当前固定级别返回 `Interest::always`/`Interest::never`，使 tracing 在 callsite 层直接跳过默认 Info 下被禁用的 debug/trace 事件（免每事件 enabled 检查）；可 reload 时仍返回 `Interest::sometimes` 保证运行时改级别生效。
-  - **文件 sink 批量写 + 定时 flush**：`tracing_rolling_appender` 的 writer 由 `LineWriter<File>` 改为 64KB `BufWriter<File>`；`FileAppenderWrapper` 增加 dirty 标记与进程级 `talen-log-flush` 线程：有脏数据时按 100ms 间隔合并 flush，无脏数据时在 condvar 上无限等待（空闲零唤醒；`Weak` 注册表、不持有 appender 强引用）。显式 `flush()`（`log::Log::flush` / 新增 `common::log::flush()`）仍立即落盘。为规避 100ms 崩溃丢失窗口：`utils/panic.rs` 在 panic 退出前调用 `log::flush()`；产品 `talen/src/run.rs` 在 `init_logging` 后用 `FlushLogOnDrop` 守卫保证所有退出/错误路径 flush。
-  - **未做（有意保留）**：控制台仍逐行 `write_all`（终端/重定向的行实时可见性与 `println!` 交错顺序优先；控制台默认仅 CORE target 的 Info，量级小）。如需进一步降控制台 syscall，可后续按“非 TTY 才批量 + 定时 flush”单独评估。
-  - **测试**：新增 `file_sink_flushes_buffered_lines_on_timer_without_explicit_flush`、`static_callsite_interest_matches_fixed_levels`、`reloadable_file_sink_keeps_callsites_runtime_filtered`；日志/滚动 appender 既有单测全部通过。
-- **预期收益**：稳态日志每事件堆分配由约 5~6 次（message/fields/finish/timestamp/line；控制台+文件时两条 line）降为 0；文件写 syscall 由每行 1 次降为每 100ms 或 64KB 一次；默认 Info 下 debug/trace callsite 在 tracing 层直接短路；每事件文件 sink 的 RwLock 读消除。
-- **风险与验证**：滚动/命名策略、`RUST_LOG` 过滤语义、时间戳格式由既有单测覆盖（`cargo test -p talen-native --lib common::log`、`tracing_rolling_appender` 全部通过）；100ms 内强制终止（SIGKILL/abort 绕过 panic hook）最多丢尾部 100ms 日志，属已记录的权衡。
+  - **静态 callsite 兴趣缓存**：`EventSubscriber::register_callsite` 在文件 sink 不可动态 reload（`file.dynamic() == false`，产品默认路径）时按当前固定级别返回 `Interest::always`/`Interest::never`，使被禁用的 callsite 免每事件 enabled 检查；可 reload 时仍返回 `Interest::sometimes` 保证运行时改级别生效。**适用边界（2026-12-20 复核结论）**：仅对 `not(feature = "tracing")` 的 `EventSubscriber` 生效；`feature = "tracing"` 构建的订阅者是 `registry().with(ConsoleLayer).with(EventLayer)`，`ConsoleLayer`（tokio-console 诊断）是普通 layer，对全部 span/event（含 debug/trace）返回 `Interest::always()`，因此全局 callsite/级别过滤无法只作用于本 logger——给 `EventLayer` 加 `enabled`/`max_level_hint`/`register_callsite` 会全局屏蔽 `ConsoleLayer` 的 instrumentation（且与 `ConsoleLayer` 求并后也不产生静态捷径）；改用 per-layer `Filtered` 时事件仍需为 `ConsoleLayer` 构造并派发，只能省掉 `on_event` 内的 `enabled` 复检，收益与额外过滤开销相抵。结论：诊断用 `tracing` 构建有意不做额外过滤（`tracing_backend.rs` 注释说明），仅由 `emit_event` 的 `Logger::enabled` 过滤；该 feature 未被任何产品构建启用。默认全局 Info 时 debug/trace 已由 `max_level_hint` 全局过滤，缓存的增量收益主要在混合级别配置（如 file Debug + console Info、`RUST_LOG` 分 target）。
+  - **文件 sink 批量写 + 定时 flush**：`tracing_rolling_appender` 的 writer 由 `LineWriter<File>` 改为 64KB `BufWriter<File>`；`FileAppenderWrapper` 增加 dirty 标记与进程级 `talen-log-flush` 线程：有脏数据时按 100ms 间隔合并 flush，无脏数据时在 condvar 上无限等待（空闲零唤醒；`Weak` 注册表、不持有 appender 强引用）。显式 `flush()`（`log::Log::flush` / 新增 `common::log::flush()`）仍立即落盘。为规避 100ms 崩溃丢失窗口：`utils/panic.rs` 在 panic 退出前调用有界 `log::try_flush()`（最多等 appender 锁 100ms 后放弃，避免 panic 线程自身持锁时死锁）；`common::log` 提供公共 RAII 守卫 `FlushLogOnDrop` 覆盖所有正常/错误退出路径。**panic hook 内的日志行也不再阻塞（2026-12-20 复审修正）**：两条 `log::error!` 改走 `common::log::panic_error(format_args!(...))` → `FileSink::try_emit_line` → `FileAppenderWrapper::try_write_line`（`try_lock` 最多等 100ms、不触碰 flush registry 锁，与 `try_flush` 共用 `PANIC_LOCK_GIVE_UP`）；超时则跳过主日志行（panic 信息仍由 hook 直接写 stderr 与 `talen-panic.log`），写成功时由末尾 `try_flush` 落盘。
+  - **flush 失败重试与缓冲峰值回收（2026-12-20 复审补齐）**：① `flush_locked` 在 `appender.flush()` 失败时恢复 `dirty=true`，`flush_inner` 重新注册并唤醒定时线程按 100ms 重试，不再出现“标记已净但未落盘”；② 线程局部格式化缓冲超过 16KB 保留上限时 `shrink_to(16KB)`，避免单次大日志把峰值容量长期钉在长驻 worker 线程上；③ 双 sink 且非彩色（非 TTY/服务/`NO_COLOR`）时只 `render_line` 一次，同一行字节同时写控制台与文件（产品默认 console=Info、file=Info 下每行不再渲染两次，`log::Log` 路径的用户 `Arguments` 也不再求值两次；终端彩色场景仍分别渲染）。
+  - **退出 flush 覆盖（2026-12-20 复审补齐）**：① 产品 `talen/src/run.rs` 在 `init_logging` 后持有 `FlushLogOnDrop`（覆盖 `run_until` 内所有返回/错误路径）；② Windows 服务入口 `service/windows/runtime.rs::service_main` 持有守卫，覆盖 `run_until` 返回之后的 `service stopped` / `service failed` 末行日志；③ native CLI（`easytier-core`）`kernel/native/src/core.rs::main` 持有守卫，覆盖末尾 `Stopping talen...` 与错误日志；④ Windows 服务事件循环 `win_service_event_loop` 在 `std::process::exit(0/1)` 前显式 `log::flush()`（`process::exit` 不执行 Drop）。
+  - **未做（有意保留）**：控制台仍逐行 `write_all`（终端/重定向的行实时可见性与 `println!` 交错顺序优先；库默认仅 CORE target 的 Info，但产品入口 `resolve_log_options` 未显式配置时控制台默认为全部 target 的 Info，因此双 sink 下靠单次渲染复用行缓冲抵消控制台写入的格式化开销）。如需进一步降控制台 syscall，可后续按“非 TTY 才批量 + 定时 flush”单独评估。`pub mod tracing_rolling_appender` 的 `RollingFileAppender::write` 缓冲语义变化（外部直接使用者需显式 flush）已在代码注释注明，仓库内仅 logger 使用。
+  - **测试**：新增 `file_sink_flushes_buffered_lines_on_timer_without_explicit_flush`、`static_callsite_interest_matches_fixed_levels`、`reloadable_file_sink_keeps_callsites_runtime_filtered`、`oversized_thread_local_buffers_are_shrunk_after_use`、`try_flush_gives_up_when_appender_lock_is_held`、`try_write_line_gives_up_when_appender_lock_is_held`、`try_write_line_is_committed_by_try_flush_without_registry`、`panic_error_is_written_through_bounded_path`；日志/滚动 appender 既有单测全部通过。
+- **预期收益**：稳态日志每事件堆分配由约 5~6 次（message/fields/finish/timestamp/line；控制台+文件时两条 line）降为 0（每线程首次使用、重入回退与 WINTUN 错误降级路径除外）；文件写 syscall 由每行 1 次降为每次 flush 合并 1 次（连续/突发日志按 100ms 或 64KB 触发；低于 10 行/s 时仍约每行 1 次）；被禁用的 callsite 在 tracing 层直接短路（默认全局 Info 时已由 `max_level_hint` 过滤，缓存主要惠及混合级别）；`max_level_hint` 不再读文件状态锁（注册/重建时调用），每事件文件 sink 的 RwLock 读消除。
+- **风险与验证**：滚动/命名策略、`RUST_LOG` 过滤语义、时间戳格式由既有单测覆盖（`cargo test -p talen-native --lib common::log`、`tracing_rolling_appender` 全部通过）；100ms 内强制终止（SIGKILL/abort 绕过 panic hook）最多丢尾部 100ms 日志，属已记录的权衡；panic 路径 `try_write_line` / `try_flush` 各在锁/registry 被占用超过 100ms 时放弃（优先保证进程退出；此时主日志可能缺 panic 提示行，但 stderr 与 `talen-panic.log` 仍有完整记录）；`feature = "tracing"` 诊断构建不做全局 callsite/级别过滤以免屏蔽 `ConsoleLayer`（见上）。
 
-### P1-2 压缩就地写 + zstd 解压优化
+### P1-2 压缩就地写 + zstd 解压优化（⏸ 暂缓/不做，2026-12-20 复审）
 
 - **位置**：`talen/kernel/core/src/packet/compressor.rs`、`compressor/zstd.rs`、`compressor/lzo.rs`
-- **现状**：
-  - 压缩接口返回 `Vec`，调用方再 `extend_from_slice` 进包（二次拷贝）；
-  - zstd 解压按 `len * 2^1 .. 2^5` 多轮试错，用字符串匹配 `"buffer is too small"` 判断扩容；
-  - zstd `CTX_MAP` 为线程局部 `RefCell<DashMap<CompressorAlgo, bulk::Compressor>>`，多线程 runtime 下每线程重建上下文并持有内存。
-- **优化方向**：
-  - 提供 `compress_into(&mut BytesMut)`（或 `&mut [u8]`）就地写，避免中间 `Vec`；
-  - 解压优先读取 zstd 帧头内容大小，或一次按 `max(4*len, 64KB)` + 上限推进；以类型化错误/状态码替代字符串匹配；
-  - 上下文池改为进程级受限共享（分片 `Mutex` 或每 worker 上限），控制并发上下文数量与内存峰值。
-- **预期收益**：降低压缩/解压路径分配与重试；多线程场景减少每线程上下文内存。
-- **风险与验证**：压缩互操作性/帧格式不变；单测覆盖大小边界、不可压缩数据、损坏输入；压测对比吞吐与 RSS。
+- **现状（2026-12-20 基于 HEAD `f9b95d3` 复核）**：
+  - 压缩接口返回 `Vec`，调用方再 `extend_from_slice` 进包（一次中间 `Vec` 分配 + 一次拷贝）；
+  - zstd 解压按 `len * 2^1 .. 2^5` 最多 5 轮试错，用 `error.to_string().contains("buffer is too small")` 判断扩容（zstd 实际错误名为 "Destination buffer is too small"，当前文案可命中但不稳定）；lzo 已是 `decompress_all_bounded` 单次有界解压，无需改动；
+  - zstd `CTX_MAP` / `DCTX_MAP` 为线程局部 `RefCell<DashMap<CompressorAlgo, _>>`：每线程首次使用时建立一份并复用，**不是每包/每线程重复重建**。
+- **优化方向（原提案）**：`compress_into(&mut BytesMut)` 就地写；解压读帧头内容大小/一次到位；上下文改进程级共享池。
+- **复审结论（2026-12-20）**：**整项暂缓/不做**，原因：
+  1. **「就地写」不成立**：输入 payload 与输出目标同在 `BytesMut` 尾部，zstd 无法原地压缩；且当前语义要求压缩结果增大时保留原文（`buf.len() + COMPRESSOR_TAIL_SIZE > pm_header.len` 直接回退）。中间缓冲无法消除，最多用 thread-local scratch + `bulk::Compressor::compress_to_buffer` 省每包一次 `Vec::with_capacity(compress_bound)`；但该路径 CPU 由 zstd 压缩主导，收益个位数%，不值得为它增加 scratch 生命周期/重入管理。
+  2. **解压重试的性能收益在默认部署不可观测**：① 数据面压缩默认关闭（`data_compress_algo` 默认 `None`，仓库内无配置模板开启），只有显式开启且压缩率 > 2（首轮 `2×len` 失败）才进入多轮重试；② 常开的 RPC 压缩（`compress_packet` / `decompress_packet`，protobuf 控制消息）量级低，每次省微秒级 CPU 与 KB 级分配，profile 中不是热点。整体优先级低于 P1-3 / P1-4 / P1-6。
+  3. **字符串匹配的脆弱性有 CI 兜底**：zstd 版本由 lockfile 固定；现有 `test_zstd_compress`（4096 个 `'a'`，压缩率远大于 2）必然走多轮重试分支，若 zstd 升级导致错误文案变化会在单测直接失败，不是静默雷。
+  4. **上下文池方向相反**：thread-local 每线程只建一次并复用；产品默认 `multi_thread=true`、`multi_thread_count=2`，每实例最多 2 个 worker 线程 → 每实例至多 2 套 CCtx/DCtx，有界。改成进程级共享池是用压缩热路径的 `Mutex` 争用换每线程一份上下文，属负优化。把 `RefCell<DashMap<CompressorAlgo, _>>`（单算法还要哈希）换成直挂 slot 只是代码整洁，不单独立项。
+- **已知问题（暂不修，待触发）**：
+  - 现有解压重试的输出上限 = `max(32 × 压缩后长度, 64 KiB)`。而 `compress_packet` 只要压缩后更小就发送：当 RPC body **> 64 KiB 且压缩率 > 32x**（极重复的 JSON / 配置导出 / 事件日志 / 大节点列表等）时，发送端压缩成功、接收端 5 轮都装不下 → RPC 确定性失败（`Failed to decompress data after multiple attempts`）。数据面单包 ≤ MTU，不受影响；触发面很窄。
+  - **重新评估的触发条件**（任一满足再捡起）：① 有部署实际开启 `data_compress_algo` 且 profile 显示 zstd 解压占比可观；② 计划升级 zstd crate；③ 出现 RPC 解压失败（大 body / 高压缩率）的现场或 issue；④ 后续做「跳过不可压流量」策略时顺带统一压缩模块。
+  - **届时备选方案**：解压优先取精确长度单次到位——数据面直接用已有的 `pm_header.len`（原始 payload 长度），RPC 面用 `zstd_safe::get_frame_content_size`（`compress2` 写入帧内容大小），并设合理上限（如 16 MiB）；`None` / `Err` 回退现有重试循环；同步用类型化错误判断替代字符串匹配，可一并消除上面的 >32x 上限问题。
+- **明确不做**：`compress_into(&mut BytesMut)` 就地写、进程级上下文共享池。
 
 ### P1-3 UDP/代理路径缓冲与拷贝
 
@@ -244,7 +254,7 @@
 
 1. **先做 P0-1 / P0-2 / P0-3 / P0-4**：改动局部、易测试，直接减少每包锁/分配与固定唤醒。
 2. **再做 P1-6（周期任务收敛）**：对功耗收益最大，但需逐项核对超时语义。
-3. **P1-1 日志、P1-2 压缩、P1-3 UDP/代理、P1-4 smoltcp、P1-5 路由**：各自独立，可按 profile 结果选择。
+3. **P1-1 日志（已实施，冻结不扩展）、P1-3 UDP/代理、P1-4 smoltcp、P1-5 路由**：各自独立，可按 profile 结果选择；P1-2（压缩）复审后暂缓/不做（见 P1-2 节）。
 4. **P2 视部署形态推进**：多实例/高吞吐/低功耗目标不同，优先级不同。
 
 **验证基线建议**：
@@ -266,3 +276,16 @@
 | 2026-12-20 | 验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-core --lib`（1041 passed, 1 ignored）、`cargo check -p talen-native --all-targets`、`cargo clippy -p talen-core --all-targets`（改动文件无新告警） |
 | 2026-12-20 | P1-1 日志路径分配与写入系统调用 | 完成 | 线程局部零分配格式化（tracing/log）；文件 sink 原子级别检查；静态 callsite Interest 缓存；64KB `BufWriter` + 100ms 定时 flush（`talen-log-flush` 线程，空闲零唤醒）+ panic/产品退出 flush；控制台保持逐行写 |
 | 2026-12-20 | P1-1 验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-native --lib common::log`（14 passed）、`tracing_rolling_appender`（9 passed）、`cargo check -p talen --all-targets`、`cargo clippy -p talen-native --lib --tests`（改动文件无告警） |
+| 2026-12-20 | P1-2 压缩就地写 + zstd 解压优化 | 暂缓/不做 | 复审后无充分收益理由：就地写不可行、解压重试收益默认部署不可观测、共享上下文池负优化；文档改写并记录 >64KiB 且 >32x 解压上限已知问题与触发条件，无代码改动 |
+| 2026-12-20 | 已实施项复审 | 完成 | 复审 P0-1..4 / P1-1：P0-1/P0-4 合适；P0-2 保留（实现正确、性价比一般）；P0-3 补 `data_active` 复位与 shutdown 清理一致性；P1-1 补退出 flush 覆盖 |
+| 2026-12-20 | P0-3 复审修正 | 完成 | `peer.rs`：`ensure_default_conn_clear_task` 启动前清零 `data_active`；shutdown 分支改调 `stop_default_conn_clear_task`；新增单测 `starting_clear_task_discards_stale_activity_and_shutdown_clears_fast_ping` |
+| 2026-12-20 | P1-1 退出 flush 覆盖补齐 | 完成 | `common/log/mod.rs` 新增公共 `FlushLogOnDrop`；`talen/src/run.rs` 复用；`service/windows/runtime.rs::service_main`、`kernel/native/src/core.rs::main` 持有守卫；`win_service_event_loop` 在 `process::exit` 前显式 `log::flush()` |
+| 2026-12-20 | 复审修正验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-core --lib peers::conn::peer::tests`（11 passed）、`cargo test -p talen-native --lib common::log`（14 passed）、`cargo check -p talen --all-targets` |
+| 2026-12-20 | P1-1 复审修正 | 完成 | 双 sink 非彩色单次渲染共用行字节（`log/mod.rs::emit_with_scratch`）；panic 路径改有界 `log::try_flush()`（`FileAppenderWrapper::try_flush` 最多等锁 100ms，`panic.rs` 两处）；`flush_locked` 失败恢复 `dirty` 并 `register_dirty` 唤醒重试；线程局部缓冲 >16KB `shrink_to` 回收；文档修订 P1-1 现状/收益/边界措辞 |
+| 2026-12-20 | P1-1 复审修正验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-native --lib common::log`（15 passed，含新增 `oversized_thread_local_buffers_are_shrunk_after_use`）、`tracing_rolling_appender`（10 passed，含新增 `try_flush_gives_up_when_appender_lock_is_held`）、`cargo clippy -p talen-native --lib --tests`（改动文件无新告警） |
+| 2026-12-20 | P1-1 剩余两点处理 | 完成 | panic hook 的 `log::error!` 改为有界 `log::panic_error`（`try_write_line`/`try_flush` 共用 100ms 等锁超时、不触碰 registry 锁）；`tracing` feature 的 `EventLayer` 不对称经复核为与 `ConsoleLayer` 共存的必然结果：保持只做 per-event `emit_event` 过滤并加代码注释说明，不做全局 Interest/级别过滤（会屏蔽 tokio-console instrumentation），不引入 per-layer `Filtered`（事件仍需为 ConsoleLayer 派发，收益相抵） |
+| 2026-12-20 | P1-1 剩余两点处理验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-native --lib common::log`（16 passed，含 `panic_error_is_written_through_bounded_path`）、`tracing_rolling_appender`（12 passed，含 `try_write_line_*` 2 项）、`cargo clippy -p talen-native --lib --tests`（改动文件无新告警）、`cargo check -p talen --all-targets` |
+| 2026-12-20 | P0-2 复审修正 | 完成 | `encrypt/mod.rs`：`next_nonce` CAS 循环改单条 `fetch_add`（打包字自然进位换前缀）；并发唯一性单测加强为 8×64 精确集合比对；新增 `network_nonce_exhaustion_panics_instead_of_reusing_nonces`；文档补充前缀语义差异与跨实例碰撞概率说明 |
+| 2026-12-20 | P0-2 复审修正验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-core --lib network_nonce`（4 passed）、`cargo test -p talen-core --lib`（1043 passed, 1 ignored）、`cargo clippy -p talen-core --lib --tests`（改动文件无新告警，仅既有 `assert_interoperable` 未使用告警） |
+| 2026-12-20 | P0-3 复审修正二 | 完成 | `peer.rs`：`ensure_*`/`stop_*` 在任务锁内判定并迁移任务槽（消除 add 与 close 监听的 TOCTOU：2 连接误停任务 / 单连接误启任务）；stop 改为 `abort` 后 `await` 再清 `data_active`/`fast_ping`（消除 tick 与 stop 并发把 `fast_ping` 残留为 true）；shutdown 使用无条件 `shutdown_default_conn_clear_task`；close 监听循环将可能 await 的迁移移出 `select!` 分支；新增单测 `clear_task_transitions_are_guarded_by_connection_count` |
+| 2026-12-20 | P0-3 复审修正二验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-core --lib peers::conn::peer::tests`（12 passed）、`cargo clippy -p talen-core --lib --tests`（改动文件无新增告警） |
