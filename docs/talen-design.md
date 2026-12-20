@@ -125,7 +125,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 
 | 分组 | 功能 | 控制方式 | 成本 | 决策 | 说明 |
 |---|---|---|---|---|---|
-| 内核 | Noise 握手 + x25519 + AES-GCM | 常驻 | 高 | 保留 | 互通前提；`aes-gcm` 需显式开启 |
+| 内核 | Noise 握手 + x25519 + AES-GCM | 常驻 | 高 | 保留 | 互通前提；AEAD 后端 `ring-crypto` 需显式开启 |
 | 内核 | 中继转发（数据 / RPC） | 常驻 | 低 | 保留 | P2P 失败兜底 |
 | 内核 | 路由（延迟优先、按需 P2P） | 常驻 | 低 | 保留 | 选路质量 |
 | 内核 | MTU / 限速 / 流量统计 | 配置 | 低 | 保留 | |
@@ -486,7 +486,7 @@ easytier-windows-x86_64/
 
 首轮 2026-12-10；状态通道、日志与 `trace` 改造后于 2026-12-12 复测（`cargo test -p talen` 73 个用例、`cargo build --release -p talen` 零警告）。2026-12-13 在 Win32 绑定迁移（`winapi` → `windows 0.62`）与 wasm 段落清理后重新构建，体积复测见下表；功能用例仍以 2026-12-12 那轮为准。
 
-构建：`cargo build --release -p talen`；特性集合 `aes-gcm, dhcp-ipv4, icmp-proxy, logging, proxy-cidr-monitor, smoltcp, tun, management-rpc, endpoint-discovery`（未启用 `management`）。
+构建：`cargo build --release -p talen`；特性集合 `ring-crypto, dhcp-ipv4, icmp-proxy, logging, proxy-cidr-monitor, smoltcp, tun, management-rpc, endpoint-discovery`（未启用 `management`；2026-12-20 由 `aes-gcm` 切换为 `ring-crypto`，基准约快 2.8–3.7 倍，见 `kernel-resource-optimization.md` P2-1）。
 
 | 产物 | 体积 |
 |---|---|

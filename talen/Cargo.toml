@@ -26,11 +26,11 @@ ui = ["dep:rand", "dep:toml", "dep:windows"]
 [dependencies]
 anyhow.workspace = true
 talen-native = { workspace = true, features = [
-    "aes-gcm",
     "dhcp-ipv4",
     "icmp-proxy",
     "logging",
     "proxy-cidr-monitor",
+    "ring-crypto",
     "smoltcp",
     "tun",
     "management-rpc",

@@ -35,7 +35,7 @@ P2-11（不排期）：`native/Cargo.toml` 的 4 个功能 fork——`tokio-webs
 | 同名多版本族（`cargo tree -d --target all`） | 26 |
 | `winapi` 反向依赖 | 2：`network-interface`、`quanta` |
 
-产品（`-p talen`）启用的 kernel 特性：`aes-gcm, dhcp-ipv4, icmp-proxy, logging, proxy-cidr-monitor, smoltcp, tun, management-rpc, endpoint-discovery`；不含 `magic-dns`/`cli`/`wireguard`/`kcp`/`quic`/`upnp`/`openssl-crypto`，故 `zbus`/`hickory-server`/`openssl` 只影响 kernel 全量构建。
+产品（`-p talen`）启用的 kernel 特性：`ring-crypto, dhcp-ipv4, icmp-proxy, logging, proxy-cidr-monitor, smoltcp, tun, management-rpc, endpoint-discovery`（2026-12-20 由 `aes-gcm` 切换为 `ring-crypto`；ring 本已由 `endpoint-discovery` 编入，依赖闭包不变）；不含 `magic-dns`/`cli`/`wireguard`/`kcp`/`quic`/`upnp`/`openssl-crypto`，故 `zbus`/`hickory-server`/`openssl` 只影响 kernel 全量构建。
 
 ## 3. 剩余 26 组同名多版本：归属与不排期原因
 
