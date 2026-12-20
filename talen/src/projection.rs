@@ -344,7 +344,7 @@ pub(crate) async fn collect_peer_rows(manager: &NativeInstanceManager) -> Vec<Pe
     out
 }
 
-fn ipv4_cidr(route: &talen_native::proto::core_peer::peer::Route) -> Option<String> {
+pub(crate) fn ipv4_cidr(route: &talen_native::proto::core_peer::peer::Route) -> Option<String> {
     route.ipv4_addr.as_ref().and_then(|inet| {
         inet.address.as_ref().map(|address| {
             format!(
@@ -391,6 +391,7 @@ const AVOID_RELAY_COST: u64 = i32::MAX as u64;
 /// (`conn_map`, exchanged by `SyncRouteInfo`) knows an edge the peer center's
 /// report does not, or when a peer is suppressed. Callers compare the first hop
 /// against `next_hop_peer_id` to catch that.
+#[cfg(test)]
 pub(crate) fn shortest_path(
     local: u32,
     target: u32,
@@ -398,30 +399,78 @@ pub(crate) fn shortest_path(
     avoid_relay: &BTreeSet<u32>,
     global: &HashMap<u32, HashMap<u32, i32>>,
 ) -> Option<Vec<u32>> {
-    if local == target {
-        return Some(Vec::new());
-    }
+    shortest_path_with_costs(
+        local,
+        target,
+        local_neighbours,
+        avoid_relay,
+        global,
+        &HashMap::new(),
+    )
+}
 
-    // Undirected adjacency: each node reports its own direct peers, so an edge
-    // can exist in one direction only while the other side's report is stale.
+/// Builds the undirected merged adjacency once so a caller computing paths to
+/// many targets (the topology projection) does not rebuild it per target.
+///
+/// Edges touching `local` come solely from `local_neighbours`: the peer
+/// center's cached report also contains this node's own links, and those lag
+/// behind connections made or dropped since (up to a minute plus its cleanup
+/// window). Leaving a stale global copy in place would let a dead link be
+/// chosen as a one-hop path.
+pub(crate) fn build_adjacency(
+    local: u32,
+    local_neighbours: &BTreeSet<u32>,
+    global: &HashMap<u32, HashMap<u32, i32>>,
+) -> HashMap<u32, BTreeSet<u32>> {
     let mut adjacency: HashMap<u32, BTreeSet<u32>> = HashMap::new();
     for (from, neighbours) in global {
         for to in neighbours.keys() {
+            if *from == local || *to == local || from == to {
+                continue;
+            }
             adjacency.entry(*from).or_default().insert(*to);
             adjacency.entry(*to).or_default().insert(*from);
         }
     }
     for peer_id in local_neighbours {
+        if *peer_id == local {
+            continue;
+        }
         adjacency.entry(local).or_default().insert(*peer_id);
         adjacency.entry(*peer_id).or_default().insert(local);
     }
+    adjacency
+}
+
+/// Dijkstra over an already-built adjacency; see [`shortest_path`] for rules.
+///
+/// `local_latencies` carries this node's live link latencies for its direct
+/// neighbours (milliseconds), overriding the cached map just like the
+/// neighbour set does; a missing entry costs the 500 ms placeholder.
+pub(crate) fn shortest_path_in(
+    adjacency: &HashMap<u32, BTreeSet<u32>>,
+    local: u32,
+    target: u32,
+    avoid_relay: &BTreeSet<u32>,
+    global: &HashMap<u32, HashMap<u32, i32>>,
+    local_latencies: &HashMap<u32, i32>,
+) -> Option<Vec<u32>> {
+    if local == target {
+        return Some(Vec::new());
+    }
 
     let latency = |from: u32, to: u32| -> u64 {
-        global
-            .get(&from)
-            .and_then(|neighbours| neighbours.get(&to))
-            .or_else(|| global.get(&to).and_then(|neighbours| neighbours.get(&from)))
-            .copied()
+        let millis = if from == local || to == local {
+            let other = if from == local { to } else { from };
+            local_latencies.get(&other).copied()
+        } else {
+            global
+                .get(&from)
+                .and_then(|neighbours| neighbours.get(&to))
+                .or_else(|| global.get(&to).and_then(|neighbours| neighbours.get(&from)))
+                .copied()
+        };
+        millis
             .filter(|millis| *millis >= 0)
             .map_or(500, |millis| millis as u64)
     };
@@ -475,6 +524,30 @@ pub(crate) fn shortest_path(
     Some(path)
 }
 
+/// One-shot [`shortest_path`] that also feeds this node's live link latencies
+/// into the search (used by [`trace_path`] and the topology projection).
+pub(crate) fn shortest_path_with_costs(
+    local: u32,
+    target: u32,
+    local_neighbours: &BTreeSet<u32>,
+    avoid_relay: &BTreeSet<u32>,
+    global: &HashMap<u32, HashMap<u32, i32>>,
+    local_latencies: &HashMap<u32, i32>,
+) -> Option<Vec<u32>> {
+    if local == target {
+        return Some(Vec::new());
+    }
+    let adjacency = build_adjacency(local, local_neighbours, global);
+    shortest_path_in(
+        &adjacency,
+        local,
+        target,
+        avoid_relay,
+        global,
+        local_latencies,
+    )
+}
+
 /// Gathers the inputs [`shortest_path`] needs and runs it for one instance.
 ///
 /// Returns `None` when the peer is unreachable, and `Some(vec![])` when the
@@ -509,11 +582,35 @@ pub(crate) async fn trace_path(
         .collect();
 
     let routes = instance.route_snapshots().await;
-    let local_neighbours: BTreeSet<u32> = routes
+    // Live direct set: the route table's direct rows plus any peer still
+    // holding an open connection (its route may not be advertised yet).
+    let mut local_neighbours: BTreeSet<u32> = routes
         .iter()
         .filter(|route| route_is_direct(route))
         .map(|route| route.peer_id)
         .collect();
+    let mut local_latencies: HashMap<u32, i32> = HashMap::new();
+    for peer in instance.peer_snapshots().await {
+        if peer.conns.iter().any(|conn| !conn.is_closed) {
+            local_neighbours.insert(peer.peer_id);
+        }
+        let default_label = peer.default_conn_id.as_ref().map(ToString::to_string);
+        let conn = peer
+            .conns
+            .iter()
+            .find(|conn| Some(&conn.conn_id) == default_label.as_ref())
+            .or_else(|| peer.conns.iter().find(|conn| !conn.is_closed))
+            .or_else(|| peer.conns.first());
+        if let Some(latency_us) = conn
+            .and_then(|conn| conn.stats.as_ref())
+            .map(|stats| stats.latency_us)
+            .filter(|latency_us| *latency_us > 0)
+        {
+            let millis = i32::try_from((latency_us / 1000).max(1)).unwrap_or(i32::MAX);
+            local_latencies.insert(peer.peer_id, millis);
+        }
+    }
+    local_neighbours.remove(&local);
     // The kernel builds this set from `RoutePeerInfo.feature_flag`, which the
     // route table exposes; the peer center's map does not carry it.
     let avoid_relay: BTreeSet<u32> = routes
@@ -527,7 +624,14 @@ pub(crate) async fn trace_path(
         .map(|route| route.peer_id)
         .collect();
 
-    shortest_path(local, target, &local_neighbours, &avoid_relay, &global)
+    shortest_path_with_costs(
+        local,
+        target,
+        &local_neighbours,
+        &avoid_relay,
+        &global,
+        &local_latencies,
+    )
 }
 
 /// Mirrors `common.NatType`; unknown values stay readable instead of panicking.
@@ -663,8 +767,69 @@ mod tests {
     fn the_fastest_of_two_equally_short_paths_wins() {
         // Both routes are two hops; the kernel's second pass picks the cheaper.
         let global = topology(&[(1, &[(2, 90), (3, 4)]), (2, &[(9, 5)]), (3, &[(9, 6)])]);
-        let path = shortest_path(1, 9, &BTreeSet::from([2, 3]), &BTreeSet::new(), &global).unwrap();
+        let local_latencies = HashMap::from([(2, 90), (3, 4)]);
+        let path = shortest_path_with_costs(
+            1,
+            9,
+            &BTreeSet::from([2, 3]),
+            &BTreeSet::new(),
+            &global,
+            &local_latencies,
+        )
+        .unwrap();
         assert_eq!(path, vec![3, 9]);
+    }
+
+    #[test]
+    fn a_stale_global_edge_from_this_node_is_dropped() {
+        // The cached map still carries 1-2 as direct, but the live neighbour
+        // set only has 3. 2 is still reachable via 3, but not in one hop.
+        let global = topology(&[
+            (1, &[(2, 3)]),
+            (2, &[(1, 3), (3, 4)]),
+            (3, &[(1, 11), (2, 4)]),
+        ]);
+        let path = shortest_path(1, 2, &BTreeSet::from([3]), &BTreeSet::new(), &global).unwrap();
+        assert_eq!(path, vec![3, 2]);
+
+        // With no live link to 3 and no other way in, 2 is unreachable even
+        // though the cached map still lists it as a direct neighbour.
+        let stale_only = topology(&[(1, &[(2, 3)]), (2, &[(1, 3)])]);
+        assert!(shortest_path(1, 2, &BTreeSet::new(), &BTreeSet::new(), &stale_only).is_none());
+    }
+
+    #[test]
+    fn stale_global_neighbour_edges_pointing_back_at_this_node_are_dropped() {
+        // 2's cached report still lists 1, which must not resurrect a link
+        // when only 3 is live: the only edge touching 1 is 1-3.
+        let global = topology(&[(2, &[(1, 1), (3, 2)]), (1, &[(2, 1)])]);
+        let path = shortest_path(1, 2, &BTreeSet::from([3]), &BTreeSet::new(), &global).unwrap();
+        assert_eq!(path, vec![3, 2]);
+    }
+
+    #[test]
+    fn live_local_latency_is_preferred_over_the_placeholder() {
+        // Without a live latency both one-hop edges cost 500 and the tie
+        // falls to peer id; the measured values pick the right branch.
+        let global = topology(&[(1, &[(2, 400), (3, 400)]), (2, &[(9, 1)]), (3, &[(9, 2)])]);
+        let adjacency = build_adjacency(1, &BTreeSet::from([2, 3]), &global);
+        let local_latencies = HashMap::from([(2, 60), (3, 5)]);
+        let path = shortest_path_in(
+            &adjacency,
+            1,
+            9,
+            &BTreeSet::new(),
+            &global,
+            &local_latencies,
+        )
+        .unwrap();
+        assert_eq!(path, vec![3, 9]);
+
+        // With no live numbers the cached-map values are ignored for local
+        // links and the 500 ms placeholder applies to both: 2 wins on id.
+        let path =
+            shortest_path_in(&adjacency, 1, 9, &BTreeSet::new(), &global, &HashMap::new()).unwrap();
+        assert_eq!(path, vec![2, 9]);
     }
 
     #[test]

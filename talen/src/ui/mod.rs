@@ -25,7 +25,11 @@ use auth::{Auth, is_loopback_host, session_from_cookie_header};
 use config::{ConfigPatch, apply_config, read_config_view};
 use http::{read_request, respond, respond_json_error};
 
-use crate::projection::{collect_peers, collect_routes};
+use crate::{
+    activity::EventLog,
+    projection::{collect_peers, collect_routes},
+    topology::collect_topology,
+};
 
 const INDEX_HTML: &str = include_str!("../../assets/index.html");
 const TEXT_PLAIN: &str = "text/plain; charset=utf-8";
@@ -39,8 +43,9 @@ pub struct UiHandle {
 }
 
 /// Binds the loopback UI and serves requests until the process exits.
-pub async fn serve(
+pub(crate) async fn serve(
     manager: Arc<NativeInstanceManager>,
+    events: Arc<EventLog>,
     bind: SocketAddr,
     config_path: PathBuf,
 ) -> anyhow::Result<UiHandle> {
@@ -57,10 +62,12 @@ pub async fn serve(
                 match listener.accept().await {
                     Ok((socket, _)) => {
                         let manager = manager.clone();
+                        let events = events.clone();
                         let auth = auth.clone();
                         let config_path = config_path.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(socket, manager, auth, config_path).await;
+                            let _ =
+                                handle_connection(socket, manager, events, auth, config_path).await;
                         });
                     }
                     Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -97,6 +104,7 @@ fn restrict_token_file(path: &Path) {
 async fn handle_connection(
     mut socket: TcpStream,
     manager: Arc<NativeInstanceManager>,
+    events: Arc<EventLog>,
     auth: Arc<Auth>,
     config_path: PathBuf,
 ) -> anyhow::Result<()> {
@@ -143,6 +151,9 @@ async fn handle_connection(
         };
         return match apply_config(&manager, &config_path, patch).await {
             Ok(()) => {
+                // A save restarts the instance under a new UUID; subscribe to
+                // it right away instead of waiting for the one-second tick.
+                events.sync(&manager);
                 respond(
                     &mut socket,
                     200,
@@ -185,6 +196,14 @@ async fn handle_connection(
         }
         "/api/config" => {
             let body = serde_json::to_vec(&read_config_view(&config_path)?)?;
+            respond(&mut socket, 200, JSON_UTF8, &body, set_cookie.as_deref()).await
+        }
+        "/api/events" => {
+            let body = serde_json::to_vec(&events.views())?;
+            respond(&mut socket, 200, JSON_UTF8, &body, set_cookie.as_deref()).await
+        }
+        "/api/topology" => {
+            let body = serde_json::to_vec(&collect_topology(&manager).await)?;
             respond(&mut socket, 200, JSON_UTF8, &body, set_cookie.as_deref()).await
         }
         _ => respond(&mut socket, 404, TEXT_PLAIN, b"not found", None).await,

@@ -15,7 +15,7 @@ use talen_native::{
     instance::factory::{NativeInstanceManager, native_compact_instance_manager_with_runtime},
 };
 
-use crate::{Variant, cli::RunOptions, status::export_loop};
+use crate::{Variant, activity::EventLog, cli::RunOptions, status::export_loop};
 
 /// How long all instances together get to become ready before startup fails.
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -61,6 +61,9 @@ where
     let manager = Arc::new(native_compact_instance_manager_with_runtime(
         tokio::runtime::Handle::current(),
     ));
+    // The event ring is a node-level read-only capability shared by both
+    // variants: the management UI and `events` query read the same records.
+    let events = Arc::new(EventLog::new());
     let mut started: Vec<(InstanceId, String)> = Vec::with_capacity(instances.len());
     for instance in instances {
         match manager.run_network_instance(instance.config, ConfigFileControl::STATIC_CONFIG) {
@@ -76,10 +79,14 @@ where
         }
     }
     let instance_ids: Vec<InstanceId> = started.iter().map(|(id, _)| *id).collect();
+    // Subscribe before waiting for readiness so startup events (listeners,
+    // initial connections, DHCP) are captured instead of being missed.
+    events.sync(&manager);
 
     // Wait for every instance to come up before declaring the node started or
     // serving anything. A single instance failing start fails the whole node.
     if let Err(error) = wait_until_ready(&manager, &instance_ids, READY_TIMEOUT).await {
+        events.shutdown();
         let _ = manager.delete_network_instances(instance_ids).await;
         return Err(error);
     }
@@ -94,10 +101,10 @@ where
 
     // Started before the UI so a client that races the startup banner still
     // finds the endpoint.
-    let query_task = crate::query::serve(listener, manager.clone());
+    let query_task = crate::query::serve(listener, manager.clone(), events.clone());
     log::info!(
         target: "CORE",
-        "query endpoint: {endpoint}  ({} status | peers | routes)",
+        "query endpoint: {endpoint}  ({} status | peers | routes | events)",
         variant.binary_name()
     );
 
@@ -105,6 +112,7 @@ where
     let _ui = if variant == Variant::Full {
         let handle = crate::ui::serve(
             manager.clone(),
+            events.clone(),
             std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             options.config.clone(),
         )
@@ -124,6 +132,22 @@ where
     let export = options.state_file.as_ref().map(|path| {
         log::info!(target: "CORE", "status export: {}", path.display());
         tokio::spawn(export_loop(manager.clone(), path.clone()))
+    });
+
+    // Reconciles event subscriptions with the live instances, so instances
+    // replaced by a configuration save are re-subscribed within a second even
+    // if the caller does not sync immediately.
+    let reconcile = tokio::spawn({
+        let manager = manager.clone();
+        let events = events.clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                events.sync(&manager);
+            }
+        }
     });
 
     // Everything the node needs is up; a service manager can report "running".
@@ -175,7 +199,9 @@ where
     if let Some(export) = export {
         export.abort();
     }
+    reconcile.abort();
     query_task.abort();
+    events.shutdown();
     for instance in manager.instances() {
         instance.stop().await;
     }

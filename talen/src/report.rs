@@ -306,6 +306,55 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+/// Prints recent lifecycle events from the node's ring, newest first.
+pub(crate) fn print_events(rows: &[crate::activity::EventView], json: bool) -> anyhow::Result<()> {
+    if json {
+        return print_json(rows);
+    }
+    if rows.is_empty() {
+        println!("no events");
+        return Ok(());
+    }
+    let (header, body) = events_table(rows);
+    print!("{}", render_table(&header, &body));
+    Ok(())
+}
+
+fn events_table(rows: &[crate::activity::EventView]) -> (Vec<&'static str>, Vec<Vec<String>>) {
+    let multi_instance = distinct_instances(rows.iter().map(|row| row.instance.as_str()));
+    let mut header = Vec::new();
+    if multi_instance {
+        header.push("instance");
+    }
+    header.extend(["time(UTC)", "category", "summary"]);
+    let body = rows
+        .iter()
+        .map(|row| {
+            let mut cells = Vec::with_capacity(header.len());
+            if multi_instance {
+                cells.push(row.instance.clone());
+            }
+            cells.push(utc_hms(row.unix_ms));
+            cells.push(row.category.clone());
+            cells.push(row.summary.clone());
+            cells
+        })
+        .collect();
+    (header, body)
+}
+
+/// `HH:MM:SSZ`: the page renders local time from `unix_ms`, while the terminal
+/// has no timezone database dependency, so the command states UTC explicitly.
+fn utc_hms(unix_ms: u64) -> String {
+    let seconds = unix_ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}Z",
+        (seconds / 3600) % 24,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +388,55 @@ mod tests {
         assert_eq!(or_dash(None), "-");
         assert_eq!(or_dash(Some("")), "-");
         assert_eq!(or_dash(Some("tcp")), "tcp");
+    }
+
+    fn event_row(
+        instance: &str,
+        seq: u64,
+        unix_ms: u64,
+        summary: &str,
+    ) -> crate::activity::EventView {
+        crate::activity::EventView {
+            seq,
+            unix_ms,
+            instance: instance.to_owned(),
+            instance_id: "id".to_owned(),
+            category: "conn".to_owned(),
+            kind: "PeerConnAdded".to_owned(),
+            peer_id: Some(1002),
+            summary: summary.to_owned(),
+            error: None,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn events_table_formats_utc_time_and_widens_for_multiple_instances() {
+        assert_eq!(utc_hms(0), "00:00:00Z");
+        assert_eq!(utc_hms(3_661_500), "01:01:01Z");
+        assert_eq!(utc_hms(86_399_999), "23:59:59Z");
+
+        let single = [event_row(
+            "node-a",
+            2,
+            3_661_000,
+            "与节点 1002 建立连接（tcp，主动）",
+        )];
+        let (header, body) = events_table(&single);
+        assert_eq!(header, vec!["time(UTC)", "category", "summary"]);
+        assert_eq!(body[0][0], "01:01:01Z");
+        assert_eq!(body[0][1], "conn");
+        assert_eq!(body[0][2], "与节点 1002 建立连接（tcp，主动）");
+
+        let multi = [
+            event_row("node-a", 3, 0, "a"),
+            event_row("node-b", 2, 0, "b"),
+        ];
+        let (header, body) = events_table(&multi);
+        assert_eq!(header[0], "instance");
+        assert_eq!(body[0][0], "node-a");
+        assert_eq!(body[1][0], "node-b");
+        assert_eq!(body[0].len(), header.len());
     }
 
     #[test]

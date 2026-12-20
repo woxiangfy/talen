@@ -20,12 +20,110 @@
     input { background: #161a22; color: #e6e6e6; border: 1px solid #2a2f3a; border-radius: 6px; padding: .4rem .5rem; width: 100%; box-sizing: border-box; }
     button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: .5rem .9rem; cursor: pointer; }
     button:disabled { opacity: .6; cursor: default; }
+
+    /* Diagnostic area: topology graph + event timeline */
+    .diag { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 1rem; align-items: start; }
+    @media (max-width: 980px) { .diag { grid-template-columns: minmax(0, 1fr); } }
+    .card { background: #161a22; border: 1px solid #2a2f3a; border-radius: 10px; padding: .85rem .9rem; min-width: 0; }
+    .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: .6rem; margin-bottom: .55rem; }
+    .card-title { font-weight: 600; font-size: .95rem; color: #cbd3e1; }
+    .tabs, .chips { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .55rem; }
+    .tabs[hidden] { display: none; }
+    .tabs button, .chips button { background: #10141b; color: #aab3c5; border: 1px solid #2a2f3a; border-radius: 999px; padding: .2rem .65rem; font-size: .78rem; cursor: pointer; }
+    .tabs button.active, .chips button.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
+    .alerts { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .45rem; }
+    .alerts:empty { display: none; }
+    .alert { font-size: .76rem; color: #fbbf24; background: #241d10; border: 1px solid #4a3a16; border-radius: 6px; padding: .15rem .45rem; }
+    .alert.info { color: #9ecbff; background: #101d2d; border-color: #1e3a5f; }
+    .legend { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: .35rem; font-size: .74rem; color: #8a93a6; }
+    .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: .25rem; vertical-align: middle; background: #1b2230; border: 2px solid #8a93a6; box-sizing: border-box; }
+    .legend i.local { background: #0f766e; border-color: #5eead4; }
+    .legend i.direct { border-color: #4ade80; }
+    .legend i.relay { border-color: #60a5fa; }
+    .legend i.island { border-style: dashed; opacity: .75; }
+    .legend i.badge { border: 0; border-radius: 2px; width: 10px; height: 10px; background: #f59e0b; }
+    .topo-wrap { background: #10141b; border: 1px solid #222836; border-radius: 8px; padding: .2rem; }
+    #topoSvg { display: block; width: 100%; height: auto; }
+    #topoSvg .edge { stroke: #3a4354; stroke-width: 1.6; }
+    #topoSvg .edge.local { stroke: #4ade80; stroke-width: 2.2; }
+    #topoSvg .edge.next-hop { stroke: #f59e0b; stroke-width: 1.6; stroke-dasharray: 5 4; }
+    #topoSvg .edge.hot { stroke: #38bdf8; stroke-width: 3.2; }
+    #topoSvg .edge.dim { opacity: .2; }
+    #topoSvg .node { cursor: pointer; }
+    #topoSvg .node circle.body { fill: #1b2230; stroke: #8a93a6; stroke-width: 2; }
+    #topoSvg .node.direct circle.body { stroke: #4ade80; }
+    #topoSvg .node.relay circle.body { stroke: #60a5fa; }
+    #topoSvg .node.local circle.body { fill: #0f766e; stroke: #5eead4; stroke-width: 3; }
+    #topoSvg .node.island circle.body { fill: #151922; stroke: #8a93a6; stroke-dasharray: 3 3; opacity: .75; }
+    #topoSvg .node.selected circle.body { stroke: #38bdf8; stroke-width: 3.4; }
+    #topoSvg .node.on-path circle.body { stroke: #38bdf8; stroke-width: 2.6; }
+    #topoSvg .node.dim { opacity: .28; }
+    #topoSvg .node text { fill: #e6e6e6; font-size: 11px; text-anchor: middle; pointer-events: none; }
+    #topoSvg .node text.sub { fill: #8a93a6; font-size: 9.5px; }
+    #topoSvg .node text.badge { fill: #f59e0b; font-size: 9px; }
+    #topoSvg .edge-label { fill: #9ecbff; font-size: 9.5px; text-anchor: middle; pointer-events: none; }
+    #topoSvg .next-label { fill: #f59e0b; font-size: 9px; text-anchor: middle; pointer-events: none; }
+    #topoSvg .band-label { fill: #8a93a6; font-size: 10px; }
+    #topoSvg .band-line { stroke: #2a2f3a; stroke-dasharray: 4 4; }
+
+    .timeline { max-height: 430px; overflow-y: auto; padding-right: .15rem; }
+    .timeline .empty { color: #8a93a6; font-size: .85rem; padding: .8rem 0; }
+    .ev { display: flex; align-items: baseline; gap: .45rem; padding: .32rem .25rem; border-bottom: 1px dashed #232936; font-size: .82rem; line-height: 1.45; }
+    .ev:last-child { border-bottom: 0; }
+    .ev[data-peer] { cursor: pointer; }
+    .ev .t { flex: 0 0 auto; width: 5.4em; color: #8a93a6; font-variant-numeric: tabular-nums; font-size: .78rem; }
+    .ev .dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; background: #8a93a6; position: relative; top: -.05em; }
+    .ev.conn .dot { background: #60a5fa; }
+    .ev.peer .dot { background: #4ade80; }
+    .ev.listener .dot { background: #c084fc; }
+    .ev.outbound .dot { background: #f59e0b; }
+    .ev.address .dot { background: #facc15; }
+    .ev.misc .dot { background: #8a93a6; }
+    .ev.internal .dot, .ev.error .dot { background: #f87171; }
+    .ev .txt { flex: 1 1 auto; min-width: 0; word-break: break-word; }
+    .ev.error .txt { color: #f87171; }
+    .ev.related { background: #132235; border-left: 2px solid #38bdf8; padding-left: .4rem; }
+    .ev.faded { opacity: .32; }
+    .ev.fresh { animation: evIn 1.8s ease-out; }
+    @keyframes evIn { from { background: #1e3a5f; } to { background: transparent; } }
+    .ev-sep { color: #8a93a6; font-size: .76rem; text-align: center; margin: .35rem 0; padding-top: .3rem; border-top: 1px dashed #2a2f3a; }
   </style>
 </head>
 <body>
   <h1>Talen</h1>
   <p class="muted" id="meta">加载中…</p>
   <p class="muted">网络内核：talen</p>
+
+  <h2>诊断</h2>
+  <div class="diag">
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">拓扑</span>
+        <span class="muted" id="topoStatus"></span>
+      </div>
+      <div class="tabs" id="topoTabs" hidden></div>
+      <div class="alerts" id="topoAlerts"></div>
+      <div class="topo-wrap">
+        <svg id="topoSvg" viewBox="0 0 720 440" role="img" aria-label="网络拓扑"></svg>
+      </div>
+      <div class="legend">
+        <span><i class="local"></i>本机</span>
+        <span><i class="direct"></i>直连</span>
+        <span><i class="relay"></i>中继</span>
+        <span><i class="island"></i>孤岛</span>
+        <span><i class="badge"></i>公 / 禁转 徽标</span>
+        <span>点击节点定位路径</span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">事件时间线</span>
+        <span class="muted" id="eventStatus"></span>
+      </div>
+      <div class="chips" id="eventChips"></div>
+      <div class="timeline" id="timeline"><div class="empty">加载中…</div></div>
+    </div>
+  </div>
 
   <h2>实例</h2>
   <table>
@@ -130,7 +228,433 @@
         </tr>`).join('') || '<tr><td colspan="7" class="muted">无路由</td></tr>';
     }
 
+    // ---- Diagnostics: topology + event timeline (shared selection state) ----
+    const diag = {
+      topology: [],
+      events: [],
+      selectedInstance: null,
+      selectedPeer: null,
+      filter: 'all',
+      topoKey: '',
+      timelineKey: '',
+      lastRenderedSeq: 0,
+      eventsLoaded: false,
+    };
+
+    const FILTERS = [
+      ['all', '全部'],
+      ['conn', '连接'],
+      ['peer', '节点'],
+      ['listener', '监听'],
+      ['error', '错误'],
+      ['address', '地址'],
+      ['other', '其它'],
+    ];
+
+    const isIslandNode = (n) => n.path === null;
+
+    function currentView() {
+      if (!diag.topology.length) return null;
+      let view = diag.topology.find((v) => v.instance === diag.selectedInstance);
+      if (!view) {
+        view = diag.topology[0];
+        diag.selectedInstance = view.instance;
+      }
+      return view;
+    }
+
+    function renderTabs() {
+      const tabs = document.getElementById('topoTabs');
+      if (diag.topology.length <= 1) {
+        tabs.hidden = true;
+        tabs.innerHTML = '';
+        return;
+      }
+      tabs.hidden = false;
+      tabs.innerHTML = diag.topology.map((v) => `
+        <button type="button" data-instance="${esc(v.instance)}" class="${v.instance === diag.selectedInstance ? 'active' : ''}">${esc(v.instance)}</button>`).join('');
+    }
+
+    function renderAlerts(view) {
+      const alerts = [];
+      if (view) {
+        if (!view.global_map) alerts.push(['全局拓扑未同步，仅显示本地直连与路由下一跳', 'alert']);
+        if (view.stale_self_report) alerts.push(['全局视角略有滞后，本机直连以实时路由为准', 'alert']);
+        if (view.islands && view.islands.length) alerts.push([`${view.islands.length} 个节点未与本地连通`, 'alert']);
+        if (diag.selectedPeer != null && !view.nodes.some((n) => n.peer_id === diag.selectedPeer)) {
+          alerts.push([`已选节点 #${diag.selectedPeer} 不在当前视图中（仅按事件筛选）`, 'alert info']);
+        }
+      }
+      document.getElementById('topoAlerts').innerHTML = alerts.map(([text, cls]) =>
+        `<span class="${cls}">${esc(text)}</span>`).join('');
+    }
+
+    function edgeKey(a, b) {
+      return a <= b ? `${a}-${b}` : `${b}-${a}`;
+    }
+
+    // Deterministic layout: BFS distance from local gives the ring, nodes in a
+    // ring are ordered by (parent angle, peer id) so polling redraws at the
+    // same coordinates. Unreachable nodes sit in a band at the bottom.
+    function computeLayout(view) {
+      const cx = 360, cy = 185, maxR = 150;
+      const adj = new Map();
+      for (const e of view.edges) {
+        if (!adj.has(e.a)) adj.set(e.a, []);
+        if (!adj.has(e.b)) adj.set(e.b, []);
+        adj.get(e.a).push(e.b);
+        adj.get(e.b).push(e.a);
+      }
+      const dist = new Map([[view.local_peer_id, 0]]);
+      const queue = [view.local_peer_id];
+      while (queue.length) {
+        const cur = queue.shift();
+        for (const next of adj.get(cur) || []) {
+          if (!dist.has(next)) {
+            dist.set(next, dist.get(cur) + 1);
+            queue.push(next);
+          }
+        }
+      }
+
+      const pos = new Map();
+      const angleOf = new Map();
+      pos.set(view.local_peer_id, { x: cx, y: cy });
+      angleOf.set(view.local_peer_id, -Math.PI / 2);
+
+      // A crowded graph only draws this node, one-hop and two-hop rings;
+      // otherwise up to five rings fit (radii scale with sqrt(layer)).
+      let maxDist = 0;
+      for (const n of view.nodes) {
+        const d = dist.get(n.peer_id);
+        if (d !== undefined && d > maxDist) maxDist = d;
+      }
+      const maxLayerShown = view.nodes.length > 40 ? 2 : Math.min(maxDist, 5);
+
+      const layers = new Map();
+      const islands = [];
+      let folded = 0;
+      for (const n of view.nodes) {
+        if (n.peer_id === view.local_peer_id) continue;
+        if (isIslandNode(n) || !dist.has(n.peer_id)) {
+          islands.push(n);
+          continue;
+        }
+        const d = dist.get(n.peer_id);
+        if (d > maxLayerShown) {
+          folded++;
+          continue;
+        }
+        if (!layers.has(d)) layers.set(d, []);
+        layers.get(d).push(n);
+      }
+      const maxLayer = Math.max(0, ...layers.keys());
+      for (let layer = 1; layer <= maxLayer; layer++) {
+        const list = layers.get(layer);
+        const parentAngle = (n) => {
+          const cands = (adj.get(n.peer_id) || []).filter((id) => dist.get(id) === layer - 1);
+          let best = null;
+          for (const id of cands) {
+            const angle = angleOf.get(id);
+            if (angle !== undefined && (best === null || angle < best)) best = angle;
+          }
+          if (best === null && n.next_hop != null && angleOf.has(n.next_hop)) best = angleOf.get(n.next_hop);
+          return best === null ? 0 : best;
+        };
+        list.sort((a, b) => (parentAngle(a) - parentAngle(b)) || (a.peer_id - b.peer_id));
+        const radius = maxLayer === 0 ? 0 : maxR * Math.sqrt(layer / maxLayer);
+        const count = list.length;
+        list.forEach((n, index) => {
+          const angle = -Math.PI / 2 + (2 * Math.PI * index) / count;
+          angleOf.set(n.peer_id, angle);
+          pos.set(n.peer_id, { x: cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle) });
+        });
+      }
+
+      // Unreachable (and, in the degraded no-global-map view, relayed) nodes.
+      const shownIslands = islands.slice(0, 12);
+      const step = shownIslands.length > 1 ? Math.min(74, 600 / (shownIslands.length - 1)) : 0;
+      const startX = 360 - (step * (shownIslands.length - 1)) / 2;
+      shownIslands.forEach((n, index) => {
+        pos.set(n.peer_id, { x: startX + step * index, y: 396 });
+      });
+      return { pos, islands: shownIslands, hiddenIslands: islands.length - shownIslands.length, folded, maxLayerShown };
+    }
+
+    function nodeTitle(n, view) {
+      const lines = [];
+      lines.push(n.local ? `本机 ${n.hostname || ''} (#${n.peer_id})` : `${n.hostname || '节点'} (#${n.peer_id})`);
+      if (n.ipv4) lines.push(`地址 ${n.ipv4}`);
+      if (n.local) {
+        lines.push('跳数 0');
+      } else {
+        const kind = n.direct ? '直连' : '中继/远端';
+        lines.push(`${kind} · 下一跳 ${n.next_hop ?? '-'}`);
+        lines.push(`路由 cost ${n.cost ?? '-'} · 路径延迟 ${n.path_latency_ms != null ? n.path_latency_ms.toFixed(1) + ' ms' : '-'}`);
+        lines.push(n.path ? `路径 ${[view.local_peer_id, ...n.path].join(' → ')}` : '未与本地连通（孤岛）');
+      }
+      if (n.public_server) lines.push('公共服务器');
+      if (n.avoid_relay) lines.push('拒绝中继数据');
+      return lines.join(' · ');
+    }
+
+    function drawTopology(view) {
+      const svg = document.getElementById('topoSvg');
+      if (!view) {
+        svg.innerHTML = '<text x="360" y="220" text-anchor="middle" class="band-label">暂无拓扑数据</text>';
+        return;
+      }
+      const { pos, islands, hiddenIslands, folded, maxLayerShown } = computeLayout(view);
+      const byId = new Map(view.nodes.map((n) => [n.peer_id, n]));
+
+      const selected = diag.selectedPeer != null ? byId.get(diag.selectedPeer) : null;
+      const selectedPath = selected && selected.peer_id !== view.local_peer_id && selected.path
+        ? [view.local_peer_id, ...selected.path]
+        : null;
+      const pathEdgeKeys = new Set();
+      if (selectedPath) {
+        for (let i = 1; i < selectedPath.length; i++) pathEdgeKeys.add(edgeKey(selectedPath[i - 1], selectedPath[i]));
+      }
+      const onPath = new Set(selectedPath || (selected ? [view.local_peer_id, selected.peer_id] : []));
+
+      const parts = [];
+
+      // Real edges (from the projection).
+      for (const e of view.edges) {
+        const pa = pos.get(e.a), pb = pos.get(e.b);
+        if (!pa || !pb) continue;
+        const key = edgeKey(e.a, e.b);
+        let cls = e.source === 'local' ? 'edge local' : 'edge';
+        if (diag.selectedPeer != null) {
+          if (pathEdgeKeys.has(key)) cls += ' hot';
+          else cls += ' dim';
+        }
+        const latency = e.latency_ms != null ? `${e.latency_ms} ms` : '未测延迟';
+        const src = e.source === 'local' ? '本机直连' : '全局拓扑';
+        parts.push(`<line class="${cls}" x1="${pa.x.toFixed(1)}" y1="${pa.y.toFixed(1)}" x2="${pb.x.toFixed(1)}" y2="${pb.y.toFixed(1)}"><title>#${e.a} ↔ #${e.b} · ${latency}（${src}）</title></line>`);
+      }
+
+      // Degraded view: relayed nodes without a graph path still know their
+      // next hop; show it as a dashed hint instead of pretending a link.
+      const nextHopEdges = [];
+      for (const n of islands) {
+        if (n.local || n.next_hop == null || n.next_hop === n.peer_id) continue;
+        const from = pos.get(n.peer_id), to = pos.get(n.next_hop);
+        if (!from || !to) continue;
+        const hot = diag.selectedPeer === n.peer_id;
+        const cls = 'edge next-hop' + (hot ? ' hot' : (diag.selectedPeer != null && !hot ? ' dim' : ''));
+        parts.push(`<line class="${cls}" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}"><title>#${n.peer_id} 下一跳 #${n.next_hop}（来自路由表）</title></line>`);
+        nextHopEdges.push({ from, to, hot });
+      }
+
+      // Band separator for unreachable nodes.
+      if (islands.length) {
+        parts.push(`<line class="band-line" x1="36" y1="352" x2="684" y2="352"></line>`);
+        parts.push(`<text class="band-label" x="40" y="369">未与本地连通 ${islands.length + hiddenIslands}</text>`);
+      }
+
+      // Latency labels on the highlighted path.
+      for (const e of view.edges) {
+        if (!pathEdgeKeys.has(edgeKey(e.a, e.b))) continue;
+        const pa = pos.get(e.a), pb = pos.get(e.b);
+        if (!pa || !pb || e.latency_ms == null) continue;
+        parts.push(`<text class="edge-label" x="${((pa.x + pb.x) / 2).toFixed(1)}" y="${((pa.y + pb.y) / 2 - 5).toFixed(1)}">${e.latency_ms} ms</text>`);
+      }
+      if (nextHopEdges.length) {
+        for (const item of nextHopEdges) {
+          if (diag.selectedPeer != null && !item.hot) continue;
+          const mx = item.from.x + (item.to.x - item.from.x) * 0.62;
+          const my = item.from.y + (item.to.y - item.from.y) * 0.62;
+          parts.push(`<text class="next-label" x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}">下一跳</text>`);
+        }
+      }
+      if (folded > 0) {
+        parts.push(`<text class="band-label" x="684" y="432" text-anchor="end">+${folded} 个更远节点（超过 ${maxLayerShown} 跳）</text>`);
+      }
+      if (hiddenIslands > 0) {
+        parts.push(`<text class="band-label" x="684" y="350" text-anchor="end">+${hiddenIslands} 个孤岛未画出</text>`);
+      }
+
+      // Nodes.
+      for (const n of view.nodes) {
+        const p = pos.get(n.peer_id);
+        if (!p) continue;
+        const island = isIslandNode(n) || !n.direct && !n.path;
+        const r = n.local ? 19 : 14;
+        let cls = 'node';
+        if (n.local) cls += ' local';
+        else if (island) cls += ' island';
+        else if (n.direct) cls += ' direct';
+        else cls += ' relay';
+        if (diag.selectedPeer === n.peer_id) cls += ' selected';
+        if (diag.selectedPeer != null) {
+          if (onPath.has(n.peer_id)) cls += ' on-path';
+          else cls += ' dim';
+        }
+        const badges = [];
+        if (n.public_server) badges.push('公');
+        if (n.avoid_relay) badges.push('禁转');
+        const name = n.hostname || `#${n.peer_id}`;
+        const sub = n.local ? `本机 #${n.peer_id}` : `#${n.peer_id} · ${n.direct ? '直连' : (n.routed ? '中继' : '未路由')}`;
+        parts.push(`<g class="${cls}" data-peer="${n.peer_id}">`);
+        parts.push(`<title>${esc(nodeTitle(n, view))}</title>`);
+        parts.push(`<circle class="body" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}"></circle>`);
+        if (badges.length) {
+          parts.push(`<text class="badge" x="${p.x.toFixed(1)}" y="${(p.y - r - 5).toFixed(1)}">${badges.join('·')}</text>`);
+        }
+        parts.push(`<text x="${p.x.toFixed(1)}" y="${(p.y + r + 13).toFixed(1)}">${esc(name)}</text>`);
+        parts.push(`<text class="sub" x="${p.x.toFixed(1)}" y="${(p.y + r + 25).toFixed(1)}">${esc(sub)}</text>`);
+        parts.push('</g>');
+      }
+
+      svg.innerHTML = parts.join('');
+    }
+
+    function renderTopologyPanel() {
+      const view = currentView();
+      renderTabs();
+      renderAlerts(view);
+      const key = view ? JSON.stringify(view) + '|' + diag.selectedPeer : 'none|' + diag.selectedPeer;
+      if (key === diag.topoKey) return;
+      diag.topoKey = key;
+      drawTopology(view);
+    }
+
+    async function refreshTopology() {
+      if (document.hidden) return;
+      const status = document.getElementById('topoStatus');
+      try {
+        const data = await getJSON('/api/topology');
+        diag.topology = Array.isArray(data) ? data : [];
+        status.textContent = '';
+        renderTopologyPanel();
+      } catch (error) {
+        // Keep the last rendering; only flag the card.
+        status.textContent = '更新失败';
+      }
+    }
+
+    function filterPredicate() {
+      switch (diag.filter) {
+        case 'conn': return (e) => e.category === 'conn';
+        case 'peer': return (e) => e.category === 'peer';
+        case 'listener': return (e) => e.category === 'listener';
+        case 'error': return (e) => !!e.error;
+        case 'address': return (e) => e.category === 'address';
+        case 'other': return (e) => ['outbound', 'misc', 'internal'].includes(e.category);
+        default: return () => true;
+      }
+    }
+
+    function renderTimeline(force) {
+      const chips = document.getElementById('eventChips');
+      chips.innerHTML = FILTERS.map(([value, label]) =>
+        `<button type="button" data-filter="${value}" class="${diag.filter === value ? 'active' : ''}">${label}</button>`).join('');
+
+      const timeline = document.getElementById('timeline');
+      const status = document.getElementById('eventStatus');
+      let events = diag.events.filter((e) => diag.selectedInstance == null || e.instance === diag.selectedInstance);
+      events.sort((a, b) => b.seq - a.seq);
+      const pred = filterPredicate();
+      const shown = events.filter(pred).slice(0, 100);
+      const maxSeq = events.length ? events[0].seq : 0;
+      const minSeq = events.length ? events[events.length - 1].seq : 0;
+      status.textContent = `${events.length} 条 · 显示 ${shown.length}`;
+      const key = [diag.filter, diag.selectedInstance, diag.selectedPeer, events.length, maxSeq, minSeq].join('|');
+      if (!force && key === diag.timelineKey) return;
+      diag.timelineKey = key;
+
+      if (!events.length) {
+        timeline.innerHTML = '<div class="empty">暂无事件（实例重启后重新记录）</div>';
+        return;
+      }
+      if (!shown.length) {
+        timeline.innerHTML = '<div class="empty">当前筛选无事件</div>';
+        return;
+      }
+
+      const freshAfter = diag.lastRenderedSeq;
+      const parts = [];
+      const seenInstanceId = new Map();
+      for (const e of shown) {
+        const previousId = seenInstanceId.get(e.instance);
+        if (previousId !== undefined && previousId !== e.instance_id) {
+          parts.push('<div class="ev-sep">实例已重启（以下为重启前事件）</div>');
+        }
+        seenInstanceId.set(e.instance, e.instance_id);
+        const time = new Date(e.unix_ms).toLocaleTimeString();
+        let cls = 'ev ' + esc(e.category);
+        if (e.error) cls += ' error';
+        if (diag.selectedPeer != null) {
+          cls += e.peer_id === diag.selectedPeer ? ' related' : ' faded';
+        }
+        if (freshAfter > 0 && e.seq > freshAfter) cls += ' fresh';
+        const title = [
+          `${e.kind} · ${new Date(e.unix_ms).toLocaleString()}`,
+          e.error ? `错误：${e.error}` : '',
+          e.detail ? JSON.stringify(e.detail) : '',
+          e.peer_id != null ? '点击筛选该节点' : '',
+        ].filter(Boolean).join(' · ');
+        parts.push(`<div class="${cls}" ${e.peer_id != null ? `data-peer="${e.peer_id}"` : ''} title="${esc(title)}">` +
+          `<span class="t">${esc(time)}</span><span class="dot"></span><span class="txt">${esc(e.summary)}</span></div>`);
+      }
+      timeline.innerHTML = parts.join('');
+      diag.lastRenderedSeq = Math.max(diag.lastRenderedSeq, maxSeq);
+    }
+
+    async function refreshEvents() {
+      if (document.hidden) return;
+      const status = document.getElementById('eventStatus');
+      try {
+        const data = await getJSON('/api/events');
+        diag.events = Array.isArray(data) ? data : [];
+        diag.eventsLoaded = true;
+        const statusEl = status;
+        if (statusEl.textContent === '更新失败') statusEl.textContent = '';
+        renderTimeline(false);
+      } catch (error) {
+        status.textContent = '更新失败';
+      }
+    }
+
+    document.getElementById('topoTabs').addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-instance]');
+      if (!button) return;
+      diag.selectedInstance = button.getAttribute('data-instance');
+      diag.selectedPeer = null;
+      diag.topoKey = '';
+      diag.timelineKey = '';
+      renderTopologyPanel();
+      renderTimeline(true);
+    });
+
+    document.getElementById('eventChips').addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-filter]');
+      if (!button) return;
+      diag.filter = button.getAttribute('data-filter');
+      renderTimeline(false);
+    });
+
+    document.getElementById('timeline').addEventListener('click', (event) => {
+      const row = event.target.closest('.ev[data-peer]');
+      if (!row) return;
+      const peerId = Number(row.getAttribute('data-peer'));
+      diag.selectedPeer = diag.selectedPeer === peerId ? null : peerId;
+      diag.topoKey = '';
+      renderTopologyPanel();
+      renderTimeline(true);
+    });
+
+    document.getElementById('topoSvg').addEventListener('click', (event) => {
+      const node = event.target.closest('[data-peer]');
+      const peerId = node ? Number(node.getAttribute('data-peer')) : null;
+      diag.selectedPeer = peerId !== null && diag.selectedPeer === peerId ? null : peerId;
+      renderTopologyPanel();
+      renderTimeline(true);
+    });
+
     async function refresh() {
+      if (document.hidden) return;
       try {
         const [status, peers, routes] = await Promise.all([
           getJSON('/api/status'),
@@ -204,6 +728,8 @@
         document.getElementById('cfgNetworkSecret').value = '';
         await loadConfig();
         await refresh();
+        await refreshTopology();
+        await refreshEvents();
       } catch (error) {
         status.textContent = '失败：' + error.message;
       } finally {
@@ -212,7 +738,18 @@
     });
 
     refresh();
+    refreshEvents();
+    refreshTopology();
     setInterval(refresh, 2000);
+    setInterval(refreshEvents, 2000);
+    setInterval(refreshTopology, 4000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        refresh();
+        refreshEvents();
+        refreshTopology();
+      }
+    });
     loadConfig();
   </script>
 </body>

@@ -4,8 +4,9 @@
 //! `full` additionally compiles the `ui` feature (embedded management page,
 //! served on loopback HTTP); `mini` has no presentation layer but exposes the
 //! same read-only query channel, so both can answer `status` / `peers` /
-//! `routes` on demand without writing anything to disk while idle.
+//! `routes` / `events` on demand without writing anything to disk while idle.
 
+mod activity;
 mod cli;
 mod fsutil;
 mod ipc;
@@ -15,6 +16,8 @@ mod report;
 mod run;
 mod service;
 mod status;
+#[cfg(feature = "ui")]
+mod topology;
 mod trace;
 
 #[cfg(all(windows, feature = "ui"))]
@@ -108,6 +111,13 @@ async fn run_query(options: QueryOptions) -> anyhow::Result<()> {
         },
         QueryKind::Routes => match query::fetch_routes(&options.pipe).await {
             Ok(rows) => report::print_routes(&rows, options.json),
+            Err(error) => report_query_error(error, &options.pipe, options.json),
+        },
+        QueryKind::Events => match query::fetch_events(&options.pipe).await {
+            Ok(rows) => {
+                let shown = rows.len().min(options.limit);
+                report::print_events(&rows[..shown], options.json)
+            }
             Err(error) => report_query_error(error, &options.pipe, options.json),
         },
     }

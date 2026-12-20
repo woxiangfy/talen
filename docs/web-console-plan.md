@@ -7,6 +7,8 @@
 | 现状 | 单页 4 区块 + 6 字段表单 + 5 个接口 |
 | 目标 | 单机控制台：看清网络 → 定位问题 → 改配置 → 验证，闭环 |
 
+> 复核（2026-12-20，已实施）：P1 的「拓扑图 + 事件时间线」已单独复核，实施方案见 `docs/console-p1-topology-timeline-plan.md`。要点：全局拓扑可直接读 `global_peer_map_snapshot`（p2p 自选中心聚合，不依赖公共服务器）；**事件时间线不能直接读 `management_events()`**——`tl` 只启用 `talen-native/management-rpc` 而非 `management`，`EventJournal` 在当前构建里是空壳，改为在 talen 层通过 `subscribe_native_instance_event` 订阅实例事件总线自建环形日志（内核零改动）。§2.1 第 5、7 项与 §6 拓扑布局一项以新文档为准。最终范围：事件采集器为通用能力（`tl`/`tlm` 均编译运行，新增 `tl events` / `tlm events` 查询命令与本机环形 1024 条）；拓扑投影与诊断区页面仅在 `ui` 特性的 `tl` 控制台编译，`tlm`（mini，`--no-default-features`）不编译拓扑/页面。
+
 ---
 
 ## 1. 结论（先说建议）

@@ -85,6 +85,7 @@ pub enum QueryKind {
     Status,
     Peers,
     Routes,
+    Events,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +95,14 @@ pub struct QueryOptions {
     /// Read an exported snapshot instead of asking a live node (`status` only).
     pub state_file: Option<PathBuf>,
     pub json: bool,
+    /// Rows to print for `events` (default [`DEFAULT_EVENTS_LIMIT`]).
+    pub limit: usize,
 }
+
+/// How many recent events `events` prints unless `--limit` says otherwise.
+const DEFAULT_EVENTS_LIMIT: usize = 50;
+/// Upper bound matching the node's event ring capacity.
+const MAX_EVENTS_LIMIT: usize = 1024;
 
 /// How many probes `trace` sends per hop unless told otherwise.
 const DEFAULT_TRACE_COUNT: u32 = 3;
@@ -137,6 +145,7 @@ pub(crate) fn usage(variant: Variant) -> String {
          {binary} status [--pipe <NAME>] [--json] [--state-file <PATH>]\n       \
          {binary} peers [--pipe <NAME>] [--json]\n       \
          {binary} routes [--pipe <NAME>] [--json]\n       \
+         {binary} events [--pipe <NAME>] [--limit <N>] [--json]\n       \
          {binary} trace <PEER_ID|HOSTNAME|IPV4> [--pipe <NAME>] [--count <N>] [--json]\n       \
          {binary} service install [--config <FILE>] [--pipe <NAME>] [--state-file <PATH>] \
          [--start-type auto|manual]\n       \
@@ -222,6 +231,7 @@ pub fn parse_args(
         Some("status") => Some(QueryKind::Status),
         Some("peers") => Some(QueryKind::Peers),
         Some("routes") => Some(QueryKind::Routes),
+        Some("events") => Some(QueryKind::Events),
         _ => None,
     };
     if let Some(kind) = kind {
@@ -476,6 +486,7 @@ fn parse_query(
     let mut pipe = default_pipe();
     let mut state_file = None;
     let mut json = false;
+    let mut limit = DEFAULT_EVENTS_LIMIT;
 
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
@@ -501,6 +512,18 @@ fn parse_query(
             json = true;
             continue;
         }
+        if arg == "--limit" {
+            if kind != QueryKind::Events {
+                anyhow::bail!("--limit only applies to `events`; {usage}");
+            }
+            let value = required_value(&mut args, "--limit")?;
+            limit = parse_number("--limit", &value)?;
+            anyhow::ensure!(
+                (1..=MAX_EVENTS_LIMIT).contains(&limit),
+                "--limit must be between 1 and {MAX_EVENTS_LIMIT}; {usage}"
+            );
+            continue;
+        }
         anyhow::bail!("unknown argument {arg:?}; {usage}");
     }
 
@@ -510,6 +533,7 @@ fn parse_query(
         pipe,
         state_file,
         json,
+        limit,
     }))
 }
 
@@ -634,6 +658,22 @@ mod tests {
 
         assert_eq!(query_options(&["peers"]).kind, QueryKind::Peers);
         assert_eq!(query_options(&["routes"]).kind, QueryKind::Routes);
+
+        let events = query_options(&["events", "--pipe", "node-b", "--limit", "200", "--json"]);
+        assert_eq!(events.kind, QueryKind::Events);
+        assert_eq!(events.pipe, "node-b");
+        assert_eq!(events.limit, 200);
+        assert!(events.json);
+        assert_eq!(query_options(&["events"]).limit, DEFAULT_EVENTS_LIMIT);
+    }
+
+    #[test]
+    fn events_limit_is_validated_and_only_applies_to_events() {
+        assert!(parse(&["events", "--limit", "0"]).is_err());
+        assert!(parse(&["events", "--limit", "1025"]).is_err());
+        assert!(parse(&["events", "--limit", "many"]).is_err());
+        assert!(parse(&["peers", "--limit", "5"]).is_err());
+        assert!(matches!(parse(&["events", "-h"]).unwrap(), Command::Help));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use talen_native::instance::factory::NativeInstanceManager;
 
-use crate::{ipc, projection, status};
+use crate::{activity::EventLog, activity::EventView, ipc, projection, status};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -18,6 +18,9 @@ pub(crate) enum Request {
     Status,
     Peers,
     Routes,
+    /// Recent lifecycle events from the node's in-memory event ring, newest
+    /// first. Shared by `tl/tlm events` and the management console.
+    Events,
     /// One round trip to a peer, answered with the elapsed microseconds.
     ///
     /// Deliberately one probe per request: the client stays in charge of the
@@ -64,19 +67,22 @@ pub(crate) async fn bind_endpoint(pipe: &str) -> anyhow::Result<ipc::Listener> {
 pub(crate) fn serve(
     listener: ipc::Listener,
     manager: Arc<NativeInstanceManager>,
+    events: Arc<EventLog>,
 ) -> tokio::task::JoinHandle<()> {
     let respond: ipc::Responder = Arc::new(move |line: String| {
         let manager = manager.clone();
-        Box::pin(async move { answer(&manager, &line).await })
+        let events = events.clone();
+        Box::pin(async move { answer(&manager, &events, &line).await })
     });
     ipc::spawn(listener, respond)
 }
 
-async fn answer(manager: &NativeInstanceManager, line: &str) -> String {
+async fn answer(manager: &NativeInstanceManager, events: &EventLog, line: &str) -> String {
     let envelope = match serde_json::from_str::<Request>(line.trim()) {
         Ok(Request::Status) => ok(status::collect_status(manager).await),
         Ok(Request::Peers) => ok(projection::collect_peer_rows(manager).await),
         Ok(Request::Routes) => ok(projection::collect_routes(manager).await),
+        Ok(Request::Events) => ok(events.views()),
         Ok(Request::Probe { peer_id, instance }) => {
             match probe(manager, peer_id, instance.as_deref()).await {
                 Ok(rtt_us) => ok(ProbeReply { rtt_us }),
@@ -170,6 +176,11 @@ pub(crate) async fn fetch_routes(pipe: &str) -> anyhow::Result<Vec<projection::R
     Ok(serde_json::from_value(fetch(pipe, Request::Routes).await?)?)
 }
 
+/// Recent lifecycle events from the node's in-memory ring, newest first.
+pub(crate) async fn fetch_events(pipe: &str) -> anyhow::Result<Vec<EventView>> {
+    Ok(serde_json::from_value(fetch(pipe, Request::Events).await?)?)
+}
+
 /// One probe round trip through the node, in microseconds.
 pub(crate) async fn fetch_probe(
     pipe: &str,
@@ -212,6 +223,10 @@ mod tests {
             serde_json::from_str::<Request>(r#"{"op":"routes"}"#).unwrap(),
             Request::Routes
         ));
+        assert_eq!(
+            serde_json::to_string(&Request::Events).unwrap(),
+            r#"{"op":"events"}"#
+        );
         assert!(serde_json::from_str::<Request>(r#"{"op":"bogus"}"#).is_err());
         assert!(serde_json::from_str::<Request>("peers").is_err());
     }
