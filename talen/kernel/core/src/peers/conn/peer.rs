@@ -74,18 +74,55 @@ pub struct Peer {
     default_conn_clear_task: Arc<Mutex<Option<AbortOnDropHandle<()>>>>,
 }
 
-fn stop_default_conn_clear_task(
-    task: &Mutex<Option<AbortOnDropHandle<()>>>,
-    conns: &ConnMap,
-    data_active: &AtomicBool,
-) {
-    if let Some(task) = task.lock().take() {
-        task.abort();
-    }
+fn reset_clear_task_state(conns: &ConnMap, data_active: &AtomicBool) {
     data_active.store(false, Ordering::Relaxed);
     for conn in conns.iter() {
         conn.fast_ping.store(false, Ordering::Relaxed);
     }
+}
+
+/// Stops the clear task when a connection close left the peer with at most one
+/// connection.
+///
+/// The connection-count check and the task-slot transition happen under the
+/// same lock as `ensure_default_conn_clear_task`, so a concurrent
+/// `add_peer_conn` either observes the empty slot and starts a fresh task or
+/// keeps the running task in place. The aborted task is awaited before state
+/// is cleared, so an in-flight tick cannot leave `fast_ping` set after stop.
+async fn stop_default_conn_clear_task(
+    task: &Mutex<Option<AbortOnDropHandle<()>>>,
+    conns: &ConnMap,
+    data_active: &AtomicBool,
+) {
+    let handle = {
+        let mut slot = task.lock();
+        if conns.len() > 1 {
+            return;
+        }
+        slot.take()
+    };
+    if let Some(handle) = handle {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if conns.len() <= 1 && task.lock().is_none() {
+        reset_clear_task_state(conns, data_active);
+    }
+}
+
+/// Unconditional stop used when the peer shuts down, regardless of how many
+/// connections are still present.
+async fn shutdown_default_conn_clear_task(
+    task: &Mutex<Option<AbortOnDropHandle<()>>>,
+    conns: &ConnMap,
+    data_active: &AtomicBool,
+) {
+    let handle = task.lock().take();
+    if let Some(handle) = handle {
+        handle.abort();
+        let _ = handle.await;
+    }
+    reset_clear_task_state(conns, data_active);
 }
 
 impl Peer {
@@ -113,58 +150,61 @@ impl Peer {
         let data_active_for_listener = data_active.clone();
         let close_event_listener = AbortOnDropHandle::new(tokio::spawn(
             async move {
+                enum CloseEvent {
+                    Conn(Option<PeerConnId>),
+                    Shutdown,
+                }
                 loop {
-                    select! {
-                        ret = close_event_receiver.recv() => {
-                            if ret.is_none() {
-                                break;
-                            }
-                            let ret = ret.unwrap();
-                            tracing::warn!(
-                                ?peer_node_id,
-                                ?ret,
-                                "notified that peer conn is closed",
-                            );
-
-                            let removed_conn = {
-                                let _update_guard = default_conn_update_lock_copy.lock();
-                                let removed_conn = conns_copy.remove(&ret);
-                                if let Some((_, conn)) = removed_conn.as_ref() {
-                                    let cached_conn = default_conn_copy.load();
-                                    if cached_conn
-                                        .as_ref()
-                                        .is_some_and(|cached| Arc::ptr_eq(cached, conn))
-                                    {
-                                        default_conn_copy.store(None);
-                                    }
-                                }
-                                removed_conn
-                            };
-
-                            if let Some((_, conn)) = removed_conn {
-                                context_copy.issue_event(PeerEvent::PeerConnRemoved(
-                                    conn.get_conn_info(),
-                                ));
-                                shrink_dashmap(&conns_copy, Some(4));
-                            }
-
-                            if conns_copy.len() <= 1 {
-                                stop_default_conn_clear_task(
-                                    &default_conn_clear_task_copy,
-                                    &conns_copy,
-                                    &data_active_for_listener,
-                                );
-                            }
-                        }
-
-                        _ = shutdown_notifier_copy.notified() => {
+                    // State transitions that may await (awaiting the aborted
+                    // clear task) happen outside `select!` handlers.
+                    let event = select! {
+                        ret = close_event_receiver.recv() => CloseEvent::Conn(ret),
+                        _ = shutdown_notifier_copy.notified() => CloseEvent::Shutdown,
+                    };
+                    let ret = match event {
+                        CloseEvent::Shutdown => {
                             close_event_receiver.close();
-                            if let Some(task) = default_conn_clear_task_copy.lock().take() {
-                                task.abort();
-                            }
                             tracing::warn!(?peer_node_id, "peer close event listener notified");
+                            shutdown_default_conn_clear_task(
+                                &default_conn_clear_task_copy,
+                                &conns_copy,
+                                &data_active_for_listener,
+                            )
+                            .await;
+                            continue;
                         }
+                        CloseEvent::Conn(None) => break,
+                        CloseEvent::Conn(Some(ret)) => ret,
+                    };
+
+                    tracing::warn!(?peer_node_id, ?ret, "notified that peer conn is closed",);
+
+                    let removed_conn = {
+                        let _update_guard = default_conn_update_lock_copy.lock();
+                        let removed_conn = conns_copy.remove(&ret);
+                        if let Some((_, conn)) = removed_conn.as_ref() {
+                            let cached_conn = default_conn_copy.load();
+                            if cached_conn
+                                .as_ref()
+                                .is_some_and(|cached| Arc::ptr_eq(cached, conn))
+                            {
+                                default_conn_copy.store(None);
+                            }
+                        }
+                        removed_conn
+                    };
+
+                    if let Some((_, conn)) = removed_conn {
+                        context_copy.issue_event(PeerEvent::PeerConnRemoved(conn.get_conn_info()));
+                        shrink_dashmap(&conns_copy, Some(4));
                     }
+
+                    stop_default_conn_clear_task(
+                        &default_conn_clear_task_copy,
+                        &conns_copy,
+                        &data_active_for_listener,
+                    )
+                    .await;
                 }
                 tracing::info!("peer {} close event listener exit", peer_node_id);
             }
@@ -223,9 +263,15 @@ impl Peer {
 
     fn ensure_default_conn_clear_task(&self) {
         let mut slot = self.default_conn_clear_task.lock();
-        if slot.is_some() {
+        // Re-check the connection count under the task lock: a close listener
+        // may have removed a connection after the caller observed `len() > 1`.
+        if self.conns.len() <= 1 || slot.is_some() {
             return;
         }
+        // Traffic while the peer had a single connection set `data_active` with
+        // nobody to consume it; clear it so the first 5s tick only reflects
+        // activity from the newly started multi-connection window.
+        self.data_active.store(false, Ordering::Relaxed);
         let conns = self.conns.clone();
         let default_conn = self.default_conn.clone();
         let data_active = self.data_active.clone();
@@ -526,6 +572,88 @@ mod tests {
                 .iter()
                 .all(|conn| !conn.fast_ping.load(Ordering::Relaxed))
         );
+        assert!(!peer.data_active.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn starting_clear_task_discards_stale_activity_and_shutdown_clears_fast_ping() {
+        let peer = Arc::new(new_peer());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (_first_id, _first_server) = add_connection(&peer, sender.clone(), Some(1_000)).await;
+        // Single-connection traffic sets `data_active` while no task consumes it.
+        peer.data_active.store(true, Ordering::Relaxed);
+
+        let (_second_id, _second_server) = add_connection(&peer, sender, Some(2_000)).await;
+        assert!(
+            !peer.data_active.load(Ordering::Relaxed),
+            "stale single-conn activity must not leak into the first tick"
+        );
+
+        for conn in peer.conns.iter() {
+            conn.fast_ping.store(true, Ordering::Relaxed);
+        }
+        peer.shutdown_notifier.notify_one();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while peer.default_conn_clear_task.lock().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            peer.conns
+                .iter()
+                .all(|conn| !conn.fast_ping.load(Ordering::Relaxed))
+        );
+        assert!(!peer.data_active.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn clear_task_transitions_are_guarded_by_connection_count() {
+        let peer = Arc::new(new_peer());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (first_id, _first_server) = add_connection(&peer, sender.clone(), Some(1_000)).await;
+
+        // A stale "multiple connections" observation must not start the task
+        // once only one connection remains.
+        peer.ensure_default_conn_clear_task();
+        assert!(peer.default_conn_clear_task.lock().is_none());
+
+        let (_second_id, _second_server) = add_connection(&peer, sender.clone(), Some(2_000)).await;
+        assert!(peer.default_conn_clear_task.lock().is_some());
+
+        // A stale "single connection" observation must not stop a task that is
+        // still needed by two live connections.
+        for conn in peer.conns.iter() {
+            conn.fast_ping.store(true, Ordering::Relaxed);
+        }
+        stop_default_conn_clear_task(
+            &peer.default_conn_clear_task,
+            &peer.conns,
+            &peer.data_active,
+        )
+        .await;
+        assert!(peer.default_conn_clear_task.lock().is_some());
+        assert!(
+            peer.conns
+                .iter()
+                .all(|conn| conn.fast_ping.load(Ordering::Relaxed))
+        );
+
+        // Dropping back to one connection stops the task and clears state;
+        // adding a second connection again restarts it with a clean window.
+        peer.close_peer_conn(&first_id).await.unwrap();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while peer.default_conn_clear_task.lock().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!peer.data_active.load(Ordering::Relaxed));
+
+        let (_third_id, _third_server) = add_connection(&peer, sender, Some(3_000)).await;
+        assert!(peer.default_conn_clear_task.lock().is_some());
         assert!(!peer.data_active.load(Ordering::Relaxed));
     }
 

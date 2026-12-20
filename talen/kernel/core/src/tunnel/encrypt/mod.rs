@@ -55,14 +55,21 @@ pub enum Error {
 /// A fresh random boot prefix is chosen when the cipher instance is created.
 /// The effective prefix is `boot_prefix XOR generation`, where `generation`
 /// lives in the high 32 bits of the same atomic word as the 32-bit counter.
-/// Reading both from one atomic keeps the mapping from packet sequence to
-/// 96-bit nonce injective across threads without a mutex, and the `u32::MAX`
-/// counter slot is skipped so a long-lived process never reuses a nonce with
-/// the same key. The wire format is unchanged: receivers only read the 12-byte
-/// nonce from `StandardAeadTail`.
+/// One `fetch_add` advances both at once: when the counter reaches
+/// `u32::MAX` it carries into the generation, rotating the effective prefix
+/// and restarting at counter 0. That `u32::MAX` slot is never emitted, so a
+/// long-lived process never reuses a nonce with the same key. The wire format
+/// is unchanged: receivers only read the 12-byte nonce from
+/// `StandardAeadTail`.
+///
+/// `generation` only changes the low 32 bits of the prefix, so every prefix
+/// of one instance shares the high 32 bits of `boot_prefix`. This is still
+/// collision-free within an instance, and the cross-instance / restart
+/// collision probability (`G_a * G_b / 2^64`) matches re-randomizing the full
+/// prefix on wrap; nonces travel in clear, so predictability is irrelevant.
 pub(crate) struct NonceGenerator {
     boot_prefix: u64,
-    /// `(generation << 32) | counter`; one `fetch_add`/CAS per packet.
+    /// `(generation << 32) | counter`; one `fetch_add` per packet.
     state: AtomicU64,
 }
 
@@ -88,28 +95,18 @@ impl NonceGenerator {
 
     pub(crate) fn next_nonce(&self) -> [u8; StandardAeadTail::NONCE_SIZE] {
         loop {
-            let current = self.state.load(Ordering::Relaxed);
-            let generation = (current >> 32) as u32;
+            let current = self.state.fetch_add(1, Ordering::Relaxed);
+            if current == u64::MAX {
+                panic!("nonce space exhausted");
+            }
             let counter = current as u32;
-            let next = if counter == u32::MAX {
-                // Match the previous rotation contract: never emit the
-                // `u32::MAX` counter value; advance the generation (which
-                // rotates the effective prefix) and restart at counter 0.
-                assert!(generation != u32::MAX, "nonce space exhausted");
-                (u64::from(generation) + 1) << 32
-            } else {
-                current + 1
-            };
-            if self
-                .state
-                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-            {
-                continue;
-            }
             if counter == u32::MAX {
+                // The `u32::MAX` counter value is never emitted. `fetch_add`
+                // already carried the packed word into `(generation + 1, 0)`,
+                // rotating the effective prefix; loop to claim counter 0.
                 continue;
             }
+            let generation = (current >> 32) as u32;
             let mut nonce = [0u8; StandardAeadTail::NONCE_SIZE];
             let prefix = self.boot_prefix ^ u64::from(generation);
             nonce[..8].copy_from_slice(&prefix.to_be_bytes());
@@ -462,18 +459,28 @@ mod tests {
         assert_ne!(&after_wrap[..8], &[0x22; 8]);
     }
 
+    fn nonce_bytes(prefix: [u8; 8], counter: u32) -> [u8; StandardAeadTail::NONCE_SIZE] {
+        let mut nonce = [0u8; StandardAeadTail::NONCE_SIZE];
+        nonce[..8].copy_from_slice(&prefix);
+        nonce[8..].copy_from_slice(&counter.to_be_bytes());
+        nonce
+    }
+
     #[test]
     fn network_nonce_rotation_is_unique_across_threads() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 64;
+        const INITIAL_COUNTER: u32 = u32::MAX - 5;
         let generator = Arc::new(NonceGenerator::with_prefix_and_counter(
             [0x22; 8],
-            u32::MAX - 3,
+            INITIAL_COUNTER,
         ));
         let mut handles = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..THREADS {
             let generator = generator.clone();
             handles.push(std::thread::spawn(move || {
-                let mut nonces = Vec::with_capacity(8);
-                for _ in 0..8 {
+                let mut nonces = Vec::with_capacity(PER_THREAD);
+                for _ in 0..PER_THREAD {
                     nonces.push(generator.next_nonce());
                 }
                 nonces
@@ -483,22 +490,52 @@ mod tests {
         for handle in handles {
             nonces.extend(handle.join().unwrap());
         }
-        let total = nonces.len();
-        nonces.sort_unstable();
-        nonces.dedup();
-        assert_eq!(nonces.len(), total);
+        let total = THREADS * PER_THREAD;
 
-        // The `u32::MAX` counter value is skipped while the generation rotates.
-        let counters: Vec<u32> = nonces
-            .iter()
-            .map(|nonce| u32::from_be_bytes(nonce[8..].try_into().unwrap()))
-            .collect();
-        assert!(!counters.contains(&u32::MAX));
-        let rotated = nonces
-            .iter()
-            .filter(|nonce| nonce[..8] != [0x22; 8][..])
-            .count();
-        assert_eq!(rotated, total - 3);
+        // Exact nonce set regardless of thread interleaving: counters up to
+        // `u32::MAX - 1` under the boot prefix, then counter 0.. under the
+        // rotated prefix (`0x22..22 XOR 1`).
+        let old_prefix = [0x22; 8];
+        let mut rotated_prefix = old_prefix;
+        rotated_prefix[7] ^= 1;
+        let mut expected = Vec::with_capacity(total);
+        for counter in INITIAL_COUNTER..u32::MAX {
+            expected.push(nonce_bytes(old_prefix, counter));
+        }
+        let rotated = total - expected.len();
+        for counter in 0..rotated as u32 {
+            expected.push(nonce_bytes(rotated_prefix, counter));
+        }
+        assert_eq!(expected.len(), total);
+
+        nonces.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(nonces, expected);
+    }
+
+    #[test]
+    fn network_nonce_exhaustion_panics_instead_of_reusing_nonces() {
+        let generator = NonceGenerator::with_prefix([0x33; 8]);
+        // Last emit of the last generation: `(u32::MAX, u32::MAX - 1)`.
+        generator.state.store(
+            (u64::from(u32::MAX) << 32) | u64::from(u32::MAX - 1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let last = generator.next_nonce();
+        assert_eq!(
+            u32::from_be_bytes(last[8..].try_into().unwrap()),
+            u32::MAX - 1
+        );
+
+        let panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generator.next_nonce()))
+                .expect_err("nonce exhaustion must panic instead of wrapping to zero");
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
+        assert!(message.contains("nonce space exhausted"), "{message}");
     }
 
     #[test]
