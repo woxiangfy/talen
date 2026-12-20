@@ -2,7 +2,7 @@
 
 > 范围：`talen/kernel/core`（`talen-core`）、`talen/kernel/native`（`talen-native`），必要时涉及 `talen/kernel/proto`（`talen-proto`）。
 > 目标：降低 CPU 占用、内存占用/分配次数、锁与原子争用、后台唤醒与定时器功耗、系统调用与数据拷贝。
-> 状态：2026-12-20 基于只读静态分析整理；截至 2026-12-20 已实施 P0-1 / P0-2 / P0-3 / P0-4 / P1-1（含复审后小修），P1-2 复审后暂缓/不做，其余未实施；实施后请在文末「实施记录」登记。
+> 状态：2026-12-20 基于只读静态分析整理；截至 2026-12-20 已实施 P0-1 / P0-2 / P0-3 / P0-4 / P1-1（含复审后小修）、P1-7 复核修正、P2-1（产品切换 ring-crypto，基准实测），P1-2 复审后暂缓/不做，其余未实施；实施后请在文末「实施记录」登记。
 > 约定：优先级 P0 = 高收益低风险、局部改动；P1 = 中等收益、需基准/回归验证；P2 = 结构性、按部署形态评估。
 
 ---
@@ -177,7 +177,7 @@
 
 - **位置**（部分示例，非全部）：
   - `talen/kernel/core/src/foundation/task.rs`（`reap_joinset_background` 1s 轮询，被 hole punch、udp socket_array、dataplane、port_forward、socks5、foreign_network、rpc server 等多处使用）；
-  - `talen/kernel/core/src/peers/peer_manager.rs`（`PeerMaintenanceTasks`：access card GC 1s、clean_peer_without_conn 3s、recent_traffic GC 30s、traffic metrics GC 10ms sleep；E2E 同步 500ms ticker + 250ms pending sleep）；
+  - `talen/kernel/core/src/peers/peer_manager.rs`（`PeerMaintenanceTasks`：access card GC 1s、clean_peer_without_conn 3s、recent_traffic GC 30s；**订正 2026-12-20：traffic metrics GC 已改为 `PeerContextEvent` 事件驱动**（`spawn_traffic_metrics_gc_routine`），不再有 10ms sleep，不计入本项收益；E2E 同步 500ms ticker + 250ms pending sleep）；
   - `talen/kernel/core/src/peers/route/peer_ospf_route.rs`（`SyncRouteSession::session_task` 1s select + 50ms..5s 退避；`maintain_sessions` 1s）；
   - `talen/kernel/core/src/connectivity/stun/collector.rs`（10s/60s/600s/3600s 多档，无 STUN server 仍按长周期唤醒）；
   - `talen/kernel/core/src/connectivity/manual/mod.rs`（1s tick + 线性扫描全部 connectors）、`connectivity/direct/mod.rs`（30ms）、`listener/mod.rs`（1s reap + 20ms 重试）、`peers/peer_center/*`（1s/3s）。
@@ -189,31 +189,44 @@
 - **预期收益**：显著降低待机/空闲时的 CPU 占用与定时器唤醒（对移动端/后台常驻部署功耗最直接）。
 - **风险与验证**：清理延迟、探测实时性可能略降；需逐项确认超时语义（如连接关闭、路由收敛时间）并通过长时空闲功耗/RSS 对比验证。
 
-### P1-7 `TunStream` 头部与缓冲处理
+### P1-7 `TunStream` 头部与缓冲处理（✅ 复核修正 2026-12-20）
 
 - **位置**：`talen/kernel/native/src/instance/virtual_nic.rs`
-- **现状**：
-  - `poll_next` 用 `cur_buf.set_len(payload_offset)` 留出头部再读入，之后 `split()` 出 `BytesMut`；
-  - 缓冲保留 2500/4KiB，超限时 `reserve` 重分配。
-- **优化方向**：
-  - 复核 `set_len` 头部未初始化是否会被后续逻辑读取（潜在 UB 面），改为明确的头空间预留/按目标类型一次构造；
-  - 按 MTU（含 AEAD/ FEC 开销）预分配稳定容量，避免每包 `reserve` 抖动。
-- **预期收益**：减少重分配与潜在未初始化读取问题；TUN 路径更可控。
-- **风险与验证**：TUN 收包偏移与各 `ZCPacketType` 偏移表强相关，改动需覆盖所有类型转换测试 + 真机联调。
+- **现状（2026-12-20 复核结论）**：原 `poll_next` 有三处问题：
+  1. `cur_buf.set_len(payload_offset)` 留出的头部区是未初始化内存，而 `ZCPacket::new_from_buf().peer_manager_header()` 会在转发路径填充前读取它（与 `ZCPacket::new_with_payload` 注释同源：残留字节可能把包误判为 Ping/Pong 等类型，且读取未初始化内存属 UB 面）；
+  2. `reserve_buf(cur_buf, 2500, 4*1024)` 只看 `capacity()`，但 `set_len(payload_offset)` 后头部已计入 `len()`：当 `2500 <= capacity < 2500 + payload_offset`（split 后尾部余量可能落在该区间）时不 reserve，随后 `from_raw_parts_mut(chunk_mut, 2500)` 与 `advance_mut(len + TAIL_RESERVED_SIZE)` 会越界；
+  3. 头部初始化、容量预留与读入混在 `Stream` 实现里，无法脱离 TUN 设备做单测。
+- **实施（2026-12-20）**：
+  - 抽出 `poll_next_tun_packet(dev, cur_buf, payload_offset, cx)`；`cur_buf.is_empty()` 时改 `resize(payload_offset, 0)`，头部前缀显式为 0（默认 `PacketType::Invalid`）；
+  - 容量判断改为 `cur_buf.capacity() - cur_buf.len() < READ_LEN + TAIL_RESERVED_SIZE` 才 `reserve(4 * 1024)`，`assert!(spare.len() >= READ_LEN)` 后再构造 2500B 读缓冲，`const` 断言 `READ_LEN + TAIL_RESERVED_SIZE <= RESERVE_CHUNK`；
+  - 尾部 `TAIL_RESERVED_SIZE` 预留语义不变（返回包尾部保留可原地 AEAD/压缩追加的空闲，截断后再交出）。
+  - 单测：`tun_stream_exposes_zeroed_header_before_payload_arrives`（首次 poll Pending 时 `cur_buf.len() == payload_offset` 且全 0；读到数据后 payload、`payload_offset()` 与默认 `packet_type == 0` 正确）、`tun_stream_reads_full_mtu_when_spare_capacity_is_tight`（`with_capacity(2500)` 的紧余量场景读满 2500B）。
+- **未做**：按 MTU 预分配/固定容量（保持 2500 固定读 + 4KiB 预留粒度，收益未测）；`ZCPacket::new_for_tun` 同类 `set_len` 无调用点（仅定义），未改。
+- **风险与验证**：读路径偏移、尾部 spare、packet 内容语义不变；`cargo test -p talen-native --lib instance::virtual_nic`（4 passed, 2 ignored）通过，`cargo fmt --check` 通过。
 
 ---
 
 ## 3. P2：结构性/按部署形态评估
 
-### P2-1 加密后端硬件加速
+### P2-1 加密后端切换 ring（✅ 已实施 2026-12-20）
 
-- **位置**：`talen/Cargo.toml`（产品 feature 组合）、`talen/kernel/core/Cargo.toml`、`talen/kernel/core/src/tunnel/encrypt/{mod.rs,ring.rs,chacha20.rs}`
-- **现状**：产品 `talen` 启用默认 `aes-gcm`（RustCrypto 纯软件实现），未启用 `ring-crypto` / `openssl-crypto` / `chacha20`；`RingCipherKind::clone` 在克隆时会重建 key（注意 Arc clone 时的开销）。
-- **优化方向**：
-  - 评估启用 `ring-crypto` 或 `openssl-crypto` 后端（硬件 AES-NI 加速），量化吞吐/CPU 收益与包格式兼容性（`StandardAeadTail` 16B tag + 12B nonce 布局一致）；
-  - 修复 `RingCipherKind` 克隆重建 key 的问题（用 `Arc` 共享 key 调度）。
-- **预期收益**：高吞吐场景加密 CPU 显著下降；移动/低功耗设备收益更大。
-- **风险与验证**：跨平台构建（openssl 依赖）、协议兼容、密钥/重放语义；需双端互通与吞吐基准。
+- **位置**：`talen/Cargo.toml`（产品 feature 列表）、`talen/kernel/core/src/tunnel/encrypt/{mod.rs,ring.rs,aes_gcm.rs}`
+- **现状（2026-12-20 复核订正）**：
+  - 产品 `talen` 原显式启用 `aes-gcm`（RustCrypto `aes-gcm 0.10.3`），未启用 `ring-crypto`；`talen-native` 的 `default`/`wireguard` 构建本来就带 `ring-crypto`（`wireguard → ring-crypto`）。
+  - **订正**：RustCrypto 后端在 x86_64/aarch64 主流平台并非“纯软件”——`aes 0.8.4` 用 `cpufeatures` 运行时检测 AES-NI，`polyval 0.6.2` 检测 `pclmulqdq`/ARM NEON；但实测整包 seal/open 仍显著慢于 ring。
+- **基准（Windows x86_64 开发机，`cargo bench -p talen-core --bench e2e_datagram`，criterion point estimate）**：
+
+  | 项 | RustCrypto 基线 | ring（`--features ring-crypto`） | 加速 |
+  |---|---|---|---|
+  | seal aes128 1280B / 1500B | 900 / 1042 ns | 301 / 363 ns | 2.99x / 2.87x |
+  | seal aes256 1280B / 1500B | 964 / 1105 ns | 326 / 389 ns | 2.96x / 2.84x |
+  | open aes128 1280B / 1500B | 910 / 1052 ns | 249 / 282 ns | 3.65x / 3.73x |
+  | open aes256 1280B / 1500B | 954 / 1099 ns | 269 / 316 ns | 3.54x / 3.48x |
+
+  两轮同名 bench 复跑，criterion 给出的变化区间为 −65%～−73%（p < 0.05）。
+- **实施（2026-12-20）**：`talen/Cargo.toml` 中 `talen-native` 的产品 feature 列表 `aes-gcm` → `ring-crypto`；ring 已由 `endpoint-discovery` 编入，无新增依赖、`Cargo.lock` 不变。线格式不变（12B nonce + 16B tag），ring 覆盖产品用到的全部 AEAD 算法（AES-128/256-GCM、ChaCha20-Poly1305）。同步更新 `docs/talen-design.md`、`docs/cargo-dependency-plan.md` 中的产品 feature 集合。
+- **未做**：`RingCipherKind::clone` 重建 key 确认不在热路径——全仓 `Encryptor` 均以 `Arc<dyn Encryptor>` 持有，clone 只克隆 Arc；仅显式克隆 `RingCipher` 值才触发（单测/未来直用），不做改动；`openssl-crypto` 不评估（外部依赖且 ring 已满足）。
+- **风险与验证**：`cargo test -p talen-core --lib --features ring-crypto tunnel::encrypt`（17 passed，含 `ring_and_rustcrypto_aes_are_interoperable`）；`cargo check -p talen --all-targets --locked`、`cargo test -p talen --locked`（128 passed）、`cargo clippy -p talen --all-targets --features ui --locked -- -D clippy::correctness -D clippy::suspicious` 通过。端到端场景下 AEAD 之外的 CPU 占比（内核收发、日志、定时器）仍需 Linux 机 `perf` 确认。
 
 ### P2-2 副本/深拷贝治理
 
@@ -255,7 +268,7 @@
 1. **先做 P0-1 / P0-2 / P0-3 / P0-4**：改动局部、易测试，直接减少每包锁/分配与固定唤醒。
 2. **再做 P1-6（周期任务收敛）**：对功耗收益最大，但需逐项核对超时语义。
 3. **P1-1 日志（已实施，冻结不扩展）、P1-3 UDP/代理、P1-4 smoltcp、P1-5 路由**：各自独立，可按 profile 结果选择；P1-2（压缩）复审后暂缓/不做（见 P1-2 节）。
-4. **P2 视部署形态推进**：多实例/高吞吐/低功耗目标不同，优先级不同。
+4. **P2 视部署形态推进**：多实例/高吞吐/低功耗目标不同，优先级不同（P2-1 已按基准结论实施：产品切换 `ring-crypto`）。
 
 **验证基线建议**：
 - 功能：`cargo test -p talen-core`、`cargo test -p talen-native`、产品 `cargo test --locked`；涉及协议/加密的补充双端互通测试。
@@ -289,3 +302,8 @@
 | 2026-12-20 | P0-2 复审修正验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-core --lib network_nonce`（4 passed）、`cargo test -p talen-core --lib`（1043 passed, 1 ignored）、`cargo clippy -p talen-core --lib --tests`（改动文件无新告警，仅既有 `assert_interoperable` 未使用告警） |
 | 2026-12-20 | P0-3 复审修正二 | 完成 | `peer.rs`：`ensure_*`/`stop_*` 在任务锁内判定并迁移任务槽（消除 add 与 close 监听的 TOCTOU：2 连接误停任务 / 单连接误启任务）；stop 改为 `abort` 后 `await` 再清 `data_active`/`fast_ping`（消除 tick 与 stop 并发把 `fast_ping` 残留为 true）；shutdown 使用无条件 `shutdown_default_conn_clear_task`；close 监听循环将可能 await 的迁移移出 `select!` 分支；新增单测 `clear_task_transitions_are_guarded_by_connection_count` |
 | 2026-12-20 | P0-3 复审修正二验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-core --lib peers::conn::peer::tests`（12 passed）、`cargo clippy -p talen-core --lib --tests`（改动文件无新增告警） |
+| 2026-12-20 | P2-1 加密后端基准与实施 | 完成 | `e2e_datagram` 实测 ring 较 RustCrypto 快 2.84x～3.73x（seal 900/1042→301/363ns 等 8 项见 P2-1 节）；`talen/Cargo.toml` 产品 feature `aes-gcm` → `ring-crypto`；同步 `docs/talen-design.md`、`docs/cargo-dependency-plan.md`；`RingCipherKind::clone` 复核不在热路径不改 |
+| 2026-12-20 | P2-1 验证 | 通过 | `cargo test -p talen-core --lib --features ring-crypto tunnel::encrypt`（17 passed，含双后端互通）、`cargo check -p talen --all-targets --locked`、`cargo test -p talen --locked`（128 passed）、`cargo clippy -p talen --all-targets --features ui --locked -- -D clippy::correctness -D clippy::suspicious` |
+| 2026-12-20 | P1-7 `TunStream` 复核修正 | 完成 | `virtual_nic.rs`：抽 `poll_next_tun_packet`；头部前缀 `resize(payload_offset, 0)` 替代未初始化 `set_len`；容量判断改按剩余容量 `capacity() - len()` 并校验 `spare.len() >= READ_LEN`（修 2500≤capacity<2500+offset 时越界）；尾部 spare 语义不变；新增 `tun_stream_exposes_zeroed_header_before_payload_arrives`、`tun_stream_reads_full_mtu_when_spare_capacity_is_tight` |
+| 2026-12-20 | P1-7 验证 | 通过 | `cargo fmt --check`、`cargo test -p talen-native --lib instance::virtual_nic`（4 passed, 2 ignored） |
+| 2026-12-20 | 文档订正 + 复审记录提交 | 完成 | P1-6 删除已过时的 traffic metrics GC 10ms 项（现为事件驱动）；P2-1 订正“纯软件后端”前提（aes 0.8.4/polyval 0.6.2 运行时 AES-NI/CLMUL/NEON）；P0/P1-1 复审修正拆为 3 个提交（`e7706fc` core、`e7773b3` 日志、`27e03a4` 文档） |
