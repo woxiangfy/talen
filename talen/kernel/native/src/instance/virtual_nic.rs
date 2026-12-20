@@ -20,7 +20,7 @@ use talen_core::{
     packet::{TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
     tunnel::{
         StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
-        framed::{FramedWriter, ZCPacketToBytes, reserve_buf},
+        framed::{FramedWriter, ZCPacketToBytes},
         wrapper::TunnelWrapper,
     },
 };
@@ -69,40 +69,76 @@ impl TunStream {
     }
 }
 
+/// Reads one packet from the TUN device into a `ZCPacket` shell.
+///
+/// The header prefix (`payload_offset` bytes) in front of the payload is
+/// exposed as zeroed bytes rather than uninitialized memory: `peer_manager_header()`
+/// reads that region before the forwarding path fills it, and stale bytes could
+/// misclassify the packet (same rationale as `ZCPacket::new_with_payload`).
+/// `cur_buf` keeps the `TAIL_RESERVED_SIZE` spare at the end of the returned
+/// packet so later in-place AEAD/compression appends do not reallocate.
+fn poll_next_tun_packet<R: AsyncRead + ?Sized>(
+    dev: Pin<&mut R>,
+    cur_buf: &mut BytesMut,
+    payload_offset: usize,
+    cx: &mut Context<'_>,
+) -> Poll<Option<StreamItem>> {
+    const READ_LEN: usize = 2500;
+    const RESERVE_CHUNK: usize = 4 * 1024;
+
+    if cur_buf.is_empty() {
+        cur_buf.resize(payload_offset, 0);
+    }
+    // `capacity()` alone is not enough: the header prefix already counts
+    // toward `len()`, so checking it could leave fewer than `READ_LEN` bytes
+    // of spare capacity and the read below would run past the allocation.
+    if cur_buf.capacity() - cur_buf.len() < READ_LEN + TAIL_RESERVED_SIZE {
+        const { assert!(READ_LEN + TAIL_RESERVED_SIZE <= RESERVE_CHUNK) };
+        cur_buf.reserve(RESERVE_CHUNK);
+    }
+    let spare = cur_buf.chunk_mut();
+    assert!(spare.len() >= READ_LEN);
+    // SAFETY: `spare` points at `spare.len() >= READ_LEN` writable, uninitialized
+    // bytes owned by `cur_buf`; `ReadBuf::new` treats them as uninitialized and
+    // `poll_read` only writes within the first `READ_LEN` bytes.
+    let buf = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr(), READ_LEN) };
+    let mut buf = ReadBuf::new(buf);
+
+    let ret = ready!(dev.poll_read(cx, &mut buf));
+    let len = buf.filled().len();
+    if len == 0 {
+        return Poll::Ready(None);
+    }
+    // SAFETY: `poll_read` initialized `len` bytes, the capacity check above
+    // guarantees `len + TAIL_RESERVED_SIZE` bytes are allocated, and the tail
+    // spare is truncated away before the buffer is handed out.
+    unsafe { cur_buf.advance_mut(len + TAIL_RESERVED_SIZE) };
+
+    let mut ret_buf = cur_buf.split();
+    let cur_len = ret_buf.len();
+    ret_buf.truncate(cur_len - TAIL_RESERVED_SIZE);
+
+    match ret {
+        Ok(_) => Poll::Ready(Some(Ok(ZCPacket::new_from_buf(ret_buf, ZCPacketType::NIC)))),
+        Err(err) => {
+            tracing::error!("tun stream error: {:?}", err);
+            Poll::Ready(None)
+        }
+    }
+}
+
 impl Stream for TunStream {
     type Item = StreamItem;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
         let self_mut = self.project();
         let mut g = ready!(self_mut.l.poll_lock(cx));
-        reserve_buf(self_mut.cur_buf, 2500, 4 * 1024);
-        if self_mut.cur_buf.is_empty() {
-            unsafe {
-                self_mut.cur_buf.set_len(*self_mut.payload_offset);
-            }
-        }
-        let buf = self_mut.cur_buf.chunk_mut().as_mut_ptr();
-        let buf = unsafe { std::slice::from_raw_parts_mut(buf, 2500) };
-        let mut buf = ReadBuf::new(buf);
-
-        let ret = ready!(g.as_pin_mut().poll_read(cx, &mut buf));
-        let len = buf.filled().len();
-        if len == 0 {
-            return Poll::Ready(None);
-        }
-        unsafe { self_mut.cur_buf.advance_mut(len + TAIL_RESERVED_SIZE) };
-
-        let mut ret_buf = self_mut.cur_buf.split();
-        let cur_len = ret_buf.len();
-        ret_buf.truncate(cur_len - TAIL_RESERVED_SIZE);
-
-        match ret {
-            Ok(_) => Poll::Ready(Some(Ok(ZCPacket::new_from_buf(ret_buf, ZCPacketType::NIC)))),
-            Err(err) => {
-                tracing::error!("tun stream error: {:?}", err);
-                Poll::Ready(None)
-            }
-        }
+        poll_next_tun_packet(
+            g.as_pin_mut(),
+            self_mut.cur_buf,
+            *self_mut.payload_offset,
+            cx,
+        )
     }
 }
 
@@ -2076,5 +2112,71 @@ mod tests {
         //     let tmp = EthernetPacket::new(tmp.get_bytes());
         //     println!("ret: {:?}", tmp.unwrap());
         // }
+    }
+
+    #[tokio::test]
+    async fn tun_stream_exposes_zeroed_header_before_payload_arrives() {
+        use super::poll_next_tun_packet;
+        use bytes::BytesMut;
+        use std::pin::Pin;
+        use talen_core::packet::ZCPacketType;
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        assert!(payload_offset > 0);
+        let (mut writer, mut reader) = duplex(64 * 1024);
+        let mut cur_buf = BytesMut::new();
+
+        // No data yet: the header prefix must be materialized as zeroed bytes
+        // (not uninitialized memory) while the read is still pending.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(
+            poll_next_tun_packet(Pin::new(&mut reader), &mut cur_buf, payload_offset, &mut cx)
+                .is_pending()
+        );
+        assert_eq!(cur_buf.len(), payload_offset);
+        assert!(cur_buf[..payload_offset].iter().all(|&b| b == 0));
+
+        let payload: Vec<u8> = (0..80u8).collect();
+        writer.write_all(&payload).await.unwrap();
+        let packet = std::future::poll_fn(|cx| {
+            poll_next_tun_packet(Pin::new(&mut reader), &mut cur_buf, payload_offset, cx)
+        })
+        .await
+        .expect("stream item")
+        .expect("packet");
+
+        assert_eq!(&packet.payload()[..], payload.as_slice());
+        assert_eq!(packet.payload_offset(), payload_offset);
+        assert_eq!(packet.peer_manager_header().unwrap().packet_type, 0);
+    }
+
+    #[tokio::test]
+    async fn tun_stream_reads_full_mtu_when_spare_capacity_is_tight() {
+        use super::poll_next_tun_packet;
+        use bytes::BytesMut;
+        use std::pin::Pin;
+        use talen_core::packet::ZCPacketType;
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        assert!(payload_offset > 0);
+        // Capacity passes the old `capacity() >= 2500` check but leaves fewer
+        // than 2500 spare bytes once the header prefix is reserved.
+        let mut cur_buf = BytesMut::with_capacity(2500);
+        assert!(cur_buf.capacity() >= 2500 && cur_buf.capacity() < 2500 + payload_offset);
+
+        let (mut writer, mut reader) = duplex(64 * 1024);
+        let payload: Vec<u8> = (0..2500usize).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&payload).await.unwrap();
+        let packet = std::future::poll_fn(|cx| {
+            poll_next_tun_packet(Pin::new(&mut reader), &mut cur_buf, payload_offset, cx)
+        })
+        .await
+        .expect("stream item")
+        .expect("packet");
+
+        assert_eq!(&packet.payload()[..], payload.as_slice());
     }
 }
