@@ -936,3 +936,70 @@ async fn pending_queue_is_bounded_drained_after_install_and_expires() {
     assert!(ready.is_empty());
     assert_eq!(a.data_dropped_count("queue_expired"), 1);
 }
+
+#[tokio::test]
+async fn pending_tracking_reflects_buffered_packets_only() {
+    let (a, _a_host, _b, _b_host) = pair(true, false);
+    assert!(!a.has_pending());
+    a.enqueue_pending(2, sample_packet(b"first")).unwrap();
+    assert!(a.has_pending());
+    // Nothing is ready while the peer has no active session, and the
+    // buffered packet keeps the flush loop armed.
+    assert!(a.take_ready_pending().is_empty());
+    assert!(a.has_pending());
+
+    a.install_test_session(2, E2eRole::Initiator, DATA_KEY, 1, true);
+    let ready = a.take_ready_pending();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].1.len(), 1);
+    // The drained queue entry may remain in the map, but it no longer holds
+    // packets: the periodic flush loop must be able to go idle.
+    assert!(!a.has_pending());
+    assert!(a.pending_depth(2) == 0);
+}
+
+#[tokio::test]
+async fn periodic_sync_skips_state_rewrite_when_flags_are_unchanged() {
+    let (a, a_host, _b, _b_host) = pair(false, false);
+    a.sync_peer(2).await;
+    let first = a.get_peer_state(2).unwrap().snapshot();
+    assert!(!first.must_e2e);
+
+    // A steady-state 500ms sync must not rewrite the ArcSwap snapshot.
+    a.sync_peer(2).await;
+    let second = a.get_peer_state(2).unwrap().snapshot();
+    assert!(Arc::ptr_eq(&first, &second));
+
+    // A changed advertisement still updates the snapshot (supports is
+    // advisory and does not by itself trigger a negotiation).
+    a_host.set_advertisement(false, false);
+    a.sync_peer(2).await;
+    let third = a.get_peer_state(2).unwrap().snapshot();
+    assert!(!third.remote_supports_e2e);
+    assert!(!third.must_e2e);
+    assert!(!Arc::ptr_eq(&second, &third));
+}
+
+#[tokio::test]
+async fn periodic_sync_goes_cold_only_without_require_or_e2e_state() {
+    let (a, a_host, _b, _b_host) = pair(false, false);
+    // No peer state at all.
+    assert!(!a.needs_periodic_sync());
+    // A synced, non-requiring peer keeps nothing alive.
+    a.sync_peer(2).await;
+    assert!(!a.needs_periodic_sync());
+    // Installing a session re-arms the periodic sync.
+    a.install_test_session(2, E2eRole::Initiator, DATA_KEY, 1, true);
+    assert!(a.needs_periodic_sync());
+
+    // Local `require` always arms the periodic sync.
+    let (required, required_host, _b2, _b2_host) = pair(true, false);
+    assert!(required.needs_periodic_sync());
+    // A freshly synced peer with only an advertisement learned stays cold
+    // until a session or requirement exists; a declared remote requirement
+    // is a requirement.
+    required_host.set_advertisement(true, false);
+    let _ = required.sync_peer(2).await;
+    assert!(required.needs_periodic_sync());
+    a_host.set_advertisement(false, false);
+}

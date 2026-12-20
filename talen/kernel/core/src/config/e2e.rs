@@ -1,6 +1,6 @@
 //! End-to-end encryption policy (`[e2e]` TOML section).
 
-use std::str::FromStr;
+use std::{str::FromStr, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +94,50 @@ impl Default for E2eConfig {
             pending_queue_max_bytes: DEFAULT_PENDING_QUEUE_MAX_BYTES,
             pending_queue_ttl_ms: DEFAULT_PENDING_QUEUE_TTL_MS,
         }
+    }
+}
+
+/// Scalar policy fields of [`E2eConfig`] without the algorithm list.
+///
+/// `Copy` and free of heap allocations: the data path and the periodic sync
+/// loop read it on every packet/tick, while `e2e_config()` clones the
+/// algorithm list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct E2eHotConfig {
+    pub require: bool,
+    pub session_max_lifetime_sec: u64,
+    pub rekey_grace_sec: u64,
+    pub compress_min_payload_bytes: usize,
+    pub pending_queue_max_packets: usize,
+    pub pending_queue_max_bytes: usize,
+    pub pending_queue_ttl_ms: u64,
+}
+
+impl E2eHotConfig {
+    pub fn from_config(config: &E2eConfig) -> Self {
+        Self {
+            require: config.require,
+            session_max_lifetime_sec: config.session_max_lifetime_sec,
+            rekey_grace_sec: config.rekey_grace_sec,
+            compress_min_payload_bytes: config.compress_min_payload_bytes,
+            pending_queue_max_packets: config.pending_queue_max_packets,
+            pending_queue_max_bytes: config.pending_queue_max_bytes,
+            pending_queue_ttl_ms: config.pending_queue_ttl_ms,
+        }
+    }
+
+    /// Age at which an installed session starts pre-negotiating its successor
+    /// (remaining 10% of the lifetime, capped at 5 minutes).
+    pub fn rekey_deadline_after_install(&self) -> Duration {
+        let lifetime = Duration::from_secs(self.session_max_lifetime_sec.max(1));
+        let pre_negotiate = (lifetime / 10).min(Duration::from_secs(300));
+        lifetime.saturating_sub(pre_negotiate)
+    }
+}
+
+impl From<&E2eConfig> for E2eHotConfig {
+    fn from(config: &E2eConfig) -> Self {
+        Self::from_config(config)
     }
 }
 

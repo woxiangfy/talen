@@ -241,6 +241,10 @@ impl E2eSessionHost for PeerManagerE2eHost {
         self.context.e2e_config()
     }
 
+    fn e2e_hot_config(&self) -> crate::config::E2eHotConfig {
+        self.context.e2e_hot_config()
+    }
+
     fn is_attached_peer(&self, peer_id: PeerId) -> bool {
         self.peers
             .upgrade()
@@ -2062,6 +2066,9 @@ impl PeerManagerCore {
                         }
                     }
                 }
+                if !manager.needs_periodic_sync() {
+                    continue;
+                }
                 if !running.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     let manager = manager.clone();
                     let running = running.clone();
@@ -2082,9 +2089,18 @@ impl PeerManagerCore {
         let encryptor = self.encryptor.clone();
         self.tasks.lock().await.spawn(async move {
             loop {
-                tokio::select! {
-                    _ = notify.notified() => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                // Idle nodes must not carry a 250ms poll: with no buffered
+                // packets the only wake-up is the pending notify (a stored
+                // permit covers an enqueue racing the check below). The 250ms
+                // timer is only needed to expire queued packets while some
+                // peer still has pending data.
+                if manager.has_pending() {
+                    tokio::select! {
+                        _ = notify.notified() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    }
+                } else {
+                    notify.notified().await;
                 }
                 for (peer_id, packets) in manager.take_ready_pending() {
                     for packet in packets {

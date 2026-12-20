@@ -15,7 +15,7 @@ pub mod toml;
 
 pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
-pub use e2e::{E2E_FEATURE, E2eAlgorithm, E2eConfig};
+pub use e2e::{E2E_FEATURE, E2eAlgorithm, E2eConfig, E2eHotConfig};
 pub use encryption::EncryptionAlgorithm;
 pub use toml::AccessControlConfig;
 

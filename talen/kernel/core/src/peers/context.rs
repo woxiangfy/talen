@@ -531,12 +531,21 @@ pub(crate) trait PeerContext: Send + Sync {
     }
 
     /// Per-node E2E policy; defaults to disabled (`require = false`).
+    ///
+    /// Hot paths should prefer [`Self::e2e_hot_config`]: the returned config
+    /// clones the algorithm list on every call.
     fn e2e_config(&self) -> crate::config::E2eConfig {
         crate::config::E2eConfig::default()
     }
 
+    /// Allocation-free subset of [`Self::e2e_config`] for per-packet and
+    /// periodic checks.
+    fn e2e_hot_config(&self) -> crate::config::E2eHotConfig {
+        crate::config::E2eHotConfig::from_config(&self.e2e_config())
+    }
+
     fn require_e2e(&self) -> bool {
-        self.e2e_config().require
+        self.e2e_hot_config().require
     }
 
     /// Access-card manager when a card store is configured.
@@ -722,6 +731,13 @@ impl PeerContext for CorePeerContext {
 
     fn e2e_config(&self) -> crate::config::E2eConfig {
         self.snapshot().e2e.clone()
+    }
+
+    fn e2e_hot_config(&self) -> crate::config::E2eHotConfig {
+        // Read through the ArcSwap guard: no snapshot Arc clones, no algorithm
+        // list allocation.
+        self.config
+            .with_snapshot(|snapshot| crate::config::E2eHotConfig::from_config(&snapshot.peer.e2e))
     }
 
     fn access_card_manager(&self) -> Option<Arc<AccessCardManager>> {

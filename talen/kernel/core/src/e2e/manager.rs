@@ -23,7 +23,7 @@ use tokio::sync::Notify as TokioNotify;
 use zeroize::Zeroize as _;
 
 use crate::{
-    config::{E2eAlgorithm, E2eConfig, PeerId},
+    config::{E2eAlgorithm, E2eConfig, E2eHotConfig, PeerId},
     foundation::stats::{CounterHandle, LabelSet, MetricName, StatsManager},
     packet::ZCPacket,
     proto::peer_rpc::{E2eNegotiateRequest, E2eNegotiateResponse},
@@ -64,6 +64,11 @@ pub trait E2eSessionHost: Send + Sync {
     fn network_name(&self) -> String;
     fn network_secret(&self) -> Option<String>;
     fn e2e_config(&self) -> E2eConfig;
+
+    /// Allocation-free scalar policy for per-packet and periodic work.
+    fn e2e_hot_config(&self) -> E2eHotConfig {
+        E2eHotConfig::from_config(&self.e2e_config())
+    }
 
     /// Whether the peer is connected over a trusted in-process attached ring.
     /// Attached peers are exempt from E2E enforcement on both sides.
@@ -180,11 +185,8 @@ impl E2eSession {
             .decrypt_payload(self.role.recv_direction(), packet)
     }
 
-    fn needs_rekey(&self, config: &E2eConfig, now: Instant) -> bool {
-        let lifetime = Duration::from_secs(config.session_max_lifetime_sec.max(1));
-        let pre_negotiate = (lifetime / 10).min(Duration::from_secs(300));
-        let deadline = lifetime.saturating_sub(pre_negotiate);
-        now.saturating_duration_since(self.installed_at) >= deadline
+    fn needs_rekey(&self, config: &E2eHotConfig, now: Instant) -> bool {
+        now.saturating_duration_since(self.installed_at) >= config.rekey_deadline_after_install()
     }
 }
 
@@ -493,46 +495,51 @@ impl E2eSessionManager {
 
     /// Local `[e2e] require` declaration.
     pub fn local_require(&self) -> bool {
-        self.host.e2e_config().require
+        self.host.e2e_hot_config().require
     }
 
     pub(crate) fn compress_min_payload_bytes(&self) -> usize {
-        self.host.e2e_config().compress_min_payload_bytes
+        self.host.e2e_hot_config().compress_min_payload_bytes
     }
 
     /// True when protected traffic to `peer_id` is subject to E2E policy
     /// (either side declared requirement), including before the per-peer
     /// state is materialized when the local node declared it.
     pub(crate) fn requires_protection(&self, peer_id: PeerId) -> bool {
-        if self.host.is_attached_peer(peer_id) {
+        // Check the cheap policy flags first so the common non-E2E path skips
+        // the attached-ring lookup.
+        let candidate = self.local_require()
+            || self
+                .peers
+                .get(&peer_id)
+                .is_some_and(|state| state.snapshot().must_e2e);
+        if !candidate {
             return false;
         }
-        if self.local_require() {
-            return true;
-        }
-        self.peers
-            .get(&peer_id)
-            .is_some_and(|state| state.snapshot().must_e2e)
+        !self.host.is_attached_peer(peer_id)
     }
 
     pub(crate) fn outbound_mode(&self, peer_id: PeerId) -> E2eOutboundMode {
+        let local_require = self.local_require();
+        let runtime = self.peers.get(&peer_id).map(|state| state.snapshot());
+        let has_policy = runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.active.is_some() || runtime.must_e2e)
+            || local_require;
+        if !has_policy {
+            return E2eOutboundMode::Legacy;
+        }
         // Attached rings are trusted local channels: always legacy encryption,
         // even when the instance declares require_e2e.
         if self.host.is_attached_peer(peer_id) {
             return E2eOutboundMode::Legacy;
         }
-        let runtime = self.peers.get(&peer_id).map(|state| state.snapshot());
-        if let Some(runtime) = &runtime {
+        if let Some(active) = runtime.as_ref().and_then(|runtime| runtime.active.clone()) {
             // Keep using an installed session even after a hot disable, so
             // teardown only happens through rekey/expiry and never downgrades.
-            if let Some(active) = runtime.active.clone() {
-                return E2eOutboundMode::Seal(active);
-            }
-            if runtime.must_e2e {
-                return E2eOutboundMode::RequireNoSession;
-            }
+            return E2eOutboundMode::Seal(active);
         }
-        if self.local_require() {
+        if runtime.as_ref().is_some_and(|runtime| runtime.must_e2e) || local_require {
             return E2eOutboundMode::RequireNoSession;
         }
         E2eOutboundMode::Legacy
@@ -678,7 +685,7 @@ impl E2eSessionManager {
         peer_id: PeerId,
         packet: ZCPacket,
     ) -> Result<(), &'static str> {
-        let config = self.host.e2e_config();
+        let config = self.host.e2e_hot_config();
         if config.pending_queue_max_packets == 0 || config.pending_queue_max_bytes == 0 {
             return Err("no_session");
         }
@@ -715,8 +722,24 @@ impl E2eSessionManager {
             enqueued_at: now,
         });
         drop(queue);
-        self.pending_notify.notify_waiters();
+        self.pending_notify.notify_one();
         Ok(())
+    }
+
+    /// Whether any peer currently has buffered packets waiting for a session.
+    ///
+    /// Empty queue entries can linger after a drain (removal races with
+    /// concurrent enqueue through a detached `Arc`), so this checks packet
+    /// counts instead of map emptiness.
+    pub fn has_pending(&self) -> bool {
+        self.pending_queues.iter().any(|entry| {
+            !entry
+                .value()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .packets
+                .is_empty()
+        })
     }
 
     /// Drains buffered packets for peers whose Active session is installed.
@@ -727,7 +750,7 @@ impl E2eSessionManager {
             .map(|entry| *entry.key())
             .collect();
         let mut ready = Vec::new();
-        let ttl = Duration::from_millis(self.host.e2e_config().pending_queue_ttl_ms);
+        let ttl = Duration::from_millis(self.host.e2e_hot_config().pending_queue_ttl_ms);
         let now = Instant::now();
         for peer_id in peer_ids {
             let has_active = self
@@ -841,6 +864,19 @@ impl E2eSessionManager {
         advertisement: E2ePeerAdvertisement,
         local_required: bool,
     ) {
+        // Periodic sync runs every 500ms per peer even when nothing changed;
+        // skip the ArcSwap rewrite (allocation + debt reclamation) when the
+        // snapshot already matches.
+        let current = state.snapshot();
+        let remote_required =
+            advertisement.remote_required || current.learned_remote_required == Some(true);
+        if current.local_required == local_required
+            && current.remote_supports_e2e == advertisement.remote_supports_e2e
+            && current.remote_required == remote_required
+        {
+            return;
+        }
+        drop(current);
         state.update(|runtime| {
             runtime.local_required = local_required;
             runtime.remote_supports_e2e = advertisement.remote_supports_e2e;
@@ -860,12 +896,21 @@ impl E2eSessionManager {
         if peer_id == self.host.my_peer_id() || self.host.is_attached_peer(peer_id) {
             return;
         }
-        let config = self.host.e2e_config();
+        let config = self.host.e2e_hot_config();
         let advertisement = self.host.peer_advertisement(peer_id).await;
         let state = self.peer_state(peer_id);
         self.update_peer_remote_flags(&state, advertisement, config.require);
-        self.prune_expired(peer_id, &state);
         let snapshot = state.snapshot();
+        let snapshot = if snapshot.previous.is_some()
+            && snapshot
+                .previous_expires_at
+                .is_some_and(|expires_at| Instant::now() >= expires_at)
+        {
+            self.prune_expired(peer_id, &state);
+            state.snapshot()
+        } else {
+            snapshot
+        };
         if !snapshot.must_e2e {
             return;
         }
@@ -890,6 +935,27 @@ impl E2eSessionManager {
         for peer_id in peer_ids {
             self.sync_peer(peer_id).await;
         }
+    }
+
+    /// Whether the periodic sync tick has anything to do.
+    ///
+    /// With `require = false` and no peer in an E2E state (active session,
+    /// learned requirement, previous session or in-flight negotiation) every
+    /// `sync_peer` call would only rewrite the same advertisement flags and
+    /// return. A peer that starts requiring E2E drives negotiation from its
+    /// own periodic sync; the negotiated session makes this return true here
+    /// again on the next tick.
+    pub fn needs_periodic_sync(&self) -> bool {
+        if self.local_require() {
+            return true;
+        }
+        self.peers.iter().any(|entry| {
+            let runtime = entry.value().snapshot();
+            runtime.must_e2e
+                || runtime.active.is_some()
+                || runtime.previous.is_some()
+                || runtime.negotiating
+        })
     }
 
     fn prune_expired(&self, peer_id: PeerId, state: &PeerE2eState) {
@@ -1258,7 +1324,7 @@ impl E2eSessionManager {
         state.update(|runtime| {
             runtime.local_required = config.require;
         });
-        self.pending_notify.notify_waiters();
+        self.pending_notify.notify_one();
         Ok(())
     }
 
@@ -1473,7 +1539,7 @@ impl E2eSessionManager {
         self.negotiation_total.fetch_add(1, Ordering::Relaxed);
         self.bump_stat(MetricName::E2eSessionNegotiations, "result", "respond");
         drop(controls);
-        self.pending_notify.notify_waiters();
+        self.pending_notify.notify_one();
         Ok(response)
     }
 
