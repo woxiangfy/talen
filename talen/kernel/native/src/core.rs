@@ -1012,11 +1012,15 @@ fn win_service_event_loop(
             match run_main(cli, Some(stop_notify)).await {
                 Ok(_) => {
                     status_handle.set_service_status(normal_status).unwrap();
+                    // `process::exit` skips destructors, so flush the tail of
+                    // the log explicitly before leaving.
+                    log::flush();
                     std::process::exit(0);
                 }
                 Err(error) => {
                     status_handle.set_service_status(error_status).unwrap();
                     log::error!(?error);
+                    log::flush();
                     // exit with non-zero code so the SCM treats this as
                     // a non-crash failure and applies the configured
                     // failure actions; staying alive would leave a
@@ -1452,6 +1456,10 @@ fn memory_monitor(_force_dump: Arc<AtomicBool>) {
 }
 
 pub async fn main() -> ExitCode {
+    // The rolling file sink buffers lines and flushes on a short timer; cover
+    // the CLI exit paths (including the final "Stopping talen..." and error
+    // lines). No-op if logging is never initialised.
+    let _flush_log = log::FlushLogOnDrop;
     let locale = sys_locale::get_locale().unwrap_or_else(|| String::from("en-US"));
     rust_i18n::set_locale(&locale);
     setup_panic_handler();

@@ -203,6 +203,25 @@ where
 const FILE_BUFFER_CAPACITY: usize = 64 * 1024;
 /// Maximum age of buffered log bytes before the flusher writes them out.
 const FILE_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// How long panic-path helpers wait for the appender lock before giving up.
+const PANIC_LOCK_GIVE_UP: Duration = Duration::from_millis(100);
+
+/// Waits at most `timeout` for the appender lock; used only on panic paths,
+/// where hanging on a lock held by the panicking thread or a stuck writer
+/// would prevent the process from exiting.
+fn try_lock_appender(
+    inner: &FileAppenderInner,
+    timeout: Duration,
+) -> Option<parking_lot::MutexGuard<'_, RollingFileAppenderBase>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match inner.appender.try_lock() {
+            Some(guard) => return Some(guard),
+            None if Instant::now() >= deadline => return None,
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct FileAppenderInner {
@@ -251,6 +270,37 @@ impl FileAppenderWrapper {
     pub fn flush(&self) -> io::Result<()> {
         flush_inner(&self.inner)
     }
+
+    /// Bounded flush for panic paths: waits at most [`PANIC_LOCK_GIVE_UP`] for
+    /// the appender lock and gives up instead of hanging when the lock is
+    /// owned by the panicking thread or held by a stuck writer. Unlike
+    /// [`Self::flush`] it never takes the registry lock either, so a panic
+    /// raised while that lock was held can still exit.
+    pub fn try_flush(&self) -> io::Result<()> {
+        let Some(mut appender) = try_lock_appender(&self.inner, PANIC_LOCK_GIVE_UP) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "timed out waiting for the rolling log appender lock",
+            ));
+        };
+        flush_locked(&self.inner, &mut appender)
+    }
+
+    /// Writes a line for the panic path without ever blocking indefinitely:
+    /// the appender lock is waited for at most [`PANIC_LOCK_GIVE_UP`] and the
+    /// flush registry is not touched at all (it may be held by the panicking
+    /// thread). On timeout the line is skipped; the panic hook still prints
+    /// panic details to stderr and `talen-panic.log`, and on success the
+    /// line is committed by the hook's trailing [`Self::try_flush`].
+    pub fn try_write_line(&self, buf: &[u8], now: &DateTime<Local>) -> io::Result<()> {
+        let Some(mut appender) = try_lock_appender(&self.inner, PANIC_LOCK_GIVE_UP) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "timed out waiting for the rolling log appender lock",
+            ));
+        };
+        appender.write_with_datetime(buf, now).map(|_| ())
+    }
 }
 
 struct FlushRegistry {
@@ -278,10 +328,7 @@ fn ensure_flusher() {
     });
 }
 
-fn mark_dirty(inner: &Arc<FileAppenderInner>) {
-    if inner.dirty.swap(true, Ordering::AcqRel) {
-        return;
-    }
+fn register_dirty(inner: &Arc<FileAppenderInner>) {
     ensure_flusher();
     let (lock, cv) = registry();
     let mut registry = lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -294,13 +341,43 @@ fn mark_dirty(inner: &Arc<FileAppenderInner>) {
     cv.notify_all();
 }
 
-fn flush_inner(inner: &FileAppenderInner) -> io::Result<()> {
+fn mark_dirty(inner: &Arc<FileAppenderInner>) {
+    if inner.dirty.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    register_dirty(inner);
+}
+
+/// Flushes the appender while the caller holds its lock and keeps `dirty`
+/// truthful: a failed flush restores the flag so the timed flusher retries
+/// instead of treating unflushed bytes as committed.
+fn flush_locked(
+    inner: &FileAppenderInner,
+    appender: &mut RollingFileAppenderBase,
+) -> io::Result<()> {
+    inner.dirty.store(false, Ordering::Release);
+    let result = appender.flush();
+    if result.is_err() {
+        inner.dirty.store(true, Ordering::Release);
+    }
+    result
+}
+
+fn flush_inner(inner: &Arc<FileAppenderInner>) -> io::Result<()> {
     // Clearing `dirty` under the appender lock keeps the invariant that clean
     // means flushed: writers only mark dirty after their buffered write, and
     // once `dirty` is false again the writer's next swap registers a new cycle.
-    let mut appender = inner.appender.lock();
-    inner.dirty.store(false, Ordering::Release);
-    appender.flush()
+    let result = {
+        let mut appender = inner.appender.lock();
+        flush_locked(inner, &mut appender)
+    };
+    if result.is_err() {
+        // Leave the appender registered and wake the flusher so a failed
+        // flush (e.g. transient ENOSPC) is retried instead of sitting in the
+        // buffer until the next log line arrives.
+        register_dirty(inner);
+    }
+    result
 }
 
 /// Flushes dirty appenders once per [`FILE_FLUSH_INTERVAL`]. The thread blocks
@@ -346,3 +423,88 @@ fn flush_loop() {
 
 pub mod base;
 pub use base::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_flush_gives_up_when_appender_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.log");
+        let appender = RollingFileAppenderBase::builder()
+            .filename(path.to_string_lossy().into_owned())
+            .build()
+            .unwrap();
+        let wrapper = FileAppenderWrapper::new(appender);
+
+        let inner = wrapper.inner.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = inner.appender.lock();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let started = Instant::now();
+        let error = wrapper.try_flush().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn try_write_line_gives_up_when_appender_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy-write.log");
+        let appender = RollingFileAppenderBase::builder()
+            .filename(path.to_string_lossy().into_owned())
+            .build()
+            .unwrap();
+        let wrapper = FileAppenderWrapper::new(appender);
+
+        let inner = wrapper.inner.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = inner.appender.lock();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let started = Instant::now();
+        let error = wrapper
+            .try_write_line(b"panic-marker\n", &Local::now())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(!path.exists() || fs::read_to_string(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn try_write_line_is_committed_by_try_flush_without_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panic-path.log");
+        let appender = RollingFileAppenderBase::builder()
+            .filename(path.to_string_lossy().into_owned())
+            .build()
+            .unwrap();
+        let wrapper = FileAppenderWrapper::new(appender);
+
+        wrapper
+            .try_write_line(b"panic-marker\n", &Local::now())
+            .unwrap();
+        // Nothing reaches the file before the bounded flush at hook exit.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        wrapper.try_flush().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "panic-marker\n");
+    }
+}

@@ -20,8 +20,12 @@ pub fn setup_panic_handler() {
         });
         let panic_count = PANIC_COUNT.with(|c| *c.borrow());
         if panic_count > 1 {
-            log::error!("panic happened more than once, exit immediately");
-            log::flush();
+            // Bounded path: the panicking thread may already hold the file
+            // appender lock, which a normal log call would wait on forever.
+            log::panic_error(format_args!(
+                "panic happened more than once, exit immediately"
+            ));
+            log::try_flush();
             std::process::exit(1);
         }
 
@@ -58,7 +62,10 @@ pub fn setup_panic_handler() {
             }
         }
 
-        log::error!("{}", rust_i18n::t!("core_app.panic_backtrace_save"));
+        log::panic_error(format_args!(
+            "{}",
+            rust_i18n::t!("core_app.panic_backtrace_save")
+        ));
 
         // write str to stderr & file
         let mut write_err = |s: String| {
@@ -96,8 +103,10 @@ pub fn setup_panic_handler() {
         write_err(format!("{:#?}", backtrace::Backtrace::force_capture()));
 
         // The rolling file sink buffers lines and flushes on a short timer;
-        // flush here so the log that led up to an abort is not lost.
-        log::flush();
+        // flush here so the log that led up to an abort is not lost. Use the
+        // bounded variant: the panicking thread may itself hold the appender
+        // lock, and the hook must not hang instead of exiting.
+        log::try_flush();
         std::process::exit(1);
     }));
 }

@@ -137,6 +137,22 @@ impl FileSink {
         }
     }
 
+    /// Bounded line write for panic paths; see
+    /// [`FileAppenderWrapper::try_write_line`].
+    pub(super) fn try_emit_line(&self, line: &[u8], now: &chrono::DateTime<chrono::Local>) {
+        if let Some(output) = &self.output {
+            let _ = output.appender.try_write_line(line, now);
+        }
+    }
+
+    /// Bounded flush for panic paths; never waits indefinitely for the
+    /// appender lock.
+    pub(super) fn try_flush(&self) {
+        if let Some(output) = &self.output {
+            let _ = output.appender.try_flush();
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn is_open(&self) -> bool {
         self.output.is_some()

@@ -65,6 +65,45 @@ pub fn flush() {
     }
 }
 
+/// Panic-safe variant of [`flush`]: waits only briefly for the file sink lock
+/// and gives up when it stays held, so a panic on the thread that owns the
+/// appender lock cannot hang the process instead of letting it exit.
+pub fn try_flush() {
+    if let Some(logger) = LOGGER.get() {
+        logger.try_flush_file();
+    }
+}
+
+/// Logs one error line from the panic hook without any unbounded wait.
+///
+/// The panic hook may run while the panicking thread (or a stuck writer) holds
+/// the file appender lock, so this path must not block like a normal log call:
+/// the console is written directly, and the rolling file sink accepts the line
+/// only if its lock can be taken within the panic timeout. A skipped file line
+/// is not lost from the panic record itself (the hook writes panic details to
+/// stderr and `talen-panic.log`), and a written line is flushed by the hook's
+/// trailing [`try_flush`]. Uses target [`LOG_TARGET`] at `ERROR` level, like
+/// the `log::error!` calls it replaces.
+pub fn panic_error(args: fmt::Arguments<'_>) {
+    if let Some(logger) = LOGGER.get() {
+        logger.emit_panic_error(args);
+    }
+}
+
+/// Flushes buffered log output when dropped.
+///
+/// The process logger is a static that is never dropped, and the rolling file
+/// sink buffers lines until its short flush timer fires. Entry points hold one
+/// of these guards so every exit path (including errors) lands the tail of the
+/// log on disk; it is a no-op when no logger was installed.
+pub struct FlushLogOnDrop;
+
+impl Drop for FlushLogOnDrop {
+    fn drop(&mut self) {
+        flush();
+    }
+}
+
 pub fn init_console() -> anyhow::Result<()> {
     install(Logger::new(
         TargetFilter::console(Some(LevelFilter::Info))?,
@@ -339,6 +378,8 @@ impl Logger {
                     console_enabled,
                     file_enabled,
                 );
+                shrink_string(&mut scratch.line);
+                shrink_string(&mut scratch.timestamp);
             } else {
                 let mut scratch = LineScratch::new();
                 self.emit_with_scratch(
@@ -392,17 +433,21 @@ impl Logger {
         }
 
         if file_enabled {
-            line.clear();
-            render_line(
-                line,
-                timestamp,
-                level,
-                target,
-                message,
-                fields,
-                has_message,
-                false,
-            );
+            // Without color the console and file lines are byte-identical, so
+            // the dual-sink case (the product default) renders only once.
+            if !console_enabled || self.color {
+                line.clear();
+                render_line(
+                    line,
+                    timestamp,
+                    level,
+                    target,
+                    message,
+                    fields,
+                    has_message,
+                    false,
+                );
+            }
             self.file.emit_line(line.as_bytes(), &now);
         }
     }
@@ -412,12 +457,48 @@ impl Logger {
             .set_level(level, self.console.max_level(), &self.active_max_level)
     }
 
+    /// Panic-hook counterpart of a normal `ERROR` emit: allocates its own
+    /// scratch buffers and never waits unboundedly on a logger lock.
+    fn emit_panic_error(&self, message: fmt::Arguments<'_>) {
+        let level = Level::Error;
+        let target = LOG_TARGET;
+        let console_enabled = self.console_enabled(target, level);
+        let file_enabled = self.file.enabled(target, level);
+        if !console_enabled && !file_enabled {
+            return;
+        }
+
+        let now = chrono::Local::now();
+        let mut scratch = LineScratch::new();
+        let LineScratch { timestamp, line } = &mut scratch;
+        write_timestamp_local(timestamp, &now);
+
+        if console_enabled {
+            render_line(
+                line, timestamp, level, target, message, "", true, self.color,
+            );
+            let _ = io::stderr().lock().write_all(line.as_bytes());
+        }
+
+        if file_enabled {
+            if !console_enabled || self.color {
+                line.clear();
+                render_line(line, timestamp, level, target, message, "", true, false);
+            }
+            self.file.try_emit_line(line.as_bytes(), &now);
+        }
+    }
+
     fn file_level(&self) -> LevelFilter {
         self.file.level()
     }
 
     fn flush_file(&self) {
         self.file.flush();
+    }
+
+    fn try_flush_file(&self) {
+        self.file.try_flush();
     }
 }
 
@@ -580,6 +661,18 @@ thread_local! {
     static LINE_SCRATCH: RefCell<LineScratch> = const { RefCell::new(LineScratch::new()) };
 }
 
+/// Capacity kept on a thread-local formatting buffer after it is done. A
+/// single huge log line is allowed to grow the buffer, but the peak must not
+/// stay pinned on a long-lived worker thread forever.
+const SCRATCH_RETAIN_CAPACITY: usize = 16 * 1024;
+
+fn shrink_string(buf: &mut String) {
+    if buf.capacity() > SCRATCH_RETAIN_CAPACITY {
+        buf.clear();
+        buf.shrink_to(SCRATCH_RETAIN_CAPACITY);
+    }
+}
+
 struct LineScratch {
     timestamp: String,
     line: String,
@@ -618,9 +711,13 @@ fn emit_event(logger: &Logger, event: &Event<'_>) {
         scratch.message.clear();
         scratch.fields.clear();
         let EventScratch { message, fields } = &mut *scratch;
-        let mut visitor = EventFields { message, fields };
-        event.record(&mut visitor);
+        {
+            let mut visitor = EventFields { message, fields };
+            event.record(&mut visitor);
+        }
         logger.emit_fields(level, metadata.target(), message, fields);
+        shrink_string(message);
+        shrink_string(fields);
         true
     });
     if !handled {
@@ -792,6 +889,20 @@ mod tests {
     }
 
     #[test]
+    fn oversized_thread_local_buffers_are_shrunk_after_use() {
+        let mut buf = String::new();
+        buf.push_str(&"x".repeat(SCRATCH_RETAIN_CAPACITY * 2));
+        shrink_string(&mut buf);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() < SCRATCH_RETAIN_CAPACITY * 2);
+
+        let mut small = String::with_capacity(64);
+        small.push_str("keep");
+        shrink_string(&mut small);
+        assert_eq!(small, "keep");
+    }
+
+    #[test]
     fn timestamp_carries_local_offset_instead_of_utc_zulu() {
         let timestamp = timestamp_rfc3339_local();
 
@@ -946,6 +1057,27 @@ mod tests {
         assert!(content.contains("tracing-event answer=42"));
         assert!(content.contains("direct-log-record"));
         assert!(!content.contains("ignored-span"));
+    }
+
+    #[test]
+    #[cfg(feature = "management")]
+    fn panic_error_is_written_through_bounded_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_path = temp_dir.path().join("panic-error.log");
+        let config = FileLoggerConfig {
+            level: Some("error".to_owned()),
+            file: Some("panic-error.log".to_owned()),
+            dir: Some(temp_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let file = FileSink::from_config(config, false).unwrap();
+        let logger = Logger::new(TargetFilter::off(), file);
+
+        logger.emit_panic_error(format_args!("panic-error-marker"));
+        logger.try_flush_file();
+
+        let content = std::fs::read_to_string(log_path).unwrap();
+        assert!(content.contains("ERROR CORE: panic-error-marker"));
     }
 
     #[test]

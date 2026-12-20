@@ -32,6 +32,16 @@ pub(super) fn install(logger: &'static Logger) -> Result<(), SetGlobalDefaultErr
 #[cfg(feature = "tracing")]
 struct EventLayer(&'static Logger);
 
+// This layer intentionally only forwards events. It shares the dispatch with
+// `ConsoleLayer`, a plain layer without per-layer filtering that registers
+// `Interest::always()` for every span and event (debug/trace included, for
+// tokio-console instrumentation). Adding `enabled`/`max_level_hint`/
+// `register_callsite` here is a plain-layer global filter: it would either be
+// ignored by the interest combiner or suppress console telemetry, and wrapping
+// this layer in `with_filter` would still re-check every event because the
+// console layer keeps the callsite alive. `emit_event` already applies
+// `Logger::enabled`, so the only cost in this diagnostic-only build is the
+// subscriber round-trip for events the logger filters out.
 #[cfg(feature = "tracing")]
 impl<S> tracing_subscriber::Layer<S> for EventLayer
 where

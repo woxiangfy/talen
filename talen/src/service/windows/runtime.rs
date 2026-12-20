@@ -50,6 +50,10 @@ pub(crate) fn run_as_service(variant: Variant, options: RunOptions) -> Result<()
 }
 
 fn service_main(_arguments: Vec<OsString>) {
+    // The final "service stopped"/"service failed" lines are written after
+    // `run::run_until` has returned (and flushed), so the service entry point
+    // holds its own guard.
+    let _flush_log = talen_native::common::log::FlushLogOnDrop;
     if let Err(error) = run_service() {
         // In session 0 stderr goes nowhere; the rolling log written by the node
         // (and the SCM event log entry) is the record of a failed start.
