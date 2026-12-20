@@ -266,10 +266,36 @@ pub(crate) struct CorePeerContext {
     public_ipv6_state: Arc<dyn PeerPublicIpv6State>,
     limiter_state: Mutex<CoreLimiterState>,
     stats_manager: Arc<StatsManager>,
+    metric_counters: Mutex<CoreMetricCounters>,
     access_cards: Option<Arc<AccessCardManager>>,
     send_queue_slots: Arc<Semaphore>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
+}
+
+/// Cached metric handles for peer hot paths.
+///
+/// Every control packet used to build a fresh `LabelSet` (several `String`
+/// allocations) and enter `StatsManager::get_counter` twice, taking the
+/// metrics `DashMap` write lock each time. The network names and rejection
+/// reasons a context sees are stable, so handles are cached per label input
+/// and reused behind one short lock.
+#[derive(Default)]
+struct CoreMetricCounters {
+    control: Vec<ControlMetricEntry>,
+    send_queue_full: Vec<(String, CounterHandle)>,
+    card_auth_reject: Vec<(String, &'static str, CounterHandle)>,
+}
+
+const CONTROL_METRIC_CACHE_CAPACITY: usize = 8;
+const EVENT_METRIC_CACHE_CAPACITY: usize = 16;
+
+struct ControlMetricEntry {
+    network_name: String,
+    /// `(bytes, packets)` counters for traffic sent on this network name.
+    tx: Option<(CounterHandle, CounterHandle)>,
+    /// `(bytes, packets)` counters for traffic received on this network name.
+    rx: Option<(CounterHandle, CounterHandle)>,
 }
 
 impl CorePeerContext {
@@ -315,6 +341,7 @@ impl CorePeerContext {
             public_ipv6_state,
             limiter_state: Mutex::new(CoreLimiterState::default()),
             stats_manager,
+            metric_counters: Mutex::new(CoreMetricCounters::default()),
             access_cards,
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
@@ -338,19 +365,63 @@ impl CorePeerContext {
         self.access_cards.clone()
     }
 
-    fn record_control_metric(
-        &self,
-        network_name: &str,
-        bytes: u64,
-        bytes_metric: MetricName,
-        packets_metric: MetricName,
-    ) {
-        let labels =
-            LabelSet::new().with_label_type(LabelType::NetworkName(network_name.to_owned()));
-        self.stats_manager
-            .get_counter(bytes_metric, labels.clone())
-            .add(bytes);
-        self.stats_manager.get_counter(packets_metric, labels).inc();
+    fn record_control_metric(&self, network_name: &str, bytes: u64, is_tx: bool) {
+        let mut caches = self.metric_counters.lock().unwrap();
+        if !caches
+            .control
+            .iter()
+            .any(|entry| entry.network_name == network_name)
+        {
+            if caches.control.len() >= CONTROL_METRIC_CACHE_CAPACITY {
+                caches.control.clear();
+            }
+            caches.control.push(ControlMetricEntry {
+                network_name: network_name.to_owned(),
+                tx: None,
+                rx: None,
+            });
+        }
+        let entry = caches
+            .control
+            .iter_mut()
+            .find(|entry| entry.network_name == network_name)
+            .expect("entry was just inserted");
+        let (bytes_metric, packets_metric) = if is_tx {
+            (
+                MetricName::TrafficControlBytesTx,
+                MetricName::TrafficControlPacketsTx,
+            )
+        } else {
+            (
+                MetricName::TrafficControlBytesRx,
+                MetricName::TrafficControlPacketsRx,
+            )
+        };
+        let needs_init = if is_tx {
+            entry.tx.is_none()
+        } else {
+            entry.rx.is_none()
+        };
+        if needs_init {
+            let name = entry.network_name.clone();
+            let bytes_counter = self.stats_manager.get_counter(
+                bytes_metric,
+                LabelSet::new().with_label_type(LabelType::NetworkName(name.clone())),
+            );
+            let packets_counter = self.stats_manager.get_counter(
+                packets_metric,
+                LabelSet::new().with_label_type(LabelType::NetworkName(name)),
+            );
+            let slot = if is_tx { &mut entry.tx } else { &mut entry.rx };
+            *slot = Some((bytes_counter, packets_counter));
+        }
+        let (bytes_counter, packets_counter) = if is_tx {
+            entry.tx.as_ref().expect("tx counters initialized above")
+        } else {
+            entry.rx.as_ref().expect("rx counters initialized above")
+        };
+        bytes_counter.add(bytes);
+        packets_counter.inc();
     }
 
     fn get_or_create_limiter(&self, key: &str, bps: u64) -> Option<ArcByteLimiter> {
@@ -809,21 +880,11 @@ impl PeerContext for CorePeerContext {
     }
 
     fn record_control_tx(&self, network_name: &str, bytes: u64) {
-        self.record_control_metric(
-            network_name,
-            bytes,
-            MetricName::TrafficControlBytesTx,
-            MetricName::TrafficControlPacketsTx,
-        );
+        self.record_control_metric(network_name, bytes, true);
     }
 
     fn record_control_rx(&self, network_name: &str, bytes: u64) {
-        self.record_control_metric(
-            network_name,
-            bytes,
-            MetricName::TrafficControlBytesRx,
-            MetricName::TrafficControlPacketsRx,
-        );
+        self.record_control_metric(network_name, bytes, false);
     }
 
     fn udp_fec_metrics(&self) -> Option<PeerConnFecMetrics> {
@@ -834,21 +895,49 @@ impl PeerContext for CorePeerContext {
     }
 
     fn send_queue_full_counter(&self) -> Option<CounterHandle> {
-        Some(self.stats_manager.get_counter(
+        let network_name = self.network_name();
+        let mut caches = self.metric_counters.lock().unwrap();
+        if let Some((_, counter)) = caches
+            .send_queue_full
+            .iter()
+            .find(|(name, _)| name == &network_name)
+        {
+            return Some(counter.clone());
+        }
+        let counter = self.stats_manager.get_counter(
             MetricName::PeerSendQueueFull,
-            LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name())),
-        ))
+            LabelSet::new().with_label_type(LabelType::NetworkName(network_name.clone())),
+        );
+        if caches.send_queue_full.len() >= EVENT_METRIC_CACHE_CAPACITY {
+            caches.send_queue_full.clear();
+        }
+        caches.send_queue_full.push((network_name, counter.clone()));
+        Some(counter)
     }
 
     fn card_auth_reject_counter(&self, reason: &'static str) -> Option<CounterHandle> {
-        Some(
-            self.stats_manager.get_counter(
-                MetricName::PeerCardAuthReject,
-                LabelSet::new()
-                    .with_label_type(LabelType::NetworkName(self.network_name()))
-                    .with_label_type(LabelType::RejectReason(reason)),
-            ),
-        )
+        let network_name = self.network_name();
+        let mut caches = self.metric_counters.lock().unwrap();
+        if let Some((_, _, counter)) = caches
+            .card_auth_reject
+            .iter()
+            .find(|(name, cached_reason, _)| name == &network_name && *cached_reason == reason)
+        {
+            return Some(counter.clone());
+        }
+        let counter = self.stats_manager.get_counter(
+            MetricName::PeerCardAuthReject,
+            LabelSet::new()
+                .with_label_type(LabelType::NetworkName(network_name.clone()))
+                .with_label_type(LabelType::RejectReason(reason)),
+        );
+        if caches.card_auth_reject.len() >= EVENT_METRIC_CACHE_CAPACITY {
+            caches.card_auth_reject.clear();
+        }
+        caches
+            .card_auth_reject
+            .push((network_name, reason, counter.clone()));
+        Some(counter)
     }
 
     fn recv_limiter(&self, network_name: &str, is_foreign_network: bool) -> Option<ArcByteLimiter> {
@@ -1126,6 +1215,61 @@ pub(crate) mod tests {
                 .unwrap()
                 .value,
             1
+        );
+    }
+
+    #[test]
+    fn cached_control_metrics_accumulate_and_separate_network_names() {
+        let context = CorePeerContext::new(
+            CoreRuntimeConfigStore::new(
+                CoreRuntimeConfig::default(),
+                Arc::new(PeerRuntimeSnapshot::default()),
+            ),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+        let labels_for =
+            |name: &str| LabelSet::new().with_label_type(LabelType::NetworkName(name.to_owned()));
+
+        PeerContext::record_control_tx(&context, "metrics-network", 128);
+        PeerContext::record_control_tx(&context, "metrics-network", 72);
+        PeerContext::record_control_rx(&context, "metrics-network", 40);
+        PeerContext::record_control_tx(&context, "other-network", 10);
+
+        let stats = context.stats_manager();
+        let metric = |name, network_name: &str| {
+            stats
+                .get_metric(name, &labels_for(network_name))
+                .map(|snapshot| snapshot.value)
+        };
+
+        assert_eq!(
+            metric(MetricName::TrafficControlBytesTx, "metrics-network"),
+            Some(200)
+        );
+        assert_eq!(
+            metric(MetricName::TrafficControlPacketsTx, "metrics-network"),
+            Some(2)
+        );
+        assert_eq!(
+            metric(MetricName::TrafficControlBytesRx, "metrics-network"),
+            Some(40)
+        );
+        assert_eq!(
+            metric(MetricName::TrafficControlPacketsRx, "metrics-network"),
+            Some(1)
+        );
+        assert_eq!(
+            metric(MetricName::TrafficControlBytesTx, "other-network"),
+            Some(10)
+        );
+        assert_eq!(
+            metric(MetricName::TrafficControlPacketsTx, "other-network"),
+            Some(1)
+        );
+        assert_eq!(
+            metric(MetricName::TrafficControlBytesRx, "other-network"),
+            None
         );
     }
 

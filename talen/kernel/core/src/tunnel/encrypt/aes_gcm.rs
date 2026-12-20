@@ -72,8 +72,10 @@ impl Encryptor for AesGcmCipher {
             ),
         };
 
-        if let Err(e) = rs {
-            println!("error: {:?}", e.to_string());
+        if rs.is_err() {
+            // Callers already report decrypt failures through rate-limited
+            // tracing/metrics; writing to stdout here bypassed log filtering
+            // and could be flooded by crafted packets.
             return Err(Error::DecryptionFailed);
         }
 

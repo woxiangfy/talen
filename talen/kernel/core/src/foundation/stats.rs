@@ -685,18 +685,18 @@ impl fmt::Display for MetricKey {
 
 /// CounterHandle provides a safe interface to a MetricData
 /// It ensures thread-local access patterns for performance
+///
+/// Cloning a handle only bumps the `MetricData` reference count; the owning
+/// `MetricKey` stays in the `StatsManager` map instead of being cloned into
+/// every handle handed out on hot paths.
 #[derive(Clone)]
 pub struct CounterHandle {
     metric_data: Arc<MetricData>,
-    _key: MetricKey, // Keep key for debugging purposes
 }
 
 impl CounterHandle {
-    fn new(metric_data: Arc<MetricData>, key: MetricKey) -> Self {
-        Self {
-            metric_data,
-            _key: key,
-        }
+    fn new(metric_data: Arc<MetricData>) -> Self {
+        Self { metric_data }
     }
 
     /// Increment the counter by the given amount
@@ -814,11 +814,11 @@ impl StatsManager {
 
         let metric_data = self
             .counters
-            .entry(key.clone())
+            .entry(key)
             .or_insert_with(|| Arc::new(MetricData::new(Arc::clone(&self.activity_epoch))))
             .clone();
 
-        CounterHandle::new(metric_data, key)
+        CounterHandle::new(metric_data)
     }
 
     /// Get all metric snapshots

@@ -69,8 +69,23 @@ pub struct Peer {
     default_conn_update_lock: Arc<Mutex<()>>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
-    #[allow(dead_code)]
-    default_conn_clear_task: AbortOnDropHandle<()>,
+    /// Lazily started while the peer has more than one connection; an idle
+    /// single-connection peer no longer wakes every 5 seconds.
+    default_conn_clear_task: Arc<Mutex<Option<AbortOnDropHandle<()>>>>,
+}
+
+fn stop_default_conn_clear_task(
+    task: &Mutex<Option<AbortOnDropHandle<()>>>,
+    conns: &ConnMap,
+    data_active: &AtomicBool,
+) {
+    if let Some(task) = task.lock().take() {
+        task.abort();
+    }
+    data_active.store(false, Ordering::Relaxed);
+    for conn in conns.iter() {
+        conn.fast_ping.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Peer {
@@ -86,12 +101,16 @@ impl Peer {
         let default_conn_update_lock = Arc::new(Mutex::new(()));
         let data_active = Arc::new(AtomicBool::new(false));
         let flow_bindings = Mutex::new(FlowBindings::default());
+        let default_conn_clear_task: Arc<Mutex<Option<AbortOnDropHandle<()>>>> =
+            Arc::new(Mutex::new(None));
 
         let conns_copy = conns.clone();
         let shutdown_notifier_copy = shutdown_notifier.clone();
         let context_copy = context.clone();
         let default_conn_copy = default_conn.clone();
         let default_conn_update_lock_copy = default_conn_update_lock.clone();
+        let default_conn_clear_task_copy = default_conn_clear_task.clone();
+        let data_active_for_listener = data_active.clone();
         let close_event_listener = AbortOnDropHandle::new(tokio::spawn(
             async move {
                 loop {
@@ -128,10 +147,21 @@ impl Peer {
                                 ));
                                 shrink_dashmap(&conns_copy, Some(4));
                             }
+
+                            if conns_copy.len() <= 1 {
+                                stop_default_conn_clear_task(
+                                    &default_conn_clear_task_copy,
+                                    &conns_copy,
+                                    &data_active_for_listener,
+                                );
+                            }
                         }
 
                         _ = shutdown_notifier_copy.notified() => {
                             close_event_receiver.close();
+                            if let Some(task) = default_conn_clear_task_copy.lock().take() {
+                                task.abort();
+                            }
                             tracing::warn!(?peer_node_id, "peer close event listener notified");
                         }
                     }
@@ -143,23 +173,6 @@ impl Peer {
                 ?peer_node_id,
             )),
         ));
-
-        let conns_copy = conns.clone();
-        let default_conn_copy = default_conn.clone();
-        let data_active_copy = data_active.clone();
-        let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            loop {
-                crate::foundation::time::sleep(Duration::from_secs(5)).await;
-                if conns_copy.len() > 1 {
-                    default_conn_copy.store(None);
-                }
-                let active = data_active_copy.swap(false, Ordering::Relaxed);
-                let fast_ping = conns_copy.len() > 1 && active;
-                for conn in conns_copy.iter() {
-                    conn.fast_ping.store(fast_ping, Ordering::Relaxed);
-                }
-            }
-        }));
 
         Peer {
             peer_node_id,
@@ -188,6 +201,9 @@ impl Peer {
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
         self.conns.insert(conn_id, Arc::new(conn));
+        if self.conns.len() > 1 {
+            self.ensure_default_conn_clear_task();
+        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -203,6 +219,29 @@ impl Peer {
         self.context
             .issue_event(PeerEvent::PeerConnAdded(conn_info));
         Ok(())
+    }
+
+    fn ensure_default_conn_clear_task(&self) {
+        let mut slot = self.default_conn_clear_task.lock();
+        if slot.is_some() {
+            return;
+        }
+        let conns = self.conns.clone();
+        let default_conn = self.default_conn.clone();
+        let data_active = self.data_active.clone();
+        *slot = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            loop {
+                crate::foundation::time::sleep(Duration::from_secs(5)).await;
+                if conns.len() > 1 {
+                    default_conn.store(None);
+                }
+                let active = data_active.swap(false, Ordering::Relaxed);
+                let fast_ping = conns.len() > 1 && active;
+                for conn in conns.iter() {
+                    conn.fast_ping.store(fast_ping, Ordering::Relaxed);
+                }
+            }
+        })));
     }
 
     fn select_conn(&self) -> Option<ArcPeerConn> {
@@ -459,6 +498,35 @@ mod tests {
         .unwrap();
 
         peer.close_peer_conn(&conn_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_conn_clear_task_runs_only_while_multiple_conns_exist() {
+        let peer = Arc::new(new_peer());
+        assert!(peer.default_conn_clear_task.lock().is_none());
+
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (first_id, _first_server) = add_connection(&peer, sender.clone(), Some(1_000)).await;
+        assert!(peer.default_conn_clear_task.lock().is_none());
+
+        let (_second_id, _second_server) = add_connection(&peer, sender, Some(2_000)).await;
+        assert!(peer.default_conn_clear_task.lock().is_some());
+
+        peer.close_peer_conn(&first_id).await.unwrap();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while peer.default_conn_clear_task.lock().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            peer.conns
+                .iter()
+                .all(|conn| !conn.fast_ping.load(Ordering::Relaxed))
+        );
+        assert!(!peer.data_active.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
