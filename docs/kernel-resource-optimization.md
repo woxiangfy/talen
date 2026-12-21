@@ -16,7 +16,7 @@
 | P0-4 | AES-GCM 解密失败去 `println!` | ✅ | 异常路径不再绕过日志级别刷 stdout |
 | P1-1 | 日志零分配格式化 + 缓冲落盘 | ✅ | 每事件堆分配约 5~6 次→0；文件写每行 1 次→按 64KB / 100ms 合并 |
 | P1-2 | 压缩就地写 + zstd 解压 | ⏸ 暂缓 | 复审不成立/收益不可观测，保留触发条件与已知问题 |
-| P1-3 | UDP/代理路径缓冲与拷贝 | 待做 | 每包多余分配与拷贝，无 profile 证据 |
+| P1-3 | UDP/代理路径缓冲与拷贝 | 方案已出 | 实测往返 10 事件/71.4KB（含每响应包 64KB 零初始化）；方案见 `udp-proxy-path-optimization-plan.md` |
 | P1-4 | smoltcp reactor 锁与扫描 | 待做 | 每轮三把锁 + 全量 socket 扫描，无 profile 证据 |
 | P1-5 | 路由表增量更新与去克隆 | 待做 | 路由同步时全量克隆重建 |
 | P1-6 | 心跳与周期任务收敛 | 🟡 第一批 | 空闲 CPU 0.12%→0.05%，vctx/s 24.5→14.6（Linux）；剩余 1s 任务绝对值已小 |
@@ -99,12 +99,13 @@
 - **现状评估**：profile 剩余单项均 <0.02ms/s，空闲 CPU 已 0.05%，中等收益；对移动端/后台常驻有意义。
 - **风险**：清理延迟、探测实时性、超时语义（连接关闭、路由收敛）需逐项核对 + 长时空闲功耗/RSS 对比。
 
-### P1-3 UDP/代理路径缓冲与拷贝
+### P1-3 UDP/代理路径缓冲与拷贝（方案 + 基线实测已完成，未实施）
 
-- **位置**：`gateway/proxy/udp_proxy_engine.rs`（`compose_udp_ipv4_response`）、`udp_socket_runtime.rs`、`socket/udp/layer.rs`、`native/src/socket/udp_src/unix.rs`、`native/src/socket/udp.rs`。
-- **现状**：`compose_udp_ipv4_response` 先 `vec![0; 28+len]` 再 `ZCPacket::new_with_payload` 二次拷贝；`udp_socket_runtime` 每任务常驻 64KB 缓冲；`recv_datagram_with_dst_ip` 每次 `BytesMut::with_capacity(8192)`；`udp_session_layer_recv_task` 每包先 `contains_key` 再 `classify_udp_datagram` 重复解析，STUN 分支整包 `clone()`。
-- **方向**：按偏移直接构造 `BytesMut` 写头+负载；缓冲池化或按实际 MTU 分配；分类结果解析一次复用；STUN 分支借用/共享；任务常驻缓冲按 MTU 调小。
-- **收益/风险**：降 UDP 转发每包分配与峰值内存；报文偏移/校验和/分片边界风险中等，需 UDP 代理、STUN、NAT 穿越集成测试 + 大流量压测。
+- **详案**：`docs/udp-proxy-path-optimization-plan.md`（逐点清单、实测数据、分阶段方案、验证口径）。
+- **实测基线**（Windows x86_64 release，1232B payload 单分片往返）：10 次分配 / 71 428 B / 4 次拷贝；其中接收循环每响应 datagram `vec![0; 64KB]`（alloc+zero+free 微测 1.78µs），compose 3 次分配（临时 1 260B 零初始化 + `ZCPacket` 1 296B + `Vec` 224B）。
+- **Phase 1**（仅 `gateway/proxy/` 四个文件）：接收缓冲复用 + 许可预算（常驻 ≤8MB，超限回退现状）、sink 改同步 + `&[u8]`、请求 payload 零拷贝借用（`payload_bytes` → `freeze`）、响应直写 ZCPacket + `UdpProxyResponsePackets`、`UdpProxyRuntime` 去 `#[async_trait]`。预期往返 → 3 次分配 / 1 424 B（字节 −98%），拷贝 4 → 1；每响应包省 ~2µs（主要为 64KB 清零）。
+- **Phase 2**（可选，跨 crate）：`VirtualUdpSocket` 去 `#[async_trait]` → 1 次 / 1 296 B。
+- **范围**：仅 `gateway/proxy` 的 UDP NAT 代理路径；`socket/udp/layer.rs`（UDP 会话/隧道层）不在内，另行评估。
 
 ### P1-4 smoltcp reactor 锁与 socket 扫描
 
