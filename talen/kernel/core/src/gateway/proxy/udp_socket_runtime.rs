@@ -9,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 use dashmap::{DashMap, mapref::entry::Entry};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
@@ -26,6 +26,12 @@ use super::{
 };
 
 const UDP_PROXY_RECEIVE_BUFFER_SIZE: usize = 64 * 1024;
+// Cap on the number of receive tasks that may keep a dedicated 64 KB buffer
+// alive across `recv_from` iterations (128 * 64 KB = 8 MB resident ceiling).
+// Receivers beyond the budget fall back to allocating per datagram, matching
+// the pre-hoist behavior, so idle or maliciously-many NAT entries cannot
+// linearly grow resident memory.
+const UDP_PROXY_RECEIVE_BUFFER_PERMITS: usize = 128;
 const UDP_PROXY_RECEIVE_MAX_CONSECUTIVE_TRANSIENT_ERRORS: u32 = 5;
 const UDP_PROXY_RECEIVE_ERROR_BACKOFF_MIN: Duration = Duration::from_millis(1);
 const UDP_PROXY_RECEIVE_ERROR_BACKOFF_MAX: Duration = Duration::from_millis(50);
@@ -233,6 +239,7 @@ where
         entry_id: UdpNatEntryId,
         response_sink: Weak<dyn UdpProxyResponseSink>,
         receive_timeout: Duration,
+        buffer_permit: Option<OwnedSemaphorePermit>,
     ) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -249,11 +256,25 @@ where
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
             let _alive_guard = alive_guard;
             let mut consecutive_transient_errors = 0u32;
+            // When the global permit budget admits this receiver, keep one
+            // 64 KB buffer alive across recv_from calls (the permit lives as
+            // long as the task). Beyond the budget, allocate per datagram
+            // exactly as before: same behavior, bounded resident memory.
+            // The buffer is not re-zeroed between iterations: recv_from only
+            // writes bytes that are subsequently read via buffer[..length].
+            let mut hoisted_buffer = buffer_permit.map(|permit| (permit, vec![0u8; UDP_PROXY_RECEIVE_BUFFER_SIZE]));
             loop {
-                let mut buffer = vec![0; UDP_PROXY_RECEIVE_BUFFER_SIZE];
+                let mut fallback_buffer: Vec<u8>;
+                let buffer: &mut [u8] = match hoisted_buffer.as_mut() {
+                    Some((_, hoisted)) => hoisted.as_mut_slice(),
+                    None => {
+                        fallback_buffer = vec![0u8; UDP_PROXY_RECEIVE_BUFFER_SIZE];
+                        fallback_buffer.as_mut_slice()
+                    }
+                };
                 let (length, source) = match time::timeout(
                     receive_timeout,
-                    socket.recv_from(&mut buffer),
+                    socket.recv_from(&mut *buffer),
                 )
                 .await
                 {
@@ -315,13 +336,7 @@ where
                     );
                     break;
                 };
-                response_sink
-                    .handle_socket_response(
-                        entry_id,
-                        source,
-                        Bytes::copy_from_slice(&buffer[..length]),
-                    )
-                    .await;
+                response_sink.handle_socket_response(entry_id, source, &buffer[..length]);
             }
         }));
 
@@ -349,6 +364,7 @@ where
     bind_options: UdpBindOptions,
     receive_timeout: Duration,
     entries: Arc<DashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<F::Socket>>>>,
+    receive_buffer_permits: Arc<Semaphore>,
     closing: AtomicBool,
 }
 
@@ -363,12 +379,29 @@ where
         bind_options: UdpBindOptions,
         receive_timeout: Duration,
     ) -> Self {
+        Self::with_receive_buffer_permits(
+            factory,
+            policy,
+            bind_options,
+            receive_timeout,
+            UDP_PROXY_RECEIVE_BUFFER_PERMITS,
+        )
+    }
+
+    fn with_receive_buffer_permits(
+        factory: Arc<F>,
+        policy: Arc<P>,
+        bind_options: UdpBindOptions,
+        receive_timeout: Duration,
+        receive_buffer_permits: usize,
+    ) -> Self {
         Self {
             factory,
             policy,
             bind_options,
             receive_timeout,
             entries: Arc::new(DashMap::new()),
+            receive_buffer_permits: Arc::new(Semaphore::new(receive_buffer_permits)),
             closing: AtomicBool::new(false),
         }
     }
@@ -476,6 +509,15 @@ where
             }
         };
         let candidate = UdpSocketNatEntry::new(socket);
+        // Try to reserve one slot of the global receive-buffer budget. The
+        // permit (if acquired) lives as long as the receive task, so aborts
+        // and task exit return it automatically. On budget exhaustion the
+        // receiver falls back to per-datagram allocation.
+        let buffer_permit = self
+            .receive_buffer_permits
+            .clone()
+            .try_acquire_owned()
+            .ok();
         {
             let mut state = slot.state.lock().unwrap();
             if slot.closed.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {
@@ -488,7 +530,7 @@ where
                     "UDP proxy socket entry was closed while being created"
                 )));
             }
-            candidate.start_receive_task(entry_id, response_sink, self.receive_timeout);
+            candidate.start_receive_task(entry_id, response_sink, self.receive_timeout, buffer_permit);
             state.entry = Some(candidate.clone());
         }
         slot.changed.notify_waiters();
@@ -524,7 +566,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<F, P> UdpProxyRuntime for UdpSocketProxyRuntime<F, P>
 where
     F: VirtualUdpSocketFactory,
@@ -668,13 +709,12 @@ mod tests {
 
     struct NoopResponseSink;
 
-    #[async_trait::async_trait]
     impl UdpProxyResponseSink for NoopResponseSink {
-        async fn handle_socket_response(
+        fn handle_socket_response(
             &self,
             _entry_id: UdpNatEntryId,
             _src: SocketAddr,
-            _payload: Bytes,
+            _payload: &[u8],
         ) {
         }
     }
@@ -684,13 +724,12 @@ mod tests {
         responses: std::sync::Mutex<Vec<(UdpNatEntryId, SocketAddr, Vec<u8>)>>,
     }
 
-    #[async_trait::async_trait]
     impl UdpProxyResponseSink for RecordingResponseSink {
-        async fn handle_socket_response(
+        fn handle_socket_response(
             &self,
             entry_id: UdpNatEntryId,
             src: SocketAddr,
-            payload: Bytes,
+            payload: &[u8],
         ) {
             self.responses
                 .lock()
@@ -1266,5 +1305,42 @@ mod tests {
             .unwrap();
         assert_eq!(factory.bind_calls.load(AtomicOrdering::Acquire), 2);
         assert_eq!(factory.socket.sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn receive_buffer_permit_exhaustion_falls_back_to_per_datagram_allocation() {
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 40003));
+        let socket = ScriptedSocket::new([RecvStep::Datagram {
+            payload: b"reply",
+            source,
+        }]);
+        let factory = Arc::new(SequencedFactory::new([socket.clone()]));
+        // Zero permits: every receiver must take the per-datagram fallback
+        // path and still work.
+        let runtime = UdpSocketProxyRuntime::with_receive_buffer_permits(
+            factory.clone(),
+            Arc::new(TestPolicy),
+            UdpBindOptions::proxy_nat(),
+            Duration::from_secs(120),
+            0,
+        );
+        let sink = Arc::new(RecordingResponseSink::default());
+        let sink_dyn: Arc<dyn UdpProxyResponseSink> = sink.clone();
+        let entry_id = UdpNatEntryId::new();
+        let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 53));
+
+        runtime
+            .send_udp_to_socket(
+                entry_id,
+                destination,
+                Bytes::from_static(b"request"),
+                Arc::downgrade(&sink_dyn),
+            )
+            .await
+            .unwrap();
+
+        wait_for_responses(&sink, 1).await;
+        assert_eq!(sink.responses.lock().unwrap()[0].2, b"reply");
+        runtime.close_udp_socket(entry_id);
     }
 }

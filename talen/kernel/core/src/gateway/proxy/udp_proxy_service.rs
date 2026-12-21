@@ -4,7 +4,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinSet;
 
@@ -14,7 +14,9 @@ use crate::peers::{PeerPacketFilter, PeerPacketFilterResult};
 
 use super::cidr_table::ProxyCidrTable;
 use super::traits::{UdpProxyResponseSink, UdpProxyRuntime};
-use super::udp_proxy_engine::{UdpNatEntryId, UdpProxyAction, UdpProxyEngine, UdpProxyPeerContext};
+use super::udp_proxy_engine::{
+    UdpNatEntryId, UdpProxyAction, UdpProxyEngine, UdpProxyPayload, UdpProxyPeerContext,
+};
 
 pub struct UdpProxyService<R: UdpProxyRuntime + 'static> {
     peer_manager: Arc<PeerManagerCore>,
@@ -145,6 +147,20 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
             return matches!(action, UdpProxyAction::Pass).then_some(packet);
         };
 
+        // Forward consumes the packet. For the (common) non-fragmented case
+        // the engine only recorded the UDP payload's offset/len inside the
+        // packet, so the payload Bytes below shares the packet's original
+        // allocation: zero copy, zero allocation.
+        let payload: Bytes = match payload {
+            UdpProxyPayload::InPacket { offset, len } => {
+                debug_assert_eq!(packet.batch_len(), 1, "batched packet in udp proxy data path");
+                let mut buf = packet.payload_bytes();
+                buf.advance(offset);
+                buf.split_to(len).freeze()
+            }
+            UdpProxyPayload::Owned(bytes) => bytes,
+        };
+
         let sink: Arc<dyn UdpProxyResponseSink> = self.clone();
         if let Err(err) = self
             .runtime
@@ -166,18 +182,12 @@ impl<R: UdpProxyRuntime + 'static> Drop for UdpProxyService<R> {
     }
 }
 
-#[async_trait::async_trait]
 impl<R: UdpProxyRuntime + 'static> UdpProxyResponseSink for UdpProxyService<R> {
-    async fn handle_socket_response(
-        &self,
-        entry_id: UdpNatEntryId,
-        src: std::net::SocketAddr,
-        payload: Bytes,
-    ) {
+    fn handle_socket_response(&self, entry_id: UdpNatEntryId, src: std::net::SocketAddr, payload: &[u8]) {
         let packets = match self.engine.handle_socket_response(
             entry_id,
             src,
-            payload.as_ref(),
+            payload,
             self.runtime.udp_response_ipv4_mtu(),
         ) {
             Ok(packets) => packets,

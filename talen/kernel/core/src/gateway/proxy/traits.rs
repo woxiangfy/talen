@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Weak};
 
@@ -40,14 +41,12 @@ pub(crate) trait IcmpProxyRuntime: ProxyRuntimeInfo {
     fn stop_icmp(&self);
 }
 
-#[async_trait::async_trait]
 pub(crate) trait UdpProxyResponseSink: Send + Sync {
-    async fn handle_socket_response(
-        &self,
-        entry_id: UdpNatEntryId,
-        src: SocketAddr,
-        payload: Bytes,
-    );
+    /// Synchronous by contract: the only production implementation composes
+    /// packets and enqueues them non-blockingly. Keeping this sync lets the
+    /// receive task hand over a borrowed slice of its receive buffer without
+    /// an allocation or a boxed future.
+    fn handle_socket_response(&self, entry_id: UdpNatEntryId, src: SocketAddr, payload: &[u8]);
 }
 
 pub(crate) trait UdpProxyPolicy: ProxyRuntimeInfo {
@@ -55,18 +54,19 @@ pub(crate) trait UdpProxyPolicy: ProxyRuntimeInfo {
     fn udp_response_ipv4_mtu(&self) -> usize;
 }
 
-#[async_trait::async_trait]
+// Generic-only usage (no `dyn UdpProxyRuntime`), so RPITIT avoids the
+// per-call boxed future that `#[async_trait]` allocates.
 pub(crate) trait UdpProxyRuntime: ProxyRuntimeInfo {
     fn should_deny_udp_proxy(&self, dst: SocketAddr) -> bool;
     fn udp_response_ipv4_mtu(&self) -> usize;
 
-    async fn send_udp_to_socket(
+    fn send_udp_to_socket(
         &self,
         entry_id: UdpNatEntryId,
         dst: SocketAddr,
         payload: Bytes,
         response_sink: Weak<dyn UdpProxyResponseSink>,
-    ) -> Result<(), ProxyRuntimeError>;
+    ) -> impl Future<Output = Result<(), ProxyRuntimeError>> + Send;
 
     fn close_udp_socket(&self, entry_id: UdpNatEntryId);
 }
