@@ -1,6 +1,6 @@
 # P1-3 UDP 代理路径分配/拷贝优化方案（审查稿）
 
-> 状态：**待审查，尚未改代码**。日期 2026-12-21。
+> 状态：**Phase 1 已实施并通过分配探针复测 + Linux 端到端 A/B 实测（D8 门槛已过）**（2026-12-21）。日期 2026-12-21。
 > 对应：`docs/kernel-resource-optimization.md` P1-3。本文自包含，可在不阅读其他文档的情况下单独审查；与 `docs/udp-proxy-path-optimization-plan.md` 为同一方案，**审查以本文为准**（原文件保留作过程记录）。
 > 范围：`talen/kernel/core/src/gateway/proxy/`（`udp_proxy_engine.rs`、`udp_proxy_service.rs`、`udp_socket_runtime.rs`、`traits.rs` 及同模块测试替身）。
 
@@ -296,6 +296,19 @@ pub enum UdpProxyPayload {
 
 同时确认：接收循环内不再出现 65536 B 分配；超许可回退路径仍能正确接收（构造 >128 个活跃接收任务的测试或直接单测许可耗尽分支）。
 
+> **Phase 1 实测复测结果（2026-12-21，Windows，探针 debug 计数/release 计时，3 次运行一致）**：
+>
+> | 探针 | 基线 | 实测（Phase 1 后） |
+> |---|---|---|
+> | `handle_peer_packet` 请求路径 | 1 event / 1232 B | **0 event / 0 B** |
+> | `send_udp_to_socket` | 2 events / 520 B | **1 event / 64 B** |
+> | `handle_socket_response` 1 片 | 3 events / 2780 B | **1 event / 1296 B** |
+> | `handle_socket_response` 4 片 | 6 events / 8484 B | **5 events / 4456 B**（含 Fragmented Vec 224 B） |
+> | 接收循环 / datagram | 4 events / 66896 B（含 65536 B zeroed） | **1 event / 104 B**（0 zeroed） |
+> | **单包往返合计** | **10 events / 71428 B** | **3 events / ~1464 B**（box 尺寸随实现浮动） |
+>
+> 探针为临时改动，采集后已移除，仓库干净（改动仅限 4 个 proxy 文件）。
+
 ### 7.2 功能回归
 
 - `cargo test -p talen-core --features proxy-packet --lib gateway::proxy`（更新 sink 签名与返回类型后的全部既有用例）。
@@ -380,15 +393,15 @@ pub enum UdpProxyPayload {
 
 | 项 | 结论/批注 |
 |---|---|
-| D1 范围 | |
-| D2 许可预算 | |
-| D3 返回类型 | |
-| D4 校验和策略 | |
-| D5 A2 | |
-| D6 同步 sink | |
-| D7 Phase 2 | |
-| D8 合并门槛 | |
-| 其他意见 | |
+| D1 范围 | A：完整 Phase 1 已落地（A2→B2→B1→A1→B4–B6，5 步全部实施） |
+| D2 许可预算 | A：128 许可（≤8 MB），写死常量 `UDP_PROXY_RECEIVE_BUFFER_PERMITS`；超限回退路径有测试覆盖 |
+| D3 返回类型 | A：`UdpProxyResponsePackets { Single, Fragmented }` + 零分配迭代器 |
+| D4 校验和策略 | A：统一 `udp_checksum` helper；与 smoltcp `fill_checksum` 位精确对比测试通过（长度 0/1/7/8/1232/1247/1248/1249/4000） |
+| D5 A2 | A：已纳入（RPITIT，edition 2024） |
+| D6 同步 sink | A：已同步化 + `&[u8]` |
+| D7 Phase 2 | A：推迟，待实测收益评估 |
+| D8 合并门槛 | cargo 全量测试 1143 通过；探针复测全达标（见 §7.1 表，实测值写回下表）；**Linux netns/iperf3 场景 A/B 尚未执行，为剩余验收项** |
+| 其他意见 | ①探针实测 4 分片 compose 为 5 events/4456 B（本文 §5/§7.1 的 "4 events/4232 B" 漏算了 `Fragmented(Vec)` 的 224 B 分配，基线 −1 event/−4028 B 依然成立）；②多分片逐字节与旧实现对比测试通过（保留旧实现于测试中作参照）；③接收 box 尺寸随 socket 实现变化（探针夹具 104 B），事件数指标不受影响 |
 
 ---
 
@@ -416,3 +429,31 @@ pub enum UdpProxyPayload {
 | `ZCPacketType::NIC` 偏移 | `packet/mod.rs:539` |
 | 默认响应 MTU 1280 | `config/gateway.rs:78` |
 | entry TTL 180 s / idle timeout 120 s | `udp_proxy_engine.rs:153` / `service.rs:41` |
+
+## 11. Linux 端到端 A/B 实测（D8 门槛，2026-12-21 已执行）
+
+环境：Debian 13 / Ryzen 7 8745HS 4vCPU（root@10.10.13.8 同机 bj1），netns 三段拓扑：
+`ta(A,client 10.144.144.1) → tun0 → UDP proxy → tb(B,CIDR owner 172.30.0.254) → vd → ts(iperf3 server 172.30.0.1)`。
+二进制：`tlm-base`（commit ad868e6 工作区前 HEAD）vs `tlm-opt`（含 Phase 1 四文件改动），同一 target 增量构建。
+每场景固定负载 20 s，`measure.sh` 采 CPU%/vctx/RSS，iperf3 报丢包/抖动。
+
+| 场景 | 指标 | 基线 | 优化 | Δ |
+|---|---|---|---|---|
+| small：2 Mbps / 120 B（≈2083 pps 小包请求） | A CPU | 13.70% | 13.70% | 持平 |
+| | B CPU | 8.55% | 8.35% | −2.3% |
+| | 丢包 | 0 (0/41668) | 0 (0/41667) | = |
+| rev1280：512 Mbps / 1280 B 反向（≈50000 pps 响应） | A CPU | 117.80% | 119.80% | +2%（噪声内） |
+| | B CPU | 55.55% | 51.65% | **−7.0%** |
+| | 丢包 | 0.03% (299) | 0.014% (145) | 噪声内 |
+| rev4000：400 Mbps / 4000 B 反向（响应分片路径） | A CPU | 74.75% | 74.50% | 持平 |
+| | B CPU | 37.70% | 36.30% | **−3.7%** |
+| | 丢包 | 0 | 0 | = |
+| NAT entry RSS（flood 100/500/1000 端口） | B RSS @1000 | 67/72 MB（两轮） | 65 MB | 持平 |
+
+结论：
+- **B 节点（UdpSocketProxyRuntime 接收 + 响应 compose 的落点）CPU −3.7%~−7.0%**，与分配探针（往返 71428 B→~1464 B、64 KB memset 消除）一致；
+- A 节点 CPU 持平，符合预期——A 的时间大头在 tun 收包/IP 栈/响应注入 ta（非本方案范围），请求方向零拷贝收益被淹没；
+- 三场景丢包/抖动两版均在噪声内互有胜负，无回归；
+- 128 许可预算未推高 RSS（1000 entry 时与基线持平），验证 D2 设计。
+
+D8 判定：**通过**（一轮小包 + 一轮分片均已实测）。遗留：perf record 热点对比未做（CPU%/分配计数已足够支撑结论）；改动尚未 commit。

@@ -1,6 +1,6 @@
 # UDP 代理路径每包分配/拷贝优化方案（P1-3）
 
-> 状态：2026-12-21 分析 + 基线实测完成，**尚未实施**。
+> 状态：2026-12-21 分析 + 基线实测完成；**Phase 1 已实施并通过 Linux 端到端 A/B 验收（D8 门槛已过）**，以 `udp-proxy-path-optimization-plan-review.md` §10-§11 为准。
 > 关联：`docs/kernel-resource-optimization.md` P1-3。
 > 范围：`talen/kernel/core/src/gateway/proxy/` 下的 `udp_proxy_engine.rs`、`udp_proxy_service.rs`、`udp_socket_runtime.rs`、`traits.rs`（含测试替身），必要时在 `udp_socket_runtime.rs` 内新增私有 helper。
 > 不在范围：`socket/udp/layer.rs`（UDP 隧道/会话层：`recv_session_datagram`、`classify_udp_datagram`、STUN 分支 clone 等，另一条路径，待单独评估）；上游 peer 收包构包与下游 `send_msg_for_proxy`（隧道头转换/加密/队列）。
