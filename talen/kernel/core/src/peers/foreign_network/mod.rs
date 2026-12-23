@@ -96,6 +96,8 @@ fn build_foreign_peer_context(
     feature_flags.is_public_server = true;
     // Foreign network contexts never declare or negotiate E2E.
     feature_flags.require_e2e = false;
+    // Foreign network contexts never advertise in-band direct capability.
+    feature_flags.support_inband_direct = false;
     feature_flags.avoid_relay_data =
         desired_foreign_avoid_relay_data(&parent_context_dyn, relay_data);
 

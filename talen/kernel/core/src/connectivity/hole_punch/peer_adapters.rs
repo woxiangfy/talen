@@ -74,6 +74,31 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
     async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool {
         PeerManagerCore::is_easytier_managed_ipv6(self, ip).await
     }
+
+    async fn inband_reflect_candidates(&self) -> Vec<PeerId> {
+        let my_peer_id = PeerManagerCore::my_peer_id(self);
+        let peer_map = self.get_peer_map();
+        let mut public_servers = Vec::new();
+        let mut members = Vec::new();
+        for route in self.list_route_snapshots().await {
+            let Some(feature_flag) = route.feature_flag else {
+                continue;
+            };
+            if route.peer_id == my_peer_id
+                || !feature_flag.support_inband_direct
+                || !peer_map.has_peer(route.peer_id)
+            {
+                continue;
+            }
+            if feature_flag.is_public_server {
+                public_servers.push(route.peer_id);
+            } else {
+                members.push(route.peer_id);
+            }
+        }
+        public_servers.extend(members);
+        public_servers
+    }
 }
 
 impl UdpHolePunchRpcSource for PeerManagerCore {

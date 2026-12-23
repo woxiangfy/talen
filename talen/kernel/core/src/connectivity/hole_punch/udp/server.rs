@@ -24,14 +24,15 @@ use crate::{
 };
 
 use super::{
-    MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS, ReusableUdpPunchListener, SelectPunchListener,
-    SelectPunchListenerResponse, SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse,
-    SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
-    SendPunchPacketHardSymResponse, UdpHolePunchInbound, UdpHolePunchRuntime,
-    UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpPunchListener, UdpSocketArray,
-    UdpSymPunchLock, can_reuse_port_mapping_listener, can_reuse_public_listener,
-    select_reusable_port_mapping_listener_idx, select_reusable_public_listener_idx,
-    should_create_public_listener, should_retry_public_listener_selection,
+    MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS, ReflectProbe, ReflectProbeResult,
+    ReusableUdpPunchListener, SelectPunchListener, SelectPunchListenerResponse,
+    SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse, SendPunchPacketCone,
+    SendPunchPacketEasySym, SendPunchPacketHardSym, SendPunchPacketHardSymResponse,
+    UdpHolePunchInbound, UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchTransportSink,
+    UdpPunchListener, UdpSocketArray, UdpSymPunchLock, can_reuse_port_mapping_listener,
+    can_reuse_public_listener, select_reusable_port_mapping_listener_idx,
+    select_reusable_public_listener_idx, should_create_public_listener,
+    should_retry_public_listener_selection,
 };
 
 const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
@@ -352,6 +353,37 @@ where
             .send_punch_packet_both_easy_sym(request)
             .await
             .map_err(Self::anyhow_to_signal_error)
+    }
+
+    async fn reflect_probe(
+        &self,
+        owner: u32,
+        request: ReflectProbe,
+    ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
+        let _admission = self.admit().await?;
+        let registry = self
+            .common
+            .runtime
+            .inband_reflect_registry()
+            .ok_or_else(|| {
+                UdpHolePunchSignalError::RemoteRejected("in-band reflection disabled".into())
+            })?;
+
+        // The claim is owned by the authenticated RPC caller; a nonce already
+        // owned by someone else or a full table rejects the probe instead of
+        // growing the table or hijacking the observation.
+        if !registry.register(request.nonce, owner, request.timeout_ms) {
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "reflect probe rejected".into(),
+            ));
+        }
+        let (udp_listeners, interface_ipv4s) = self.common.runtime.local_reflect_addrs().await;
+        let observed = registry.lookup(&request.nonce, owner);
+        Ok(ReflectProbeResult {
+            udp_listeners,
+            interface_ipv4s,
+            observed,
+        })
     }
 }
 
@@ -1051,7 +1083,7 @@ mod tests {
     use crate::{
         connectivity::hole_punch::udp::{UdpPunchAcceptor, UdpPunchSocket, UdpResolvedPublicAddr},
         proto::common::StunInfo,
-        socket::udp::{UdpBindOptions, UdpSession, UdpSessionKind},
+        socket::udp::{InbandReflectRegistry, UdpBindOptions, UdpSession, UdpSessionKind},
     };
 
     struct MockSocket {
@@ -1117,12 +1149,24 @@ mod tests {
 
     struct MockRuntime {
         listeners: StdMutex<VecDeque<UdpPunchListener<MockSocket>>>,
+        reflect: Option<Arc<InbandReflectRegistry>>,
     }
 
     impl MockRuntime {
         fn new(listeners: Vec<UdpPunchListener<MockSocket>>) -> Self {
             Self {
                 listeners: StdMutex::new(listeners.into()),
+                reflect: None,
+            }
+        }
+
+        fn with_reflect(
+            listeners: Vec<UdpPunchListener<MockSocket>>,
+            registry: Arc<InbandReflectRegistry>,
+        ) -> Self {
+            Self {
+                listeners: StdMutex::new(listeners.into()),
+                reflect: Some(registry),
             }
         }
     }
@@ -1130,6 +1174,21 @@ mod tests {
     #[async_trait]
     impl UdpHolePunchRuntime for MockRuntime {
         type Socket = MockSocket;
+
+        fn inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
+            self.reflect.clone()
+        }
+
+        async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<std::net::Ipv4Addr>) {
+            if self.reflect.is_some() {
+                (
+                    vec!["udp://198.51.100.2:11010".parse().unwrap()],
+                    vec![std::net::Ipv4Addr::new(198, 51, 100, 2)],
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        }
 
         async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
             Ok(Arc::new(MockSocket {
@@ -1830,5 +1889,69 @@ mod tests {
             .unwrap();
         assert!(busy_response.is_busy);
         assert!(busy_response.base_mapped_addr.is_none());
+    }
+
+    #[tokio::test]
+    async fn reflect_probe_scopes_observation_to_the_owning_peer() {
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let runtime = Arc::new(MockRuntime::with_reflect(Vec::new(), registry.clone()));
+        let sink = Arc::new(MockSink::default());
+        let server =
+            UdpHolePunchServer::new(runtime, mock_stun(), sink, UdpSymPunchLock::default());
+        server.start().await;
+        let nonce = [5u8; 16];
+        let request = ReflectProbe {
+            nonce,
+            timeout_ms: 800,
+        };
+
+        let reply = UdpHolePunchInbound::reflect_probe(&server, 7, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.udp_listeners,
+            vec!["udp://198.51.100.2:11010".parse::<url::Url>().unwrap()]
+        );
+        assert_eq!(reply.interface_ipv4s, vec![Ipv4Addr::new(198, 51, 100, 2)]);
+        assert!(reply.observed.is_none());
+
+        let observed: SocketAddr = "203.0.113.9:5555".parse().unwrap();
+        assert!(registry.record_probe(&nonce, observed));
+        let polled = UdpHolePunchInbound::reflect_probe(&server, 7, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(polled.observed, Some(observed));
+
+        // Another authenticated peer can neither take over nor read the claim.
+        let rejected = UdpHolePunchInbound::reflect_probe(&server, 8, request).await;
+        assert!(matches!(
+            rejected,
+            Err(UdpHolePunchSignalError::RemoteRejected(_))
+        ));
+        assert_eq!(registry.lookup(&nonce, 8), None);
+        assert_eq!(registry.lookup(&nonce, 7), Some(observed));
+    }
+
+    #[tokio::test]
+    async fn reflect_probe_is_rejected_without_a_registry() {
+        let runtime = Arc::new(MockRuntime::new(Vec::new()));
+        let sink = Arc::new(MockSink::default());
+        let server =
+            UdpHolePunchServer::new(runtime, mock_stun(), sink, UdpSymPunchLock::default());
+        server.start().await;
+
+        let result = UdpHolePunchInbound::reflect_probe(
+            &server,
+            1,
+            ReflectProbe {
+                nonce: [0u8; 16],
+                timeout_ms: 500,
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(UdpHolePunchSignalError::RemoteRejected(_))
+        ));
     }
 }

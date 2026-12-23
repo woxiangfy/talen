@@ -92,6 +92,12 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+
+  // Opt-in only: answer unauthenticated in-band STUN binding requests on UDP
+  // listeners so older nodes can still use this node as an external STUN
+  // server. Off by default; the in-band direct design removes the open
+  // responder from default listeners.
+  bool legacy_stun_responder = 48 [(easytier.flag) = { default: "false" }];
 }
 
 
@@ -265,6 +271,10 @@ message PeerFeatureFlag {
   // Peer declares it requires E2E-protected data plane (advisory routing hint,
   // never a security authority; stripped flags may at most cause drops).
   bool require_e2e = 13;
+
+  // Peer can act as an in-band reflector for hole-punch address observation
+  // (docs/inband-direct-design.md). Foreign-network contexts never set it.
+  bool support_inband_direct = 14;
 
   // 8 (is_credential_peer) / 12 (secure_mode) removed with the secure_mode
   // credential ecosystem; numbers kept reserved, never reused.

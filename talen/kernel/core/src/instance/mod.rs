@@ -80,7 +80,10 @@ use crate::{
         public_ipv6::{CorePublicIpv6Runtime, PublicIpv6Host},
     },
     process_runtime::CoreProcessRuntime,
-    socket::{tcp::VirtualTcpSocketFactory, udp::VirtualUdpSocketFactory},
+    socket::{
+        tcp::VirtualTcpSocketFactory,
+        udp::{InbandReflectRegistry, VirtualUdpSocketFactory},
+    },
 };
 
 use crate::gateway::proxy::cidr_table::{ProxyCidrSnapshot, ProxyCidrTable};
@@ -661,6 +664,8 @@ where
         }
         let has_listener_work =
             !transports.is_empty() || !external_factories.is_empty() || !failures.is_empty();
+        let inband_reflect = Arc::new(InbandReflectRegistry::new());
+        let legacy_stun_responder = runtime_config.snapshot().peer.flags.legacy_stun_responder;
         let listener = has_listener_work.then(|| {
             Arc::new(CoreListenerRuntime::new_with_events(
                 host.clone(),
@@ -672,6 +677,8 @@ where
                 accepted_transport_handler,
                 events.clone(),
                 running_listeners.clone(),
+                Some(inband_reflect.clone()),
+                legacy_stun_responder,
             ))
         });
         let protocol = (connectivity_mode != CoreConnectivityMode::InboundOnly).then(|| {
@@ -717,6 +724,9 @@ where
                     events.clone(),
                     direct_options.udp_bind.context.clone(),
                     protocol.clone(),
+                    inband_reflect.clone(),
+                    legacy_stun_responder,
+                    running_listeners.clone(),
                 )
             });
         let proxy_cidr_table = Arc::new(ProxyCidrTable::from_snapshot(proxy_cidr_snapshot(

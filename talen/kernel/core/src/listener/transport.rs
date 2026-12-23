@@ -22,8 +22,8 @@ use crate::{
         IpVersion, ListenerConnectionCounter, SocketContext, SocketListener,
         tcp::{TcpListenOptions, TcpSocketListener, VirtualTcpListener, VirtualTcpListenerFactory},
         udp::{
-            UdpSession, UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionSocket,
-            UdpSessionSocketListener, VirtualUdpSocketFactory,
+            InbandReflectRegistry, UdpSession, UdpSessionAcceptKind, UdpSessionListenRequest,
+            UdpSessionSocket, UdpSessionSocketListener, VirtualUdpSocketFactory,
         },
     },
     tunnel::{Tunnel, ring::RingTunnelRegistry},
@@ -423,6 +423,8 @@ where
     accept_kind: UdpSessionAcceptKind,
     host: Arc<H>,
     dns: Arc<dyn DnsResolver>,
+    inband_probes: Option<Arc<InbandReflectRegistry>>,
+    legacy_stun_responder: bool,
     inner: Option<UdpSessionSocketListener<H>>,
     protocol_admission: Option<ServerProtocolAdmissionController>,
     tcp_socket: PhantomData<fn() -> TcpSocket>,
@@ -438,6 +440,8 @@ where
         accept_kind: UdpSessionAcceptKind,
         host: Arc<H>,
         dns: Arc<dyn DnsResolver>,
+        inband_probes: Option<Arc<InbandReflectRegistry>>,
+        legacy_stun_responder: bool,
     ) -> Self {
         let protocol_admission = matches!(
             accept_kind,
@@ -450,6 +454,8 @@ where
             accept_kind,
             host,
             dns,
+            inband_probes,
+            legacy_stun_responder,
             inner: None,
             protocol_admission,
             tcp_socket: PhantomData,
@@ -510,6 +516,10 @@ where
             self.accept_kind,
             self.host.clone(),
         );
+        if let Some(inband_probes) = self.inband_probes.clone() {
+            inner = inner.with_inband_probes(inband_probes);
+        }
+        let mut inner = inner.with_legacy_stun_responder(self.legacy_stun_responder);
         inner.listen().await?;
         self.inner = Some(inner);
         Ok(())
@@ -612,6 +622,8 @@ where
         handler: Arc<dyn AcceptedSocketHandler<AcceptedTransport<HostAcceptedTcpSocket<H>>>>,
         events: Arc<dyn CoreEventSink>,
         registry: Arc<RunningListenerRegistry>,
+        inband_probes: Option<Arc<InbandReflectRegistry>>,
+        legacy_stun_responder: bool,
     ) -> Self {
         let mut manager = ListenerManager::new_with_registry(
             handler,
@@ -664,6 +676,7 @@ where
                 } => {
                     let host = host.clone();
                     let dns = dns.clone();
+                    let inband_probes = inband_probes.clone();
                     manager.add_listener(
                         move || {
                             Box::new(UdpTransportListener::new(
@@ -672,6 +685,8 @@ where
                                 accept_kind,
                                 host.clone(),
                                 dns.clone(),
+                                inband_probes.clone(),
+                                legacy_stun_responder,
                             ))
                         },
                         must_succeed,
@@ -1235,6 +1250,8 @@ mod tests {
             UdpSessionAcceptKind::Classified(UdpSessionProtocol::WireGuard),
             host.clone(),
             Arc::new(MockDns),
+            None,
+            false,
         );
         udp.listen().await?;
         assert_eq!(host.udp_socket(0).local_addr()?.port(), 11011);
@@ -1265,6 +1282,8 @@ mod tests {
             UdpSessionAcceptKind::EasyTierMux,
             host.clone(),
             Arc::new(MockDns),
+            None,
+            false,
         );
         udp_v6.listen().await?;
         assert_eq!(host.udp_bind_options(1).context.ip_version, IpVersion::V6);
@@ -1345,6 +1364,8 @@ mod tests {
             UdpSessionAcceptKind::Classified(UdpSessionProtocol::Quic),
             host.clone(),
             Arc::new(MockDns),
+            None,
+            false,
         );
         listener.protocol_admission = Some(ServerProtocolAdmissionController::new(1, 1));
         listener.listen().await?;
@@ -1538,6 +1559,8 @@ mod tests {
             handler,
             Arc::new(RecordingListenerEvents::default()),
             Arc::new(RunningListenerRegistry::default()),
+            None,
+            false,
         );
 
         service.start().await.unwrap();
@@ -1592,6 +1615,8 @@ mod tests {
             Arc::new(|_: AcceptedTransport<MockTcpSocket>| async { Ok(()) }),
             events.clone(),
             Arc::new(RunningListenerRegistry::default()),
+            None,
+            false,
         );
 
         service.start().await.unwrap();

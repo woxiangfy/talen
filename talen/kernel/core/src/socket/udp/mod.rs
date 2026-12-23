@@ -1,3 +1,4 @@
+mod inband;
 mod layer;
 mod listener;
 mod packet;
@@ -11,6 +12,11 @@ const UDP_SESSION_RESEND_INTERVAL: std::time::Duration = std::time::Duration::fr
 const UDP_SESSION_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const UDP_SESSION_QUEUE_CAPACITY: usize = 128;
 
+pub use inband::{
+    INBAND_PROBE_NONCE_LEN, INBAND_PROBE_PACKET_LEN, INBAND_REFLECT_MAX_CLAIMS,
+    INBAND_REFLECT_MAX_TTL_MS, INBAND_REFLECT_MIN_TTL_MS, InbandProbeNonce, InbandReflectRegistry,
+    build_inband_probe_packet, parse_inband_probe_nonce, parse_inband_probe_packet,
+};
 pub use layer::{UdpSessionDialer, UdpSessionLayer};
 pub use listener::{UdpSessionAcceptKind, UdpSessionSocketListener, accept_udp_session};
 pub use packet::{

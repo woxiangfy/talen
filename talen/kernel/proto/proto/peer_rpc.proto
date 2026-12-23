@@ -247,6 +247,26 @@ message SendPunchPacketBothEasySymResponse {
   common.SocketAddr base_mapped_addr = 2;
 }
 
+// In-band direct (Phase 1): an authenticated peer registers a 16-byte probe
+// nonce and reads back the source address this node observed for it.
+message ReflectProbeRequest {
+  // 16 caller-generated random bytes, unique per observation attempt.
+  bytes nonce = 1;
+  // Requested lifetime of the claim; the responder clamps it.
+  uint32 timeout_ms = 2;
+}
+
+message ReflectProbeResponse {
+  bytes nonce = 1;
+  // The responder's own UDP listeners (mapped + running), so the caller can
+  // aim probes without knowing any public address in advance.
+  repeated common.Url udp_listeners = 2;
+  repeated common.Ipv4Addr interface_ipv4s = 3;
+  // Source address the responder observed for `nonce`; absent until one of
+  // the caller's probe packets reaches a listener.
+  optional common.SocketAddr observed = 4;
+}
+
 service UdpHolePunchRpc {
   rpc SelectPunchListener(SelectPunchListenerRequest)
       returns (SelectPunchListenerResponse);
@@ -263,6 +283,11 @@ service UdpHolePunchRpc {
   // nat4 to nat4 (both predictably)
   rpc SendPunchPacketBothEasySym(SendPunchPacketBothEasySymRequest)
       returns (SendPunchPacketBothEasySymResponse);
+
+  // In-band direct address reflection (Phase 1): register a probe nonce and
+  // read back the source address observed for it by this node's UDP
+  // listeners. Only the peer that registered the nonce sees the observation.
+  rpc ReflectProbe(ReflectProbeRequest) returns (ReflectProbeResponse);
 }
 
 message TcpHolePunchRequest { common.SocketAddr connector_mapped_addr = 1; }

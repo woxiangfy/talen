@@ -10,6 +10,7 @@ use async_trait::async_trait;
 
 use crate::{
     connectivity::{
+        LocalListenerUrls,
         direct::DirectConnectorHost,
         hole_punch::port_mapping::{UdpPortMappingPlatform, start_udp_port_mapping},
         hole_punch::{HolePunchRpcRegistry, HolePunchTunnelSink},
@@ -21,18 +22,93 @@ use crate::{
         IpVersion, ListenerConnectionCounter, SocketContext,
         tcp::VirtualTcpSocketFactory,
         udp::{
-            UdpBindOptions, UdpSessionLayer, UdpSessionSocket, UdpSessionStunResponder,
-            VirtualUdpSocket, VirtualUdpSocketFactory,
+            InbandProbeNonce, InbandReflectRegistry, UdpBindOptions, UdpSessionLayer,
+            UdpSessionSocket, UdpSessionStunResponder, VirtualUdpSocket, VirtualUdpSocketFactory,
+            build_inband_probe_packet,
         },
     },
 };
 
 use super::{
-    ProtocolUdpHolePunchTransportSink, UdpHolePunchConnector, UdpHolePunchPeerSource,
-    UdpHolePunchRuntime, UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr,
-    UdpSymPunchLock,
+    ProtocolUdpHolePunchTransportSink, ReflectProbe, UdpHolePunchConnector, UdpHolePunchPeerSource,
+    UdpHolePunchRuntime, UdpHolePunchSignaling, UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket,
+    UdpResolvedPublicAddr, UdpSymPunchLock,
     rpc::{PeerRpcUdpHolePunchSignaling, UdpHolePunchRpcEndpoint, UdpHolePunchRpcSource},
 };
+
+/// Max number of reflectors tried per address resolution attempt.
+const INBAND_REFLECT_MAX_REFLECTORS: usize = 4;
+/// Claim lifetime requested from a reflector for one observation attempt.
+const INBAND_REFLECT_PROBE_TIMEOUT_MS: u32 = 800;
+/// Probe rounds per reflector; each round is followed by one RPC poll.
+const INBAND_REFLECT_PROBE_ROUNDS: usize = 3;
+/// Delay between a probe round and the RPC poll that reads its observation.
+const INBAND_REFLECT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
+/// Upper bound on probe targets derived from one reflector's reply.
+const INBAND_REFLECT_MAX_TARGETS: usize = 16;
+
+/// Candidate probe destinations for one reflector: each usable interface IPv4
+/// combined with every UDP listener port, plus concrete listener hosts (e.g.
+/// manually mapped public addresses on a listener URL).
+fn inband_probe_targets(listeners: &[url::Url], interface_ipv4s: &[Ipv4Addr]) -> Vec<SocketAddr> {
+    let mut ports: Vec<u16> = listeners
+        .iter()
+        .filter(|url| url.scheme() == "udp")
+        .filter_map(|url| url.port())
+        .filter(|port| *port != 0)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+
+    let mut targets = Vec::new();
+    for ip in interface_ipv4s {
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+            continue;
+        }
+        for port in &ports {
+            targets.push(SocketAddr::V4(SocketAddrV4::new(*ip, *port)));
+        }
+    }
+    for url in listeners {
+        if url.scheme() != "udp" {
+            continue;
+        }
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => Some(ip),
+            // Non-special schemes may keep a numeric IPv4 host as a domain.
+            Some(url::Host::Domain(domain)) => domain.parse::<Ipv4Addr>().ok(),
+            _ => None,
+        };
+        let (Some(ip), Some(port)) = (ip, url.port()) else {
+            continue;
+        };
+        if port != 0 && !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() {
+            targets.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    targets.truncate(INBAND_REFLECT_MAX_TARGETS);
+    targets
+}
+
+/// Try reflectors in preference order, up to [`INBAND_REFLECT_MAX_REFLECTORS`],
+/// stopping at the first successful observation.
+async fn try_inband_reflectors<F, Fut>(
+    reflectors: Vec<crate::config::PeerId>,
+    mut attempt: F,
+) -> Option<SocketAddr>
+where
+    F: FnMut(crate::config::PeerId) -> Fut,
+    Fut: std::future::Future<Output = Option<SocketAddr>>,
+{
+    for peer_id in reflectors.into_iter().take(INBAND_REFLECT_MAX_REFLECTORS) {
+        if let Some(observed) = attempt(peer_id).await {
+            return Some(observed);
+        }
+    }
+    None
+}
 
 async fn resolve_public_addr_with_policy<S>(
     stun: &dyn StunSocketMapper<S>,
@@ -41,6 +117,7 @@ async fn resolve_public_addr_with_policy<S>(
     socket: Arc<S>,
     local_listener: &url::Url,
     disable_upnp: bool,
+    inband_addr: Option<SocketAddr>,
 ) -> anyhow::Result<UdpResolvedPublicAddr>
 where
     S: VirtualUdpSocket + 'static,
@@ -54,7 +131,7 @@ where
                 tracing::warn!(
                     ?error,
                     %local_listener,
-                    "failed to establish udp port mapping, fallback to stun-only public addr resolution"
+                    "failed to establish udp port mapping, fallback to in-band/stun public addr resolution"
                 );
                 None
             }
@@ -63,10 +140,23 @@ where
         None
     };
 
-    let mapped_addr = stun
-        .get_udp_port_mapping_with_socket(socket)
-        .await
-        .with_context(|| format!("resolve udp public addr for {local_listener}"))?;
+    let mapped_addr = match inband_addr {
+        Some(addr) => {
+            // Downstream hole-punch signaling still reads the node's public
+            // IPs from StunInfo; feed the in-band observation back in.
+            stun.report_observed_public_addr(addr);
+            tracing::debug!(
+                %local_listener,
+                inband_mapped_addr = %addr,
+                "udp public addr resolved via in-band reflection"
+            );
+            addr
+        }
+        None => stun
+            .get_udp_port_mapping_with_socket(socket)
+            .await
+            .with_context(|| format!("resolve udp public addr for {local_listener}"))?,
+    };
     if let Some(lease) = &port_mapping_lease {
         lease.public_addr_resolved(mapped_addr);
     } else {
@@ -132,6 +222,7 @@ where
         + HolePunchRpcRegistry
         + 'static,
 {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         peer_source: Arc<P>,
         host: Arc<H>,
@@ -140,6 +231,9 @@ where
         events: Arc<dyn crate::events::CoreEventSink>,
         socket_context: SocketContext,
         protocol: Arc<dyn ClientProtocolUpgrader<HostTcpSocket<H>>>,
+        inband_reflect: Arc<InbandReflectRegistry>,
+        legacy_stun_responder: bool,
+        local_listeners: Arc<dyn LocalListenerUrls>,
     ) -> Self {
         let stun_mapper = stun.clone();
         let stun_info: Arc<dyn StunInfoProvider> = stun;
@@ -154,6 +248,9 @@ where
             platform,
             events,
             socket_context,
+            inband_reflect,
+            legacy_stun_responder,
+            local_listeners,
         ));
         let sym_punch_lock = UdpSymPunchLock::default();
         let client = UdpHolePunchConnector::new(
@@ -274,14 +371,18 @@ where
     platform: Option<Arc<dyn UdpPortMappingPlatform>>,
     events: Arc<dyn crate::events::CoreEventSink>,
     socket_context: SocketContext,
+    inband_reflect: Arc<InbandReflectRegistry>,
+    legacy_stun_responder: bool,
+    local_listeners: Arc<dyn LocalListenerUrls>,
 }
 
 impl<H, P> CoreUdpHolePunchRuntime<H, P>
 where
     H: DirectConnectorHost + Send + Sync + 'static,
     HostUdpSocket<H>: VirtualUdpSocket + 'static,
-    P: UdpHolePunchPeerSource + 'static,
+    P: UdpHolePunchPeerSource + UdpHolePunchRpcSource + 'static,
 {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         host: Arc<H>,
         peer_source: Arc<P>,
@@ -289,6 +390,9 @@ where
         platform: Option<Arc<dyn UdpPortMappingPlatform>>,
         events: Arc<dyn crate::events::CoreEventSink>,
         socket_context: SocketContext,
+        inband_reflect: Arc<InbandReflectRegistry>,
+        legacy_stun_responder: bool,
+        local_listeners: Arc<dyn LocalListenerUrls>,
     ) -> Self {
         Self {
             host,
@@ -297,13 +401,18 @@ where
             platform,
             events,
             socket_context,
+            inband_reflect,
+            legacy_stun_responder,
+            local_listeners,
         }
     }
 
     fn session_layer(&self, socket: Arc<HostUdpSocket<H>>) -> Arc<CoreUdpSessionLayer<H>> {
-        Arc::new(UdpSessionLayer::new_with_stun_responder(
+        Arc::new(UdpSessionLayer::new_with_parts(
             socket,
             self.host.clone(),
+            self.legacy_stun_responder,
+            Some(self.inband_reflect.clone()),
         ))
     }
 
@@ -353,6 +462,7 @@ where
     ) -> anyhow::Result<UdpResolvedPublicAddr> {
         let local_port = socket.local_addr()?.port();
         let local_listener: url::Url = format!("udp://0.0.0.0:{local_port}").parse()?;
+        let inband_addr = self.resolve_inband_public_addr(&socket).await;
         resolve_public_addr_with_policy(
             self.stun.as_ref(),
             self.platform.clone(),
@@ -360,7 +470,92 @@ where
             socket,
             &local_listener,
             self.peer_source.p2p_policy_flags().disable_upnp,
+            inband_addr,
         )
+        .await
+    }
+
+    /// Ask an authenticated member to observe the public source address of
+    /// probes sent from `socket` (in-band direct Phase 1). Returns `None`
+    /// when no reflector is available or reachable, letting the caller fall
+    /// back to the legacy STUN path.
+    async fn resolve_inband_public_addr(
+        &self,
+        socket: &Arc<HostUdpSocket<H>>,
+    ) -> Option<SocketAddr> {
+        let reflectors = self.peer_source.inband_reflect_candidates().await;
+        if reflectors.is_empty() {
+            return None;
+        }
+        let signaling = PeerRpcUdpHolePunchSignaling::new(self.peer_source.clone());
+        try_inband_reflectors(reflectors, |peer_id| {
+            let signaling = &signaling;
+            async move {
+                let nonce: InbandProbeNonce = rand::random();
+                let request = ReflectProbe {
+                    nonce,
+                    timeout_ms: INBAND_REFLECT_PROBE_TIMEOUT_MS,
+                };
+                let reply = match signaling.reflect_probe(peer_id, request.clone()).await {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        tracing::debug!(
+                            ?error,
+                            %peer_id,
+                            "in-band reflect probe register failed"
+                        );
+                        return None;
+                    }
+                };
+                if let Some(observed) = reply.observed {
+                    return Some(observed);
+                }
+                let targets = inband_probe_targets(&reply.udp_listeners, &reply.interface_ipv4s);
+                if targets.is_empty() {
+                    tracing::debug!(
+                        %peer_id,
+                        listeners = reply.udp_listeners.len(),
+                        interface_ipv4s = reply.interface_ipv4s.len(),
+                        "in-band reflector returned no probe targets"
+                    );
+                    return None;
+                }
+                let packet = build_inband_probe_packet(&nonce);
+                for _ in 0..INBAND_REFLECT_PROBE_ROUNDS {
+                    for target in &targets {
+                        if let Err(error) = socket.send_to(&packet, *target).await {
+                            tracing::debug!(
+                                ?error,
+                                ?target,
+                                %peer_id,
+                                "failed to send in-band probe"
+                            );
+                        }
+                    }
+                    tokio::time::sleep(INBAND_REFLECT_POLL_INTERVAL).await;
+                    match signaling.reflect_probe(peer_id, request.clone()).await {
+                        Ok(next) => {
+                            if let Some(addr) = next.observed {
+                                tracing::debug!(
+                                    %peer_id,
+                                    mapped_addr = %addr,
+                                    "in-band reflect probe observed"
+                                );
+                                return Some(addr);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                ?error,
+                                %peer_id,
+                                "in-band reflect probe poll failed"
+                            );
+                        }
+                    }
+                }
+                None
+            }
+        })
         .await
     }
 
@@ -395,12 +590,53 @@ impl<H, P> UdpHolePunchRuntime for CoreUdpHolePunchRuntime<H, P>
 where
     H: DirectConnectorHost + Send + Sync + 'static,
     HostUdpSocket<H>: VirtualUdpSocket + 'static,
-    P: UdpHolePunchPeerSource + 'static,
+    P: UdpHolePunchPeerSource + UdpHolePunchRpcSource + 'static,
 {
     type Socket = HostUdpSocket<H>;
 
     fn socket_context(&self) -> SocketContext {
         self.socket_context.clone()
+    }
+
+    fn inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
+        Some(self.inband_reflect.clone())
+    }
+
+    async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<Ipv4Addr>) {
+        let ip_list = self
+            .host
+            .collect_ip_addrs(&self.socket_context.clone().with_ip_version(IpVersion::V4))
+            .await;
+        let mut interface_ipv4s: Vec<Ipv4Addr> = ip_list
+            .interface_ipv4s
+            .into_iter()
+            .map(Ipv4Addr::from)
+            .collect();
+        if let Some(public_ipv4) = ip_list.public_ipv4 {
+            let public_ipv4 = Ipv4Addr::from(public_ipv4);
+            if !public_ipv4.is_unspecified() {
+                interface_ipv4s.push(public_ipv4);
+            }
+        }
+        interface_ipv4s.sort_unstable();
+        interface_ipv4s.dedup();
+
+        let mut listeners: Vec<url::Url> = self
+            .local_listeners
+            .local_listener_urls()
+            .into_iter()
+            .filter(|url| url.scheme() == "udp")
+            .collect();
+        listeners.extend(
+            self.host
+                .mapped_listeners()
+                .into_iter()
+                .filter(|url| url.scheme() == "udp"),
+        );
+        listeners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        listeners.dedup();
+
+        (listeners, interface_ipv4s)
     }
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
@@ -665,6 +901,7 @@ mod tests {
             socket(),
             &listener_url(),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -688,6 +925,7 @@ mod tests {
             socket(),
             &listener_url(),
             false,
+            None,
         )
         .await;
 
@@ -717,6 +955,7 @@ mod tests {
             socket(),
             &listener_url(),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -730,6 +969,7 @@ mod tests {
             socket(),
             &listener_url(),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -751,6 +991,7 @@ mod tests {
             socket(),
             &listener_url(),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -778,6 +1019,91 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(lease_state.drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn inband_probe_targets_dedups_and_skips_unusable_addresses() {
+        let listeners: Vec<url::Url> = [
+            "udp://0.0.0.0:11010",
+            "udp://198.51.100.10:11010",
+            "udp://198.51.100.10:0",
+            "tcp://198.51.100.10:11010",
+        ]
+        .into_iter()
+        .map(|url| url.parse().unwrap())
+        .collect();
+        let interfaces = [
+            Ipv4Addr::new(10, 0, 0, 2),
+            Ipv4Addr::new(10, 0, 0, 2),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+        ];
+        let targets = inband_probe_targets(&listeners, &interfaces);
+        assert_eq!(
+            targets,
+            vec![
+                "10.0.0.2:11010".parse().unwrap(),
+                "198.51.100.10:11010".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn inband_probe_targets_are_bounded() {
+        let listeners: Vec<url::Url> = ["udp://0.0.0.0:11010"]
+            .into_iter()
+            .map(|url| url.parse().unwrap())
+            .collect();
+        let interfaces: Vec<Ipv4Addr> = (0..64)
+            .map(|index| Ipv4Addr::new(10, 1, 0, index as u8 + 1))
+            .collect();
+        let targets = inband_probe_targets(&listeners, &interfaces);
+        assert_eq!(targets.len(), INBAND_REFLECT_MAX_TARGETS);
+    }
+
+    #[tokio::test]
+    async fn inband_observation_bypasses_stun_mapping() {
+        let observed = "198.51.100.20:40126".parse().unwrap();
+        let stun = MockStun::failing();
+
+        let resolved = resolve_public_addr_with_policy(
+            &stun,
+            None,
+            Arc::new(()),
+            socket(),
+            &listener_url(),
+            false,
+            Some(observed),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resolved.mapped_addr, observed);
+        assert!(resolved.port_mapping_lease.is_none());
+        assert_eq!(stun.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn inband_reflector_rotation_skips_failures_and_caps_attempts() {
+        let mut attempts = Vec::new();
+        let observed = "198.51.100.30:40127".parse().unwrap();
+        let result = try_inband_reflectors(vec![7, 8, 9, 10, 11], |peer_id| {
+            attempts.push(peer_id);
+            let addr = (peer_id == 9).then_some(observed);
+            async move { addr }
+        })
+        .await;
+        assert_eq!(result, Some(observed));
+        assert_eq!(attempts, vec![7, 8, 9]);
+
+        let mut attempts = Vec::new();
+        let result = try_inband_reflectors(vec![1, 2, 3, 4, 5, 6], |peer_id| {
+            attempts.push(peer_id);
+            async move { None }
+        })
+        .await;
+        assert_eq!(result, None);
+        assert_eq!(attempts, vec![1, 2, 3, 4]);
     }
 
     #[test]

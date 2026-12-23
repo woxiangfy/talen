@@ -63,6 +63,11 @@ pub trait StunInfoProvider: Send + Sync {
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
     fn update_stun_info(&self);
+
+    /// Record a public address observed for this node through in-band
+    /// reflection (`docs/inband-direct-design.md`). Providers that do not
+    /// track observed addresses ignore it.
+    fn report_observed_public_addr(&self, _addr: SocketAddr) {}
 }
 
 #[async_trait]
@@ -90,6 +95,7 @@ where
     udp_nat_test_result: Arc<RwLock<Option<StunNatTypeDetectResult>>>,
     tcp_nat_test_result: Arc<RwLock<Option<StunNatTypeDetectResult>>>,
     public_ipv6: Arc<RwLock<Option<Ipv6Addr>>>,
+    inband_public_ip: Arc<RwLock<Option<IpAddr>>>,
     nat_test_result_time: Arc<RwLock<i64>>,
     redetect_notify: Arc<tokio::sync::Notify>,
     tasks: Mutex<JoinSet<()>>,
@@ -162,6 +168,7 @@ where
             udp_nat_test_result: Arc::new(RwLock::new(None)),
             tcp_nat_test_result: Arc::new(RwLock::new(None)),
             public_ipv6: Arc::new(RwLock::new(None)),
+            inband_public_ip: Arc::new(RwLock::new(None)),
             nat_test_result_time: Arc::new(RwLock::new(unix_timestamp())),
             redetect_notify: Arc::new(tokio::sync::Notify::new()),
             tasks: Mutex::new(JoinSet::new()),
@@ -285,16 +292,18 @@ where
             return;
         }
 
-        // talen ships no default STUN endpoints, so an unconfigured instance
-        // silently loses NAT detection and hole punching. Say it once, loudly.
+        // talen ships no default STUN endpoints. External STUN is now only a
+        // fallback: hole-punch public addresses come from in-band reflection
+        // against authenticated members (docs/inband-direct-design.md), so an
+        // empty server list is expected on default deployments.
         if self.stun_servers.read().unwrap().is_empty()
             && self.tcp_stun_servers.read().unwrap().is_empty()
             && self.stun_servers_v6.read().unwrap().is_empty()
             && self.tcp_stun_servers_v6.is_empty()
         {
-            tracing::warn!(
-                "no STUN servers configured: NAT detection and hole punching are disabled; \
-                 set stun_servers / tcp_stun_servers to enable them"
+            tracing::debug!(
+                "no external STUN servers configured: NAT detection uses legacy STUN only; \
+                 in-band reflection supplies hole-punch public addresses"
             );
         }
 
@@ -471,7 +480,12 @@ where
         let udp_result = self.udp_nat_test_result.read().unwrap().clone();
         let tcp_result = self.tcp_nat_test_result.read().unwrap().clone();
         let public_ipv6 = *self.public_ipv6.read().unwrap();
-        if udp_result.is_none() && tcp_result.is_none() && public_ipv6.is_none() {
+        let inband_public_ip = *self.inband_public_ip.read().unwrap();
+        if udp_result.is_none()
+            && tcp_result.is_none()
+            && public_ipv6.is_none()
+            && inband_public_ip.is_none()
+        {
             return StunInfo::default();
         }
 
@@ -483,6 +497,9 @@ where
             public_ip.extend(result.public_ips().into_iter().map(|ip| ip.to_string()));
         }
         if let Some(ip) = public_ipv6 {
+            public_ip.insert(ip.to_string());
+        }
+        if let Some(ip) = inband_public_ip {
             public_ip.insert(ip.to_string());
         }
 
@@ -571,6 +588,14 @@ where
 
     fn update_stun_info(&self) {
         self.redetect_notify.notify_waiters();
+    }
+
+    fn report_observed_public_addr(&self, addr: SocketAddr) {
+        let ip = addr.ip();
+        if ip.is_unspecified() || ip.is_loopback() {
+            return;
+        }
+        *self.inband_public_ip.write().unwrap() = Some(ip);
     }
 }
 
@@ -840,6 +865,30 @@ mod tests {
 
         assert_eq!(collector.udp_socket_context, udp_context);
         assert_eq!(collector.tcp_socket_context, tcp_context);
+    }
+
+    #[tokio::test]
+    async fn observed_inband_public_ip_is_reported_without_external_stun() {
+        let collector = StunInfoCollector::new(
+            Arc::new(MockRuntime::default()),
+            Arc::new(MockDns),
+            SocketContext::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(collector.get_stun_info().public_ip.is_empty());
+
+        collector.report_observed_public_addr("203.0.113.7:41000".parse().unwrap());
+        let info = collector.get_stun_info();
+        assert_eq!(info.public_ip, vec!["203.0.113.7".to_owned()]);
+        assert_eq!(info.udp_nat_type, NatType::Unknown as i32);
+
+        collector.report_observed_public_addr("127.0.0.1:1".parse().unwrap());
+        assert_eq!(
+            collector.get_stun_info().public_ip,
+            vec!["203.0.113.7".to_owned()]
+        );
     }
 
     #[tokio::test]

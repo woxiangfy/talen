@@ -11,8 +11,8 @@ use url::Url;
 use crate::socket::{ListenerConnectionCounter, SocketListener};
 
 use super::{
-    UdpBindOptions, UdpSession, UdpSessionLayer, UdpSessionListenRequest, UdpSessionProtocol,
-    UdpSessionStunResponder, VirtualUdpSocket, VirtualUdpSocketFactory,
+    InbandReflectRegistry, UdpBindOptions, UdpSession, UdpSessionLayer, UdpSessionListenRequest,
+    UdpSessionProtocol, UdpSessionStunResponder, VirtualUdpSocket, VirtualUdpSocketFactory,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +47,8 @@ where
     request: UdpSessionListenRequest,
     accept_kind: UdpSessionAcceptKind,
     factory: Arc<F>,
+    inband_probes: Option<Arc<InbandReflectRegistry>>,
+    legacy_stun_responder: bool,
     socket: Option<Arc<F::Socket>>,
     layer: Option<Arc<Layer<F>>>,
     layer_ref: Arc<StdMutex<Option<Weak<Layer<F>>>>>,
@@ -74,10 +76,26 @@ where
             request,
             accept_kind,
             factory,
+            inband_probes: None,
+            legacy_stun_responder: false,
             socket: None,
             layer: None,
             layer_ref: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    /// Share the node's in-band reflection table with this listener, so probe
+    /// packets arriving on it can be observed (see `docs/inband-direct-design.md`).
+    pub fn with_inband_probes(mut self, inband_probes: Arc<InbandReflectRegistry>) -> Self {
+        self.inband_probes = Some(inband_probes);
+        self
+    }
+
+    /// Opt in to answering unauthenticated STUN binding requests on this
+    /// listener (`flags.legacy_stun_responder`). Off by default.
+    pub fn with_legacy_stun_responder(mut self, enabled: bool) -> Self {
+        self.legacy_stun_responder = enabled;
+        self
     }
 
     fn layer(&self) -> anyhow::Result<Arc<Layer<F>>> {
@@ -127,9 +145,11 @@ where
             .map_err(|_| anyhow::anyhow!("failed to update udp listener port for {}", self.url))?;
         self.request.bind.local_addr = Some(local_addr);
 
-        let layer = Arc::new(UdpSessionLayer::new_with_stun_responder(
+        let layer = Arc::new(UdpSessionLayer::new_with_parts(
             socket.clone(),
             self.factory.clone(),
+            self.legacy_stun_responder,
+            self.inband_probes.clone(),
         ));
         if let UdpSessionAcceptKind::Classified(protocol) = self.accept_kind {
             layer.enable_classified_accept(protocol)?;

@@ -18,8 +18,8 @@ use crate::{
     socket::{
         ListenerConnectionCounter, SocketContext,
         udp::{
-            UdpBindOptions, UdpHolePunchObserverRegistry, UdpSession, VirtualUdpSocket,
-            VirtualUdpSocketFactory,
+            InbandProbeNonce, InbandReflectRegistry, UdpBindOptions, UdpHolePunchObserverRegistry,
+            UdpSession, VirtualUdpSocket, VirtualUdpSocketFactory,
         },
     },
     tunnel::Tunnel,
@@ -162,6 +162,23 @@ pub enum UdpHolePunchSignalError {
     Transport(String),
 }
 
+/// In-band direct reflection request (Phase 1): register `nonce` for
+/// `timeout_ms` and read back the source address observed for it.
+#[derive(Debug, Clone)]
+pub struct ReflectProbe {
+    pub nonce: InbandProbeNonce,
+    pub timeout_ms: u32,
+}
+
+/// Reply to [`ReflectProbe`]: the responder's UDP listener ports / interface
+/// IPv4s plus the observation for the caller's nonce, once one arrived.
+#[derive(Debug, Clone, Default)]
+pub struct ReflectProbeResult {
+    pub udp_listeners: Vec<url::Url>,
+    pub interface_ipv4s: Vec<Ipv4Addr>,
+    pub observed: Option<SocketAddr>,
+}
+
 pub fn should_blacklist_signal_error(error: &UdpHolePunchSignalError) -> bool {
     matches!(error, UdpHolePunchSignalError::InvalidServiceKey)
 }
@@ -197,6 +214,16 @@ pub trait UdpHolePunchSignaling: Send + Sync {
         dst_peer_id: crate::config::PeerId,
         request: SendPunchPacketBothEasySym,
     ) -> Result<SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError>;
+
+    async fn reflect_probe(
+        &self,
+        _dst_peer_id: crate::config::PeerId,
+        _request: ReflectProbe,
+    ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
+        Err(UdpHolePunchSignalError::RemoteRejected(
+            "in-band reflection not supported".into(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -225,6 +252,18 @@ pub trait UdpHolePunchInbound: Send + Sync {
         &self,
         request: SendPunchPacketBothEasySym,
     ) -> Result<SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError>;
+
+    /// Register a reflection claim owned by `owner` (the authenticated peer
+    /// RPC caller) and return local listener addresses plus any observation.
+    async fn reflect_probe(
+        &self,
+        _owner: u32,
+        _request: ReflectProbe,
+    ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
+        Err(UdpHolePunchSignalError::RemoteRejected(
+            "in-band reflection not supported".into(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -307,6 +346,13 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
     fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool;
 
     async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool;
+
+    /// Peers that can reflect in-band probes for this node (see
+    /// `docs/inband-direct-design.md`), most preferred first. The default
+    /// (none) keeps hosts and tests that do not participate working.
+    async fn inband_reflect_candidates(&self) -> Vec<crate::config::PeerId> {
+        Vec::new()
+    }
 }
 
 #[async_trait]
@@ -315,6 +361,18 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
 
     fn socket_context(&self) -> SocketContext {
         SocketContext::default()
+    }
+
+    /// In-band reflection table shared with this runtime's UDP listeners.
+    /// `None` (the default) means this runtime cannot act as a reflector.
+    fn inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
+        None
+    }
+
+    /// Local UDP listener URLs and interface IPv4s handed to a peer that is
+    /// reflecting for this node, so it can aim probes back here.
+    async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<Ipv4Addr>) {
+        (Vec::new(), Vec::new())
     }
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>>;

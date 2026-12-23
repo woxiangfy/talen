@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fmt,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use crate::{
     config::PeerId,
     connectivity::hole_punch::udp::{
-        SelectPunchListener, SelectPunchListenerResponse as CoreSelectPunchListenerResponse,
-        SendPunchPacketBothEasySym,
+        ReflectProbe, ReflectProbeResult, SelectPunchListener,
+        SelectPunchListenerResponse as CoreSelectPunchListenerResponse, SendPunchPacketBothEasySym,
         SendPunchPacketBothEasySymResponse as CoreSendPunchPacketBothEasySymResponse,
         SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
         SendPunchPacketHardSymResponse as CoreSendPunchPacketHardSymResponse, UdpHolePunchInbound,
@@ -23,18 +23,21 @@ use crate::{
     proto::{
         common::Void,
         peer_rpc::{
-            SelectPunchListenerRequest, SelectPunchListenerResponse,
-            SendPunchPacketBothEasySymRequest, SendPunchPacketBothEasySymResponse,
-            SendPunchPacketConeRequest, SendPunchPacketEasySymRequest,
-            SendPunchPacketHardSymRequest, SendPunchPacketHardSymResponse, UdpHolePunchRpc,
+            ReflectProbeRequest, ReflectProbeResponse, SelectPunchListenerRequest,
+            SelectPunchListenerResponse, SendPunchPacketBothEasySymRequest,
+            SendPunchPacketBothEasySymResponse, SendPunchPacketConeRequest,
+            SendPunchPacketEasySymRequest, SendPunchPacketHardSymRequest,
+            SendPunchPacketHardSymResponse, UdpHolePunchRpc,
         },
         rpc_types::{self, controller::BaseController},
     },
+    socket::udp::parse_inband_probe_nonce,
 };
 
 const CONE_RPC_TIMEOUT_MS: i32 = 4000;
 const SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
 const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 2000;
+const REFLECT_RPC_TIMEOUT_MS: i32 = 1500;
 
 const RATE_LIMIT_BUCKET_CAPACITY: f64 = 32.0;
 const RATE_LIMIT_REFILL_PER_SECOND: f64 = 8.0;
@@ -106,6 +109,13 @@ fn symmetric_controller() -> BaseController {
 fn both_easy_symmetric_controller() -> BaseController {
     BaseController {
         timeout_ms: BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS,
+        ..Default::default()
+    }
+}
+
+fn reflect_controller() -> BaseController {
+    BaseController {
+        timeout_ms: REFLECT_RPC_TIMEOUT_MS,
         ..Default::default()
     }
 }
@@ -373,6 +383,39 @@ where
 
         Ok(both_easy_symmetric_response_from_rpc(response))
     }
+
+    async fn reflect_probe(
+        &self,
+        dst_peer_id: PeerId,
+        request: ReflectProbe,
+    ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
+        let response = self
+            .rpc_stub(dst_peer_id)
+            .reflect_probe(
+                reflect_controller(),
+                ReflectProbeRequest {
+                    nonce: request.nonce.to_vec(),
+                    timeout_ms: request.timeout_ms,
+                },
+            )
+            .await
+            .map_err(map_rpc_error)?;
+
+        if response.nonce.as_slice() != request.nonce {
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "reflect probe response nonce mismatch".into(),
+            ));
+        }
+        Ok(ReflectProbeResult {
+            udp_listeners: response.udp_listeners.into_iter().map(Into::into).collect(),
+            interface_ipv4s: response
+                .interface_ipv4s
+                .into_iter()
+                .map(Ipv4Addr::from)
+                .collect(),
+            observed: response.observed.map(SocketAddr::from),
+        })
+    }
 }
 
 pub(super) struct UdpHolePunchRpcEndpoint<R, T>
@@ -631,6 +674,42 @@ where
 
         Ok(both_easy_symmetric_response_to_rpc(response))
     }
+
+    async fn reflect_probe(
+        &self,
+        controller: Self::Controller,
+        input: ReflectProbeRequest,
+    ) -> rpc_types::error::Result<ReflectProbeResponse> {
+        self.allow_rpc_request(&controller)?;
+        let owner = input_non_owner_error(&controller)?;
+        let nonce = parse_inband_probe_nonce(&input.nonce)
+            .ok_or(anyhow::anyhow!("reflect probe nonce must be 16 bytes"))?;
+        let result = UdpHolePunchInbound::reflect_probe(
+            self,
+            owner,
+            ReflectProbe {
+                nonce,
+                timeout_ms: input.timeout_ms,
+            },
+        )
+        .await
+        .map_err(signal_error_to_rpc_error)?;
+
+        Ok(ReflectProbeResponse {
+            nonce: nonce.to_vec(),
+            udp_listeners: result.udp_listeners.into_iter().map(Into::into).collect(),
+            interface_ipv4s: result.interface_ipv4s.into_iter().map(Into::into).collect(),
+            observed: result.observed.map(Into::into),
+        })
+    }
+}
+
+/// Reflect probe claims are keyed by the authenticated RPC caller; refuse a
+/// request that carries no source peer identity.
+fn input_non_owner_error(controller: &BaseController) -> rpc_types::error::Result<u32> {
+    controller
+        .src_peer_id
+        .ok_or_else(|| anyhow::anyhow!("reflect probe requires an authenticated peer").into())
 }
 
 #[cfg(test)]
@@ -691,6 +770,17 @@ mod tests {
         let response = select_listener_response_from_rpc(response).unwrap();
         assert_eq!(response.listener_mapped_addr, mapped_addr);
         assert_eq!(response.transaction_id, None);
+    }
+
+    #[test]
+    fn reflect_probe_requires_authenticated_peer_owner() {
+        let controller = BaseController::default();
+        assert!(input_non_owner_error(&controller).is_err());
+        let controller = BaseController {
+            src_peer_id: Some(42),
+            ..Default::default()
+        };
+        assert_eq!(input_non_owner_error(&controller).unwrap(), 42);
     }
 
     #[test]

@@ -11,7 +11,11 @@ use crate::packet::{
     ZCPacket, ZCPacketType,
 };
 
-use super::{session::UdpSessionProtocol, virtual_socket::PreferredIpv6Source};
+use super::{
+    inband::{InbandProbeNonce, parse_inband_probe_packet},
+    session::UdpSessionProtocol,
+    virtual_socket::PreferredIpv6Source,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum UdpSessionPacketError {
@@ -157,6 +161,11 @@ pub fn is_stun_packet(data: &[u8]) -> bool {
 #[derive(Debug)]
 pub(super) enum UdpDatagramClassification {
     Stun(BytesMut),
+    /// In-band reflection probe: recorded by listeners that carry a
+    /// [`super::InbandReflectRegistry`] handle, never answered over UDP.
+    InbandProbe {
+        nonce: InbandProbeNonce,
+    },
     EasyTier {
         kind: EasyTierUdpPacketKind,
         conn_id: u32,
@@ -330,6 +339,9 @@ pub(super) fn inspect_easytier_udp_datagram(
 }
 
 pub(super) fn classify_udp_datagram(datagram: BytesMut) -> UdpDatagramClassification {
+    if let Some(nonce) = parse_inband_probe_packet(&datagram) {
+        return UdpDatagramClassification::InbandProbe { nonce };
+    }
     if is_stun_packet(&datagram) {
         return UdpDatagramClassification::Stun(datagram);
     }

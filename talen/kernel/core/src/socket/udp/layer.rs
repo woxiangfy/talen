@@ -16,6 +16,7 @@ use crate::packet::{ZCPacket, new_hole_punch_packet};
 
 use super::{
     UDP_SESSION_CONNECT_TIMEOUT, UDP_SESSION_QUEUE_CAPACITY, UDP_SESSION_RESEND_INTERVAL,
+    inband::InbandReflectRegistry,
     packet::{
         EasyTierUdpPacketKind, UdpDatagramClassification, UdpSessionPacketKind,
         classify_session_udp_datagram, classify_udp_datagram,
@@ -46,6 +47,8 @@ pub(super) const UDP_SESSION_HOLE_PUNCH_PACKET_BODY_LEN: u16 = 32;
 pub struct UdpSessionLayer<S, R = NoopUdpSessionStunResponder> {
     socket: Arc<S>,
     _stun_responder: Arc<R>,
+    #[allow(dead_code)]
+    inband_probes: Option<Arc<InbandReflectRegistry>>,
     pub(super) sessions: Arc<UdpSessionRegistry>,
     classified_sessions: Arc<ClassifiedUdpSessionRegistry>,
     pub(super) classified_accepts: Arc<ClassifiedUdpSessionAccepts>,
@@ -80,6 +83,20 @@ where
     pub fn new(socket: Arc<S>) -> Self {
         Self::new_with_stun_responder(socket, Arc::new(NoopUdpSessionStunResponder))
     }
+
+    /// Layer with no STUN responder; in-band reflection probes arriving on
+    /// this socket are recorded into `inband_probes` (never answered).
+    pub fn new_with_inband_probes(
+        socket: Arc<S>,
+        inband_probes: Arc<InbandReflectRegistry>,
+    ) -> Self {
+        Self::build(
+            socket,
+            Arc::new(NoopUdpSessionStunResponder),
+            false,
+            Some(inband_probes),
+        )
+    }
 }
 
 impl<S, R> UdpSessionLayer<S, R>
@@ -88,6 +105,33 @@ where
     R: UdpSessionStunResponder<S>,
 {
     pub fn new_with_stun_responder(socket: Arc<S>, stun_responder: Arc<R>) -> Self {
+        Self::build(socket, stun_responder, true, None)
+    }
+
+    /// Explicit listener wiring: `stun_responder_enabled` gates the legacy
+    /// open STUN responder (off by default; opt in with
+    /// `flags.legacy_stun_responder`), `inband_probes` enables in-band
+    /// reflection probe recording on this socket.
+    pub fn new_with_parts(
+        socket: Arc<S>,
+        stun_responder: Arc<R>,
+        stun_responder_enabled: bool,
+        inband_probes: Option<Arc<InbandReflectRegistry>>,
+    ) -> Self {
+        Self::build(
+            socket,
+            stun_responder,
+            stun_responder_enabled,
+            inband_probes,
+        )
+    }
+
+    fn build(
+        socket: Arc<S>,
+        stun_responder: Arc<R>,
+        stun_responder_enabled: bool,
+        inband_probes: Option<Arc<InbandReflectRegistry>>,
+    ) -> Self {
         let sessions = Arc::new(DashMap::new());
         let classified_sessions = Arc::new(DashMap::new());
         let classified_accepts = create_classified_udp_session_accepts();
@@ -107,11 +151,14 @@ where
             control_tx,
             stun_responder.clone(),
             session_shutdown_tx.clone(),
+            stun_responder_enabled,
+            inband_probes.clone(),
         ));
 
         Self {
             socket,
             _stun_responder: stun_responder,
+            inband_probes,
             sessions,
             classified_sessions,
             classified_accepts,
@@ -463,6 +510,8 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
     control: mpsc::Sender<UdpSessionLayerControl>,
     stun_responder: Arc<R>,
     session_shutdown_tx: watch::Sender<bool>,
+    stun_responder_enabled: bool,
+    inband_probes: Option<Arc<InbandReflectRegistry>>,
 ) where
     S: VirtualUdpSocket,
     R: UdpSessionStunResponder<S>,
@@ -503,14 +552,24 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
             continue;
         }
         match classify_udp_datagram(payload) {
+            UdpDatagramClassification::InbandProbe { nonce } => {
+                // In-band reflection: only record the source address of a
+                // nonce registered by an authenticated peer RPC. Never answer
+                // over UDP, never allocate state for unregistered nonces.
+                if let Some(registry) = &inband_probes {
+                    registry.record_probe(&nonce, remote_addr);
+                }
+            }
             UdpDatagramClassification::Stun(datagram_payload) => {
-                spawn_stun_control_handler(
-                    socket.clone(),
-                    stun_responder.clone(),
-                    control_permits.clone(),
-                    datagram_payload.clone(),
-                    remote_addr,
-                );
+                if stun_responder_enabled {
+                    spawn_stun_control_handler(
+                        socket.clone(),
+                        stun_responder.clone(),
+                        control_permits.clone(),
+                        datagram_payload.clone(),
+                        remote_addr,
+                    );
+                }
                 dispatch_control_packet(
                     &control,
                     UdpSessionLayerControl::Stun {

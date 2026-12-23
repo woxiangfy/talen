@@ -1559,6 +1559,8 @@ async fn udp_session_recv_loop_error_closes_registered_sessions() {
         control_tx,
         Arc::new(NoopUdpSessionStunResponder),
         session_shutdown_tx,
+        true,
+        None,
     )
     .await;
 
@@ -1895,6 +1897,8 @@ async fn udp_session_recv_loop_does_not_wait_for_stun_responder() {
         control_tx,
         stun_responder.clone(),
         session_shutdown_tx,
+        true,
+        None,
     ));
 
     tokio::time::timeout(Duration::from_secs(1), stun_responder.started.notified())
