@@ -35,7 +35,7 @@ async fn idle_shared_nic_releases_name_while_registry_remains_alive() {
         registry.clone(),
     );
     first.run().await.unwrap();
-    assert_eq!(list_interface_firewall_rules(name).unwrap().len(), 8);
+    assert_eq!(list_interface_firewall_rules(name).unwrap().len(), 1);
     let cached = registry
         .lock()
         .await
@@ -66,7 +66,7 @@ async fn idle_shared_nic_releases_name_while_registry_remains_alive() {
     second.run().await.unwrap();
     assert_eq!(second.get_global_ctx().get_tun_device_name().unwrap(), name);
     let rules = list_interface_firewall_rules(name).unwrap();
-    assert_eq!(rules.len(), 8);
+    assert_eq!(rules.len(), 1);
     drop(first);
     drop(registry);
     drop(cached);

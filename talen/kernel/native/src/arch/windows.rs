@@ -4,7 +4,7 @@ use anyhow::Context;
 use network_interface::NetworkInterfaceConfig;
 use windows::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, FALSE},
+        Foundation::{ERROR_FILE_NOT_FOUND, FALSE, SysFreeString, VARIANT_TRUE},
         NetworkManagement::WindowsFirewall::{
             INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_PROFILE2_DOMAIN,
             NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN,
@@ -14,11 +14,16 @@ use windows::{
             IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SIO_UDP_CONNRESET, SOCKET,
             SOCKET_ERROR, WSAGetLastError, WSAIoctl, htonl, setsockopt,
         },
-        System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        System::{
+            Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            },
+            Ole::{
+                SafeArrayCreateVector, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+                SafeArrayPutElement,
+            },
+            Variant::{VARENUM, VARIANT, VT_ARRAY, VT_BSTR, VT_VARIANT},
         },
-        System::Ole::{SafeArrayCreateVector, SafeArrayPutElement},
-        System::Variant::{VARENUM, VARIANT, VT_ARRAY, VT_BSTR, VT_VARIANT},
     },
     core::{BOOL, BSTR},
 };
@@ -176,6 +181,178 @@ impl Drop for ComInitializer {
     }
 }
 
+const FIREWALL_RULE_GROUP: &str = "talen";
+const FIREWALL_RULE_PREFIX: &str = "talen";
+const LEGACY_FIREWALL_RULE_PREFIX: &str = "EasyTier";
+const FIREWALL_RULE_PROFILES: i32 =
+    NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0 | NET_FW_PROFILE2_DOMAIN.0;
+const FIREWALL_PROTOCOL_ANY: i32 = 256;
+
+fn firewall_direction_suffix(inbound: bool) -> &'static str {
+    if inbound { "Inbound" } else { "Outbound" }
+}
+
+fn app_rule_name(exe_path: &str, inbound: bool) -> String {
+    format!(
+        "{FIREWALL_RULE_PREFIX} {exe_path} ({})",
+        firewall_direction_suffix(inbound)
+    )
+}
+
+fn legacy_app_rule_name(exe_path: &str, inbound: bool) -> String {
+    format!(
+        "{LEGACY_FIREWALL_RULE_PREFIX} {exe_path} ({})",
+        firewall_direction_suffix(inbound)
+    )
+}
+
+fn interface_rule_name(interface_name: &str) -> String {
+    format!("{FIREWALL_RULE_PREFIX} {interface_name} (Inbound)")
+}
+
+/// Names created by older releases: one rule per protocol in both directions.
+fn legacy_interface_rule_names(interface_name: &str) -> impl Iterator<Item = String> + '_ {
+    ["TCP", "UDP", "ICMP", "ALL"]
+        .into_iter()
+        .flat_map(move |protocol| {
+            ["Inbound", "Outbound"]
+                .into_iter()
+                .map(move |direction| {
+                    format!(
+                        "{LEGACY_FIREWALL_RULE_PREFIX} {interface_name} - {protocol} Protocol ({direction})"
+                    )
+                })
+        })
+}
+
+struct ExpectedRule<'a> {
+    inbound: bool,
+    application: Option<&'a str>,
+    interface: Option<&'a str>,
+}
+
+fn rule_interfaces(rule: &INetFwRule) -> Vec<String> {
+    unsafe {
+        let Ok(interfaces) = rule.Interfaces() else {
+            return Vec::new();
+        };
+        if interfaces.Anonymous.Anonymous.vt != VARENUM(VT_ARRAY.0 | VT_VARIANT.0) {
+            return Vec::new();
+        }
+        let array = interfaces.Anonymous.Anonymous.Anonymous.parray;
+        if array.is_null() {
+            return Vec::new();
+        }
+        let Ok(lower) = SafeArrayGetLBound(array, 1) else {
+            return Vec::new();
+        };
+        let Ok(upper) = SafeArrayGetUBound(array, 1) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for index in lower..=upper {
+            let mut interface = VARIANT::default();
+            if SafeArrayGetElement(array, &index, &mut interface as *mut _ as *mut _).is_err() {
+                continue;
+            }
+            if interface.Anonymous.Anonymous.vt == VT_BSTR {
+                names.push(interface.Anonymous.Anonymous.Anonymous.bstrVal.to_string());
+                SysFreeString(&interface.Anonymous.Anonymous.Anonymous.bstrVal);
+            }
+        }
+        names
+    }
+}
+
+fn interfaces_match(rule: &INetFwRule, expected: Option<&str>) -> bool {
+    let interfaces = rule_interfaces(rule);
+    match expected {
+        // Rules without an interface filter report an empty list (or "*").
+        None => interfaces.is_empty() || (interfaces.len() == 1 && interfaces[0] == "*"),
+        Some(name) => interfaces.len() == 1 && interfaces[0].eq_ignore_ascii_case(name),
+    }
+}
+
+/// Whether an existing rule already has exactly the properties we would set.
+/// Unchanged rules are left alone so starting the node does not rewrite the
+/// firewall configuration.
+fn rule_matches(rule: &INetFwRule, expected: &ExpectedRule<'_>) -> bool {
+    unsafe {
+        let Ok(action) = rule.Action() else {
+            return false;
+        };
+        if action != NET_FW_ACTION_ALLOW {
+            return false;
+        }
+        let expected_direction = if expected.inbound {
+            NET_FW_RULE_DIR_IN
+        } else {
+            NET_FW_RULE_DIR_OUT
+        };
+        let Ok(direction) = rule.Direction() else {
+            return false;
+        };
+        if direction != expected_direction {
+            return false;
+        }
+        let Ok(enabled) = rule.Enabled() else {
+            return false;
+        };
+        if enabled != VARIANT_TRUE {
+            return false;
+        }
+        let Ok(profiles) = rule.Profiles() else {
+            return false;
+        };
+        if profiles != FIREWALL_RULE_PROFILES {
+            return false;
+        }
+        let Ok(protocol) = rule.Protocol() else {
+            return false;
+        };
+        if protocol != FIREWALL_PROTOCOL_ANY {
+            return false;
+        }
+        let Ok(grouping) = rule.Grouping() else {
+            return false;
+        };
+        if grouping.to_string() != FIREWALL_RULE_GROUP {
+            return false;
+        }
+        let wildcard = |value: windows::core::Result<BSTR>| {
+            value.map(|value| value.to_string() == "*").unwrap_or(false)
+        };
+        if !wildcard(rule.LocalPorts())
+            || !wildcard(rule.RemotePorts())
+            || !wildcard(rule.LocalAddresses())
+            || !wildcard(rule.RemoteAddresses())
+        {
+            return false;
+        }
+        let application_matches = match expected.application {
+            Some(path) => rule
+                .ApplicationName()
+                .map(|value| value.to_string().eq_ignore_ascii_case(path))
+                .unwrap_or(false),
+            None => rule
+                .ApplicationName()
+                .map(|value| value.is_empty())
+                .unwrap_or(false),
+        };
+        application_matches && interfaces_match(rule, expected.interface)
+    }
+}
+
+fn remove_rule_and_report(
+    rules: &windows::Win32::NetworkManagement::WindowsFirewall::INetFwRules,
+    rule_name: &str,
+    failures: &mut Vec<String>,
+) {
+    if let Err(error) = unsafe { rules.Remove(&BSTR::from(rule_name)) } {
+        failures.push(format!("{rule_name}: {error}"));
+    }
+}
+
 pub fn do_add_self_to_firewall_allowlist(inbound: bool) -> anyhow::Result<()> {
     let _com = ComInitializer::new()?;
     // Create firewall policy instance
@@ -187,6 +364,36 @@ pub fn do_add_self_to_firewall_allowlist(inbound: bool) -> anyhow::Result<()> {
         )
     }?;
 
+    // Set rule properties
+    let exe_path = std::env::current_exe()
+        .with_context(|| "Failed to get current executable path when adding firewall rule")?
+        .to_string_lossy()
+        .replace(r"\\?\", "");
+
+    let name = app_rule_name(&exe_path, inbound);
+    let legacy_name = legacy_app_rule_name(&exe_path, inbound);
+    let name_bstr = BSTR::from(&name);
+    let rules = unsafe { policy.Rules()? };
+
+    // Retire the rule created by older releases with the old prefix.
+    let mut legacy_failures = Vec::new();
+    remove_rule_and_report(&rules, &legacy_name, &mut legacy_failures);
+    for failure in legacy_failures {
+        tracing::warn!(%failure, "failed to remove legacy firewall rule");
+    }
+
+    let expected = ExpectedRule {
+        inbound,
+        application: Some(&exe_path),
+        interface: None,
+    };
+    if let Ok(existing) = unsafe { rules.Item(&name_bstr) } {
+        if rule_matches(&existing, &expected) {
+            tracing::debug!(%name, "firewall rule unchanged, keeping existing rule");
+            return Ok(());
+        }
+    }
+
     // Create firewall rule instance
     let rule: INetFwRule = unsafe {
         CoCreateInstance(
@@ -196,22 +403,11 @@ pub fn do_add_self_to_firewall_allowlist(inbound: bool) -> anyhow::Result<()> {
         )
     }?;
 
-    // Set rule properties
-    let exe_path = std::env::current_exe()
-        .with_context(|| "Failed to get current executable path when adding firewall rule")?
-        .to_string_lossy()
-        .replace(r"\\?\", "");
-
-    let name = BSTR::from(format!(
-        "EasyTier {} ({})",
-        exe_path,
-        if inbound { "Inbound" } else { "Outbound" }
-    ));
-    let desc = BSTR::from("Allow EasyTier to do subnet proxy and kcp proxy");
+    let desc = BSTR::from("Allow talen to do subnet proxy and kcp proxy");
     let app_path = BSTR::from(&exe_path);
 
     unsafe {
-        rule.SetName(&name)?;
+        rule.SetName(&name_bstr)?;
         rule.SetDescription(&desc)?;
         rule.SetApplicationName(&app_path)?;
         rule.SetAction(NET_FW_ACTION_ALLOW)?;
@@ -220,15 +416,12 @@ pub fn do_add_self_to_firewall_allowlist(inbound: bool) -> anyhow::Result<()> {
         } else {
             rule.SetDirection(NET_FW_RULE_DIR_OUT)?; // Allow outbound connections
         }
-        rule.SetEnabled(windows::Win32::Foundation::VARIANT_TRUE)?;
-        rule.SetProfiles(
-            NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0 | NET_FW_PROFILE2_DOMAIN.0,
-        )?;
-        rule.SetGrouping(&BSTR::from("talen"))?;
+        rule.SetEnabled(VARIANT_TRUE)?;
+        rule.SetProfiles(FIREWALL_RULE_PROFILES)?;
+        rule.SetGrouping(&BSTR::from(FIREWALL_RULE_GROUP))?;
 
         // Get rule collection and add new rule
-        let rules = policy.Rules()?;
-        rules.Remove(&name)?; // Remove existing rule with same name first
+        rules.Remove(&name_bstr)?;
         rules.Add(&rule)?;
     }
 
@@ -241,7 +434,12 @@ pub fn add_self_to_firewall_allowlist() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Add firewall rules for specified network interface to allow all traffic
+/// Allow all inbound traffic on the virtual interface.
+///
+/// The application rule only covers sockets owned by our process. ICMP replies
+/// and services of other processes reached through the virtual address need an
+/// interface-scoped rule. `ALL` already covers every protocol, so no per-protocol
+/// or outbound rules are needed.
 pub fn add_interface_to_firewall_allowlist(interface_name: &str) -> anyhow::Result<()> {
     let _com = ComInitializer::new()?;
 
@@ -254,125 +452,96 @@ pub fn add_interface_to_firewall_allowlist(interface_name: &str) -> anyhow::Resu
         )
     }?;
 
-    tracing::info!(
-        "Adding comprehensive firewall rules for interface: {}",
-        interface_name
-    );
+    let rules = unsafe { policy.Rules()? };
 
-    // Create rules for each protocol type
-    add_protocol_firewall_rules(&policy, interface_name, "TCP", Some(6))?; // TCP protocol number 6
-    tracing::debug!("Added TCP firewall rules for interface: {}", interface_name);
+    // Retire the rules created by older releases with the old prefix and the
+    // per-protocol layout.
+    let mut legacy_failures = Vec::new();
+    for legacy_name in legacy_interface_rule_names(interface_name) {
+        remove_rule_and_report(&rules, &legacy_name, &mut legacy_failures);
+    }
+    for failure in legacy_failures {
+        tracing::warn!(%failure, "failed to remove legacy firewall rule");
+    }
 
-    add_protocol_firewall_rules(&policy, interface_name, "UDP", Some(17))?; // UDP protocol number 17
-    tracing::debug!("Added UDP firewall rules for interface: {}", interface_name);
-
-    add_protocol_firewall_rules(&policy, interface_name, "ICMP", Some(1))?; // ICMP protocol number 1
-    tracing::debug!(
-        "Added ICMP firewall rules for interface: {}",
-        interface_name
-    );
-
-    // Add fallback rules for all protocols
-    add_protocol_firewall_rules(&policy, interface_name, "ALL", None)?;
-    tracing::debug!(
-        "Added fallback all-protocols rules for interface: {}",
-        interface_name
-    );
-
-    tracing::info!(
-        "Successfully created all firewall rules for interface: {}",
-        interface_name
-    );
-
-    Ok(())
-}
-
-/// Add firewall rules for a specific protocol
-fn add_protocol_firewall_rules(
-    policy: &INetFwPolicy2,
-    interface_name: &str,
-    protocol_name: &str,
-    protocol_number: Option<i32>,
-) -> anyhow::Result<()> {
-    // Create rules for both inbound and outbound traffic
-    for (is_inbound, direction_name) in [(true, "Inbound"), (false, "Outbound")] {
-        // Create firewall rule instance
-        let rule: INetFwRule = unsafe {
-            CoCreateInstance(
-                &windows::Win32::NetworkManagement::WindowsFirewall::NetFwRule,
-                None,
-                CLSCTX_ALL,
-            )
-        }?;
-
-        let rule_name = format!(
-            "EasyTier {} - {} Protocol ({})",
-            interface_name, protocol_name, direction_name
-        );
-        let description = format!(
-            "Allow {} traffic on EasyTier interface {}",
-            protocol_name, interface_name
-        );
-
-        let name_bstr = BSTR::from(&rule_name);
-        let desc_bstr = BSTR::from(&description);
-
-        unsafe {
-            rule.SetName(&name_bstr)?;
-            rule.SetDescription(&desc_bstr)?;
-            if let Some(protocol_number) = protocol_number {
-                rule.SetProtocol(protocol_number)?;
-            }
-            rule.SetAction(NET_FW_ACTION_ALLOW)?;
-
-            if is_inbound {
-                rule.SetDirection(NET_FW_RULE_DIR_IN)?;
-            } else {
-                rule.SetDirection(NET_FW_RULE_DIR_OUT)?;
-            }
-
-            rule.SetEnabled(windows::Win32::Foundation::VARIANT_TRUE)?;
-            rule.SetProfiles(
-                NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0 | NET_FW_PROFILE2_DOMAIN.0,
-            )?;
-            rule.SetGrouping(&BSTR::from("talen"))?;
-
-            // Set the interface for this rule to apply to the specific network interface
-            // According to Microsoft docs, interfaces should be represented by their friendly name
-            // We need to create a SAFEARRAY of VARIANT strings containing the interface name
-            let interface_bstr = BSTR::from(interface_name);
-
-            // Create a SAFEARRAY containing one interface name
-            let interface_array = SafeArrayCreateVector(VT_VARIANT, 0, 1);
-            if interface_array.is_null() {
-                return Err(anyhow::anyhow!("Failed to create SAFEARRAY"));
-            }
-
-            let index = 0i32;
-            let mut variant_interface = VARIANT::default();
-            (*variant_interface.Anonymous.Anonymous).vt = VT_BSTR;
-            (*variant_interface.Anonymous.Anonymous).Anonymous.bstrVal =
-                ManuallyDrop::new(interface_bstr);
-
-            SafeArrayPutElement(
-                interface_array,
-                &index as *const _,
-                &variant_interface as *const _ as *const std::ffi::c_void,
-            )?;
-
-            // Create the VARIANT that contains the SAFEARRAY
-            let mut interface_variant = VARIANT::default();
-            (*interface_variant.Anonymous.Anonymous).vt = VARENUM(VT_ARRAY.0 | VT_VARIANT.0);
-            (*interface_variant.Anonymous.Anonymous).Anonymous.parray = interface_array;
-
-            rule.SetInterfaces(&interface_variant)?;
-
-            // Get rule collection and add new rule
-            let rules = policy.Rules()?;
-            rules.Remove(&name_bstr)?; // Remove existing rule with same name first
-            rules.Add(&rule)?;
+    let rule_name = interface_rule_name(interface_name);
+    let name_bstr = BSTR::from(&rule_name);
+    let expected = ExpectedRule {
+        inbound: true,
+        application: None,
+        interface: Some(interface_name),
+    };
+    if let Ok(existing) = unsafe { rules.Item(&name_bstr) } {
+        if rule_matches(&existing, &expected) {
+            tracing::debug!(%rule_name, "firewall rule unchanged, keeping existing rule");
+            return Ok(());
         }
     }
+
+    tracing::info!("Adding firewall rule for interface: {}", interface_name);
+
+    let rule: INetFwRule = unsafe {
+        CoCreateInstance(
+            &windows::Win32::NetworkManagement::WindowsFirewall::NetFwRule,
+            None,
+            CLSCTX_ALL,
+        )
+    }?;
+    let description = format!(
+        "Allow all inbound traffic on talen interface {}",
+        interface_name
+    );
+    let desc_bstr = BSTR::from(&description);
+
+    unsafe {
+        rule.SetName(&name_bstr)?;
+        rule.SetDescription(&desc_bstr)?;
+        // Leave Protocol unset: the default (256, ANY) covers every protocol.
+        rule.SetAction(NET_FW_ACTION_ALLOW)?;
+        rule.SetDirection(NET_FW_RULE_DIR_IN)?;
+        rule.SetEnabled(VARIANT_TRUE)?;
+        rule.SetProfiles(FIREWALL_RULE_PROFILES)?;
+        rule.SetGrouping(&BSTR::from(FIREWALL_RULE_GROUP))?;
+
+        // Set the interface for this rule to apply to the specific network interface
+        // According to Microsoft docs, interfaces should be represented by their friendly name
+        // We need to create a SAFEARRAY of VARIANT strings containing the interface name
+        let interface_bstr = BSTR::from(interface_name);
+
+        // Create a SAFEARRAY containing one interface name
+        let interface_array = SafeArrayCreateVector(VT_VARIANT, 0, 1);
+        if interface_array.is_null() {
+            return Err(anyhow::anyhow!("Failed to create SAFEARRAY"));
+        }
+
+        let index = 0i32;
+        let mut variant_interface = VARIANT::default();
+        (*variant_interface.Anonymous.Anonymous).vt = VT_BSTR;
+        (*variant_interface.Anonymous.Anonymous).Anonymous.bstrVal =
+            ManuallyDrop::new(interface_bstr);
+
+        SafeArrayPutElement(
+            interface_array,
+            &index as *const _,
+            &variant_interface as *const _ as *const std::ffi::c_void,
+        )?;
+
+        // Create the VARIANT that contains the SAFEARRAY
+        let mut interface_variant = VARIANT::default();
+        (*interface_variant.Anonymous.Anonymous).vt = VARENUM(VT_ARRAY.0 | VT_VARIANT.0);
+        (*interface_variant.Anonymous.Anonymous).Anonymous.parray = interface_array;
+
+        rule.SetInterfaces(&interface_variant)?;
+
+        // Get rule collection and add new rule
+        rules.Remove(&name_bstr)?;
+        rules.Add(&rule)?;
+    }
+
+    tracing::info!(
+        "Successfully configured firewall rule for interface: {}",
+        interface_name
+    );
 
     Ok(())
 }
@@ -392,19 +561,13 @@ pub fn remove_interface_firewall_rules(interface_name: &str) -> anyhow::Result<(
     let rules = unsafe { policy.Rules()? };
     let mut failures = Vec::new();
 
-    for protocol_name in ["TCP", "UDP", "ICMP", "ALL"] {
-        for direction in ["Inbound", "Outbound"] {
-            let rule_name = format!(
-                "EasyTier {} - {} Protocol ({})",
-                interface_name, protocol_name, direction
-            );
-            let name_bstr = BSTR::from(&rule_name);
-            // Removing a missing rule succeeds. Keep trying the remaining
-            // rules on failure, but report failures to the caller.
-            if let Err(error) = unsafe { rules.Remove(&name_bstr) } {
-                failures.push(format!("{rule_name}: {error}"));
-            }
-        }
+    // Current rule name plus the names older releases created.
+    let names = std::iter::once(interface_rule_name(interface_name))
+        .chain(legacy_interface_rule_names(interface_name));
+    for rule_name in names {
+        // Removing a missing rule succeeds. Keep trying the remaining
+        // rules on failure, but report failures to the caller.
+        remove_rule_and_report(&rules, &rule_name, &mut failures);
     }
 
     anyhow::ensure!(
@@ -431,16 +594,12 @@ pub fn list_interface_firewall_rules(interface_name: &str) -> anyhow::Result<Vec
     let rules = unsafe { policy.Rules()? };
     let mut found_rules = Vec::new();
 
-    // Check protocol-specific and all-protocol rules
-    for protocol_name in ["TCP", "UDP", "ICMP", "ALL"] {
-        for direction in ["Inbound", "Outbound"] {
-            let rule_name = format!(
-                "EasyTier {} - {} Protocol ({})",
-                interface_name, protocol_name, direction
-            );
-            if check_rule_exists(&rules, &rule_name)? {
-                found_rules.push(rule_name);
-            }
+    // Check the current rule name and the names older releases created.
+    let names = std::iter::once(interface_rule_name(interface_name))
+        .chain(legacy_interface_rule_names(interface_name));
+    for rule_name in names {
+        if check_rule_exists(&rules, &rule_name)? {
+            found_rules.push(rule_name);
         }
     }
 
@@ -510,24 +669,20 @@ mod tests {
         );
 
         println!(
-            "✓ Added comprehensive firewall rules for interface: {}",
+            "✓ Added firewall rule for interface: {}",
             test_interface
         );
 
-        // Verify rules were created
+        // Verify the single rule was created with the expected name.
         let rules = list_interface_firewall_rules(test_interface).unwrap();
-        assert_eq!(rules.len(), 8);
+        let rule_name = format!("talen {} (Inbound)", test_interface);
+        assert_eq!(rules, vec![rule_name.clone()]);
         println!("Created {} firewall rules:", rules.len());
         for rule in &rules {
             println!("  - {}", rule);
         }
 
-        // Verify required protocol rules are all created
-        let expected_protocols = [("TCP", 6), ("UDP", 17), ("ICMP", 1), ("ALL", 256)];
-        let expected_directions = [
-            ("Inbound", NET_FW_RULE_DIR_IN),
-            ("Outbound", NET_FW_RULE_DIR_OUT),
-        ];
+        // Verify the rule allows all protocols inbound on the virtual interface.
         let _com = ComInitializer::new().unwrap();
         let policy: INetFwPolicy2 = unsafe {
             CoCreateInstance(
@@ -539,50 +694,35 @@ mod tests {
         };
         let collection = unsafe { policy.Rules().unwrap() };
 
-        for (protocol, number) in expected_protocols {
-            for (direction, value) in expected_directions {
-                let rule_name = format!(
-                    "EasyTier {} - {} Protocol ({})",
-                    test_interface, protocol, direction
-                );
-                assert!(
-                    rules.contains(&rule_name),
-                    "Missing required rule: {}",
-                    rule_name
-                );
-                unsafe {
-                    let rule = collection.Item(&BSTR::from(&rule_name)).unwrap();
-                    assert_eq!(rule.Protocol().unwrap(), number);
-                    assert_eq!(rule.Direction().unwrap(), value);
-                    assert_eq!(rule.Action().unwrap(), NET_FW_ACTION_ALLOW);
-                    assert_eq!(
-                        rule.Enabled().unwrap(),
-                        windows::Win32::Foundation::VARIANT_TRUE
-                    );
-                    assert_eq!(rule.Profiles().unwrap(), 7);
-                    assert!(rule.ApplicationName().unwrap().is_empty());
-                    assert_eq!(rule.LocalAddresses().unwrap().to_string(), "*");
-                    assert_eq!(rule.RemoteAddresses().unwrap().to_string(), "*");
-                    let interfaces = rule.Interfaces().unwrap();
-                    assert_eq!(
-                        interfaces.Anonymous.Anonymous.vt,
-                        VARENUM(VT_ARRAY.0 | VT_VARIANT.0)
-                    );
-                    let array = interfaces.Anonymous.Anonymous.Anonymous.parray;
-                    let index = SafeArrayGetLBound(array, 1).unwrap();
-                    assert_eq!(SafeArrayGetUBound(array, 1).unwrap(), index);
-                    let mut interface = VARIANT::default();
-                    SafeArrayGetElement(array, &index, &mut interface as *mut _ as *mut _).unwrap();
-                    assert_eq!(interface.Anonymous.Anonymous.vt, VT_BSTR);
-                    assert_eq!(
-                        interface.Anonymous.Anonymous.Anonymous.bstrVal.to_string(),
-                        test_interface
-                    );
-                }
-            }
+        unsafe {
+            let rule = collection.Item(&BSTR::from(&rule_name)).unwrap();
+            assert_eq!(rule.Protocol().unwrap(), FIREWALL_PROTOCOL_ANY);
+            assert_eq!(rule.Direction().unwrap(), NET_FW_RULE_DIR_IN);
+            assert_eq!(rule.Action().unwrap(), NET_FW_ACTION_ALLOW);
+            assert_eq!(rule.Enabled().unwrap(), VARIANT_TRUE);
+            assert_eq!(rule.Profiles().unwrap(), 7);
+            assert_eq!(rule.Grouping().unwrap().to_string(), FIREWALL_RULE_GROUP);
+            assert!(rule.ApplicationName().unwrap().is_empty());
+            assert_eq!(rule.LocalAddresses().unwrap().to_string(), "*");
+            assert_eq!(rule.RemoteAddresses().unwrap().to_string(), "*");
+            let interfaces = rule.Interfaces().unwrap();
+            assert_eq!(
+                interfaces.Anonymous.Anonymous.vt,
+                VARENUM(VT_ARRAY.0 | VT_VARIANT.0)
+            );
+            let array = interfaces.Anonymous.Anonymous.Anonymous.parray;
+            let index = SafeArrayGetLBound(array, 1).unwrap();
+            assert_eq!(SafeArrayGetUBound(array, 1).unwrap(), index);
+            let mut interface = VARIANT::default();
+            SafeArrayGetElement(array, &index, &mut interface as *mut _ as *mut _).unwrap();
+            assert_eq!(interface.Anonymous.Anonymous.vt, VT_BSTR);
+            assert_eq!(
+                interface.Anonymous.Anonymous.Anonymous.bstrVal.to_string(),
+                test_interface
+            );
         }
 
-        println!("✓ All eight protocol rules and their properties are correct");
+        println!("✓ Single all-protocol rule and its properties are correct");
 
         // Repeated starts retain the same rule names.
         add_interface_to_firewall_allowlist(test_interface).unwrap();

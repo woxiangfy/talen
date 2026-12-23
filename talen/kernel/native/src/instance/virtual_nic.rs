@@ -761,7 +761,7 @@ impl VirtualNic {
                         ifname
                     );
                     tracing::info!(
-                        "All protocols (TCP/UDP/ICMP) are now allowed on interface: {}",
+                        "All inbound protocols are now allowed on interface: {}",
                         ifname
                     );
                 }
@@ -1866,7 +1866,7 @@ mod tests {
         first.run().await.unwrap();
         let name = first.get_global_ctx().get_tun_device_name().unwrap();
         let guid = RegistryManager::find_interface_guid(&name).unwrap();
-        assert_eq!(list_interface_firewall_rules(&name).unwrap().len(), 8);
+        assert_eq!(list_interface_firewall_rules(&name).unwrap().len(), 1);
         // The resolved name is runtime state, not an explicit request to share
         // the device when this GlobalCtx next recreates its NIC.
         assert_eq!(
@@ -1911,9 +1911,9 @@ mod tests {
                 RegistryManager::find_interface_guid(&other_name).unwrap(),
                 other_guid,
             );
-            assert_eq!(list_interface_firewall_rules(&name).unwrap().len(), 8);
+            assert_eq!(list_interface_firewall_rules(&name).unwrap().len(), 1);
             restarted.clear_resources().await;
-            assert_eq!(list_interface_firewall_rules(&other_name).unwrap().len(), 8);
+            assert_eq!(list_interface_firewall_rules(&other_name).unwrap().len(), 1);
             if dev_name.is_none() {
                 assert!(list_interface_firewall_rules(&name).unwrap().is_empty());
             }
