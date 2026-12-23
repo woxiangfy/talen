@@ -860,8 +860,8 @@ impl PeerConn {
     }
 
     /// The peer's `e2e_required` declaration learned from the handshake.
-    /// Consumed by session negotiation in the next E2E milestone.
-    #[allow(dead_code)]
+    /// Combined with route/negotiation-learned declarations when evaluating
+    /// outbound E2E policy.
     pub(crate) fn remote_e2e_required(&self) -> bool {
         self.info
             .as_ref()

@@ -122,11 +122,10 @@ features.
 The main core/native path has no `prost-reflect` dependency. OSPF route
 reflection uses the focused wire editor in
 `peers/route/route_peer_wire.rs`. It retains the original encoded
-`RoutePeerInfo`, replaces only the fields credential filtering is allowed to
-change, and leaves all other top-level and nested fields intact. This is
-required so unknown fields survive mixed-version, multi-hop propagation.
-Generated Rust types remain responsible for normal message construction and
-validation.
+`RoutePeerInfo` bytes unchanged and leaves all other top-level and nested
+fields intact. This is required so unknown fields survive mixed-version,
+multi-hop propagation. Generated Rust types remain responsible for normal
+message construction and validation.
 
 Descriptor sets are still generated and embedded by `talen-proto`; removing
 runtime reflection did not remove descriptor data used by configuration and
@@ -323,7 +322,7 @@ domains, not permission for lower socket or Host layers to depend on peers.
 - peer maps and connection lifecycle;
 - ACL and whitelist decisions;
 - OSPF route calculation and graph algorithms;
-- peer and credential RPC registration;
+- peer RPC registration;
 - foreign-network admission, identity, relay, and lifecycle;
 - peer-center state and public IPv6 policy;
 - traffic metrics and peer snapshots.
@@ -687,7 +686,7 @@ configuration, management, packet-plane, or test-support interfaces.
 13. Management consumes the manager; the manager does not return management
     projections.
 14. Unknown protobuf fields in reflected route information survive forwarding
-    and credential filtering.
+    intact.
 15. Feature selection is localized at cohesive Module/Adapter boundaries.
 16. The standard runtime rejects unsupported configured capabilities. Compact
     compatibility Hosts may preserve them as runtime no-ops, but never change

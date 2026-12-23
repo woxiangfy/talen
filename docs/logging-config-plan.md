@@ -109,7 +109,7 @@ count = 10
 - **路径锚点**：
   - `instance` 条目、`file_logger.dir`、默认日志目录、默认 UI token 文件都锚定 `config.toml` 所在目录；
   - CLI 显式 `--log-dir` 仍相对当前工作目录；`service install` 记录显式 `--log-dir` 时转绝对路径（沿用 `service/mod.rs` 的 `absolute(base_dir, ...)`）；
-  - 实例文件内其它相对路径字段（如 `credential_file`）锚定实例文件自身所在目录，写入文档。
+  - 实例文件内其它相对路径字段（如 `access_control.card_store_file`）锚定实例文件自身所在目录，写入文档。
 - 合并后统一校验并给出可定位错误：非法 level、`size_mb == 0`、`count == 0`、类型错误、未知键；错误信息包含入口/实例文件路径、段名、键名。
 
 ## 4. 启动流程与生命周期

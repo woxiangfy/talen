@@ -1,6 +1,7 @@
 # 安全模式原地平滑迁移：分析报告与实施计划
 
-> 状态：**已完成实施**（S0.5–S5 已合入：连接级安全模式、能力声明与升级握手、直连/RPC/中继回退加密、接收侧判定、strict 收紧；`PeerFeatureFlag.secure_mode = 12` 与 `SecureModeConfig.strict = 4` 为兼容 proto 扩展；foreign network 采用"注册处拒绝安全模式不一致连接"消除明文）。
+> 状态：**已废弃（2026-12-19）**。整个 secure_mode / Noise / credential 栈已按 `c5d5a30`（P0 清理）删除，`PeerFeatureFlag.secure_mode = 12` 与原 credential 相关字段已 reserved；新部署与既有网络改走 `[e2e] require`（[e2e-encryption-plan.md](e2e-encryption-plan.md)）。本文仅作历史决策记录保留，不再指向现行实现。
+> 原状态（历史）：**已完成实施**（S0.5–S5 已合入：连接级安全模式、能力声明与升级握手、直连/RPC/中继回退加密、接收侧判定、strict 收紧；`PeerFeatureFlag.secure_mode = 12` 与 `SecureModeConfig.strict = 4` 为兼容 proto 扩展；foreign network 采用"注册处拒绝安全模式不一致连接"消除明文）。
 > 部署基线：**当前已部署的节点全部未启用安全模式**，全网处于纯 legacy（网络密钥加密）状态。迁移起点不是"新旧混跑"，而是"全网 legacy → 逐台开启安全模式"；本文中"老节点/未升级"同时包括"老版本二进制"和"新版本但 `secure_mode` 未启用"两种，二者对端行为一致（不声明能力、不接受 Noise）。
 > 目标：在不改虚拟 IP、不新建平行网络、不停机的前提下，把现有网络从"网络密钥加密"逐步切到"安全模式（Noise 会话）"。
 

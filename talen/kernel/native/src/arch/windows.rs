@@ -578,7 +578,7 @@ pub fn remove_interface_firewall_rules(interface_name: &str) -> anyhow::Result<(
     Ok(())
 }
 
-/// List EasyTier firewall rules for specified interface (for debugging)
+/// List current talen and legacy EasyTier firewall rules for the interface (debugging).
 #[allow(dead_code)]
 pub fn list_interface_firewall_rules(interface_name: &str) -> anyhow::Result<Vec<String>> {
     let _com = ComInitializer::new()?;

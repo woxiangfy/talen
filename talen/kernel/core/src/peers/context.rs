@@ -315,7 +315,7 @@ impl CorePeerContext {
 
     /// Builds a foreign-network context that contributes to the same
     /// instance-level metrics registry while retaining independent identity,
-    /// credential, trusted-key, event, and limiter state.
+    /// access-card, event, and limiter state.
     pub fn new_foreign(
         config: CoreRuntimeConfigStore,
         adapters: CorePeerContextAdapters,

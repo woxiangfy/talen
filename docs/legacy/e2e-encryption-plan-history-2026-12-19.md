@@ -177,7 +177,7 @@ root_key = HKDF-Expand(prk, info = "talen-e2e-session-v1", len = 32)
 - 会话方向密钥由 `SecureDatagramSession` 内部按 `et-traffic || epoch || dir` 派生：把 32B `root_key` 作为其 `root_key`，`initial_epoch = 0`，固定算法 `aes-256-gcm`。方向必须固定映射：initiator 发送用 `AToB`、接收用 `BToA`；responder 发送用 `BToA`、接收用 `AToB`。
 - 每次会话使用新的临时 X25519 密钥对；派生后及时清零临时私钥内存（尽力而为 `zeroize`）。
 - 会话对象字段：`peer_id`、`role`、`session_id`、`generation: u32`、`SecureDatagramSession`、创建时间、状态（Negotiating/Active/Previous/Expired）。
-- 重放保护/epoch：复用 [secure_datagram.rs](../talen/kernel/core/src/tunnel/secure_datagram.rs) 的 `SecureDatagramSession` 的 epoch+seq+256 窗口与 per-epoch HKDF；但必须改造：E2E 会话禁用其“持续解密失败自动 `invalidate()`”行为（否则外部垃圾包可打掉会话造成 DoS），并移除其 `is_control_packet` 对被删 `NoiseHandshake*/RelayHandshake*` 枚举的引用。
+- 重放保护/epoch：复用 [secure_datagram.rs](../../talen/kernel/core/src/tunnel/secure_datagram.rs) 的 `SecureDatagramSession` 的 epoch+seq+256 窗口与 per-epoch HKDF；但必须改造：E2E 会话禁用其“持续解密失败自动 `invalidate()`”行为（否则外部垃圾包可打掉会话造成 DoS），并移除其 `is_control_packet` 对被删 `NoiseHandshake*/RelayHandshake*` 枚举的引用。
 - **头部绑定不使用 AAD**（现有 Encryptor 后端全部以空 AAD 加密，改 trait 侵入大）：在密文内部放一个受 AEAD 保护的内层前缀，回显 `from_peer_id`/`to_peer_id`/`packet_type`/`immutable_flags`/`session_generation`；`immutable_flags` 必须屏蔽中继会改写的 `LATENCY_FIRST` 位（中继只改 `forward_counter` 与 `latency_first`），`forward_counter` 不入前缀。发送侧必须在所有可变 header 字段定稿后再封装，接收侧解密后逐字段比对，不一致即丢。
 - 会话表按 `PeerId` 索引（同网内 peer_id 唯一）；peer 掉线/PeerId 变化/路由移除时清理；配置最大会话时长与字节/包数阈值，超限触发重协商（rekey：新 `session_id` 且 generation+1，旧会话保留为 Previous 宽限期后拒绝）。双侧重协商/同时发起按 §13.3 的确定性规则收敛。
 
@@ -202,10 +202,10 @@ root_key = HKDF-Expand(prk, info = "talen-e2e-session-v1", len = 32)
 **复用现有传输标志与加密管线**
 
 - 端点用会话密钥加密 payload，并设置 `PeerManagerHeader` 的 `ENCRYPTED` 标志：
-  - 现有所有 encryptor 的 `encrypt()` 对已置 `ENCRYPTED` 的包直接跳过（例如 [aes_gcm.rs](../talen/kernel/core/src/tunnel/encrypt/aes_gcm.rs)），因此源节点后续发送路径不会二次套 network-key 加密；
+  - 现有所有 encryptor 的 `encrypt()` 对已置 `ENCRYPTED` 的包直接跳过（例如 [aes_gcm.rs](../../talen/kernel/core/src/tunnel/encrypt/aes_gcm.rs)），因此源节点后续发送路径不会二次套 network-key 加密；
   - 中继/转发节点对 `from != self && to != self` 的包只按头转发，不尝试解密；
   - 端点接收时依据策略与会话表选择 E2E 解密，不走 network-key 解密。
-- **特别注意压缩/加密阶段必须单点化**：现有 [try_compress_and_encrypt](../talen/kernel/core/src/peers/peer_manager.rs#L2625-L2640) 会**无条件先压缩再加密**；E2E 包如果已在发送前完成“压缩 + E2E 加密”并置 `ENCRYPTED`，进入该函数前必须直接跳过（既不二次压缩密文，也不二次加密），否则会破坏密文/压缩标志。实现时在函数入口对已 E2E 封装的包早退，或把压缩+封装统一收口到同一个发送出口。
+- **特别注意压缩/加密阶段必须单点化**：现有 [try_compress_and_encrypt](../../talen/kernel/core/src/peers/peer_manager.rs#L2625-L2640) 会**无条件先压缩再加密**；E2E 包如果已在发送前完成“压缩 + E2E 加密”并置 `ENCRYPTED`，进入该函数前必须直接跳过（既不二次压缩密文，也不二次加密），否则会破坏密文/压缩标志。实现时在函数入口对已 E2E 封装的包早退，或把压缩+封装统一收口到同一个发送出口。
 - 封装格式（v3 修订）：线上 payload = `[4B magic "TE2E"][1B version=1] || SecureDatagramSession 输出（密文 || StandardAeadTail）`；密文内部首部是 §13.2 定义的内层回显前缀。`SecureDatagramSession` 本身不提供线上 `session_id`/generation/算法字段，`session_id` 仅用于 RPC 应答匹配，`generation` 放在内层前缀中校验；`PeerManagerHeader` 结构不变。payload 开销为 5+14+28=47B（相对 legacy 的 28B 多 19B），需同步核算 MTU 与 `TAIL_RESERVED_SIZE`/virtual_nic 余量（见 §13.5）。
 - 压缩顺序：压缩必须在加密前。对单播：先压缩明文再 E2E 加密；对“已压缩并克隆后按目的端加密”的 fan-out 路径见 §4.5，绝不对密文做压缩。
 - 接收顺序（v3 修订）：先看 payload 是否有 `TE2E` magic+version 判定格式：
@@ -242,7 +242,7 @@ must_e2e(peer) = local.require_e2e || advertised_require_e2e(peer)
 
 ### 4.5 广播/多播与 fan-out
 
-现状：[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs) 的 `send_msg_by_ip` 在 peer 循环之前**一次性** `try_compress_and_encrypt`，然后对 `dst_peers` 逐个克隆发送。这无法对混合策略的对端分别加密。
+现状：[peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs) 的 `send_msg_by_ip` 在 peer 循环之前**一次性** `try_compress_and_encrypt`，然后对 `dst_peers` 逐个克隆发送。这无法对混合策略的对端分别加密。
 
 改造要求：
 
@@ -252,7 +252,7 @@ must_e2e(peer) = local.require_e2e || advertised_require_e2e(peer)
      - `must_e2e=true` 且有 Active 会话 → 克隆后 E2E 加密并置 `ENCRYPTED`；
      - `must_e2e=true` 无会话 → 跳过该目的端（丢弃该副本 + 计数）；
      - `must_e2e=false` → 克隆后 legacy network-key 加密（或按现有加密开关）。
-   - 这些已封装的副本送入 [peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs#L3388-L3408) 的转发/source 路径时，不得再被 `try_compress_and_encrypt` 压缩或加密（见 §4.3 早退要求）。
+   - 这些已封装的副本送入 [peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs#L3388-L3408) 的转发/source 路径时，不得再被 `try_compress_and_encrypt` 压缩或加密（见 §4.3 早退要求）。
 2. 接收侧对每个入站 Data 包按 `from_peer_id` 判定/解密，天然支持声明节点只收 E2E 副本、其他接收端收各自副本。
 3. 声明节点发送广播时，所有目的端副本都必须 E2E；不支持/无会话的目的端收不到该广播（符合“与声明节点交互必须 E2E”）。
 4. 不需要群组密钥；如未来要优化多播加密开销，可另案设计（非本方案必需）。
@@ -284,7 +284,7 @@ must_e2e(peer) = local.require_e2e || advertised_require_e2e(peer)
 
 ### 5.2 配置与 CLI
 
-- `[e2e] require = true|false`（默认 false）加入 `config`（[config/mod.rs](../talen/kernel/core/src/config/mod.rs)、TOML 解析与 config patch/API 字段按需）。
+- `[e2e] require = true|false`（默认 false）加入 `config`（[config/mod.rs](../../talen/kernel/core/src/config/mod.rs)、TOML 解析与 config patch/API 字段按需）。
 - 旧配置兼容：无 `[e2e]` 段即默认关闭；配置热更新触发声明变更回调。
 - 日志：声明生效/关闭、协商成功/失败（含原因）、会话过期/rekey，限速输出；不打印密钥/临时私钥。
 
@@ -306,7 +306,7 @@ must_e2e(peer) = local.require_e2e || advertised_require_e2e(peer)
 - 配置声明状态接口（`require_e2e()`/热更新）；
 - `E2eSessionManager`：按 `PeerId` 会话表、协商状态机、in-flight 去重、超时/退避、过期/清理；
 - X25519 临时密钥生成、transcript 编码、HMAC proof、HKDF 派生、`SecureDatagramSession` 封装/解封；
-- `E2eSessionRpc` 服务实现（注册到现有 `PeerRpcManager`），复用 [peer_rpc.rs](../talen/kernel/core/src/peers/peer_rpc.rs) 通道；
+- `E2eSessionRpc` 服务实现（注册到现有 `PeerRpcManager`），复用 [peer_rpc.rs](../../talen/kernel/core/src/peers/peer_rpc.rs) 通道；
 - 单元测试（KAT/向量、proof 失败、重放、方向密钥、角色反射、encoder 稳定性）。
 
 ### 6.2 修改点（按阶段）
@@ -322,7 +322,7 @@ must_e2e(peer) = local.require_e2e || advertised_require_e2e(peer)
 ### 6.3 现有发送路径审计清单（实现前必须逐条确认）
 
 实现 P3 时需覆盖所有可能发出 Data 类包的路径，避免旁路（v3 按代码核对后补全）：
-- `send_msg_by_ip`（本地 TUN 入站 → 路由 → 单播/广播 fan-out；fan-out 在 [peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs) 的 `PeerOutboundPacketRouter::send_msg_by_ip` 循环内，约 L3078-L3124；注意 L3029-L3041 的 `cur_to_peer_id != 0` 早退分支直接 `send_msg_internal`，必须确认/纳入策略，不能旁路）；
+- `send_msg_by_ip`（本地 TUN 入站 → 路由 → 单播/广播 fan-out；fan-out 在 [peer_manager.rs](../../talen/kernel/core/src/peers/peer_manager.rs) 的 `PeerOutboundPacketRouter::send_msg_by_ip` 循环内，约 L3078-L3124；注意 L3029-L3041 的 `cur_to_peer_id != 0` 早退分支直接 `send_msg_internal`，必须确认/纳入策略，不能旁路）；
 - `send_msg_for_proxy`（**v2 漏列**）：UDP proxy、ICMP proxy、wrapped KCP/QUIC（KcpSrc/KcpDst/QuicSrc/QuicDst）全部走这里，自己调用 `try_compress_and_encrypt`；
 - `PeerPacketRouter::handle_packet` 的 `from_peer_id == self.my_peer_id` 本机源转发分支（当前只对 `Data/KcpSrc/KcpDst` 调 `try_compress_and_encrypt`，未覆盖 `QuicSrc/QuicDst` 与 `DataWithKcp/QuicSrcModified`，需补齐；中继 `from != self && to != self` 不得触发端点加密）；
 - `try_compress_and_encrypt`：对已 E2E 封装（`TE2E` magic / 已 `ENCRYPTED`）的包必须早退跳过压缩与 network-key 加密（现有 encryptor 对已加密包虽跳过但会逐包 `warn`，必须早退）；

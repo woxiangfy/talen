@@ -20,6 +20,8 @@
 
 行为变化：开箱不打洞，`nat_type` 恒 `Unknown`，节点间按 `[[peer]]` 或中继走。启用需在 TOML 配 `stun_servers` / `tcp_stun_servers`，且**至少两个可解析地址**（`nat_type_udp()` 要求 `stun_server_count() >= 2`，配一条等于没配）。
 
+2026-12-23 带内直连 Phase 1（`83e743f`，见 `docs/inband-direct-design.md`）：公网地址观测优先走已认证成员间的 `ReflectProbe` + `TLP1` 探测（不再依赖 STUN 列表），无认证 STUN responder 默认关闭（仅 `flags.legacy_stun_responder` 开启）；打洞决策与 NAT 分类仍沿用旧逻辑，Phase 2/3 未实施。
+
 ### 1.2 用户可见品牌（2026-12-12，第二轮）
 
 | 位置 | 原值 | 现值 |

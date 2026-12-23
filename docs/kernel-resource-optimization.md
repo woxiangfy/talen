@@ -2,7 +2,7 @@
 
 > 范围：`talen/kernel/core`（`talen-core`）、`talen/kernel/native`（`talen-native`），必要时 `talen/kernel/proto`。
 > 目标：降低 CPU 占用、内存占用/分配次数、锁与原子争用、后台唤醒与定时器功耗、系统调用与数据拷贝。
-> 状态：2026-12-21 精简重整（事实截至 2026-12-20 静态分析 + Linux 实测）。P0 全部完成，P1-1 / P1-7 / P2-1 完成，P1-6 完成第一批；P1-2 暂缓；其余见第 4 节。
+> 状态：2026-12-23 更新（事实截至 2026-12-23）。P0 全部完成，P1-1 / P1-3 / P1-7 / P2-1 完成，P1-6 完成第一批；P1-2 暂缓；其余见第 4 节。
 
 ## 0. 总览
 
@@ -16,7 +16,7 @@
 | P0-4 | AES-GCM 解密失败去 `println!` | ✅ | 异常路径不再绕过日志级别刷 stdout |
 | P1-1 | 日志零分配格式化 + 缓冲落盘 | ✅ | 每事件堆分配约 5~6 次→0；文件写每行 1 次→按 64KB / 100ms 合并 |
 | P1-2 | 压缩就地写 + zstd 解压 | ⏸ 暂缓 | 复审不成立/收益不可观测，保留触发条件与已知问题 |
-| P1-3 | UDP/代理路径缓冲与拷贝 | 方案已出 | 实测往返 10 事件/71.4KB（含每响应包 64KB 零初始化）；方案见 `udp-proxy-path-optimization-plan.md` |
+| P1-3 | UDP/代理路径缓冲与拷贝 | ✅ | 往返 10 事件/71.4KB → 3 事件/~1.46KB；Linux 端到端 B 节点 CPU −2.3%~−7.0% |
 | P1-4 | smoltcp reactor 锁与扫描 | 待做 | 每轮三把锁 + 全量 socket 扫描，无 profile 证据 |
 | P1-5 | 路由表增量更新与去克隆 | 待做 | 路由同步时全量克隆重建 |
 | P1-6 | 心跳与周期任务收敛 | 🟡 第一批 | 空闲 CPU 0.12%→0.05%，vctx/s 24.5→14.6（Linux）；剩余 1s 任务绝对值已小 |
@@ -39,7 +39,7 @@
 - **第一步（低侵入，先做这个）**：dispatcher 把连续读到的包合并为一次投递。`ZCPacket::batch` 已有（`MpscTunnelReceiver::dequeue`、RPC bidirect 会展开），需要让 `tunnel/ring.rs::RingStream` 等消费侧展开 batch，或在 `RingSocketSender` 增 `push_many`（一次推进 write_index、只唤醒一次）；保持 reserved capacity、背压与保序语义。先加唤醒计数或微基准确认实际唤醒次数下降再动结构。
 - **第二步（视第一步结果）**：waker coalescing（仅消费侧已 park 时唤醒；`async_ringbuf` 目前每次 `set_write_index` 都 `AtomicWaker::wake`），或与 P2-3 合并评估同线程调度（跨线程调度退化为同线程任务，无 eventfd/futex 系统调用）。
 - **验证**：perf 对比 `eventfd_write` / `futex_wake` 占比与 dispatcher 任务占比；200M UDP 的 CPU% / pps / 丢包 / 延迟 / vctx；`RingSocket`、`RingTunnel`、`MpscTunnel`、`shared_virtual_nic` 单测；可先加 `RingSocketSender` 批量推送/唤醒次数微基准做前后对比。
-- **如果不做 multi-instance 共享 NIC 形态**：剩余项都没有 profile 证据，先跑一轮单实例 perf 再选型；候选中 P1-3 最局部（UDP 代理路径每包分配/拷贝），可先做。P1-6 剩余的 1s 任务绝对值已很小（空闲 CPU 0.05%、单项 <0.02ms/s），只对移动端/后台常驻功耗有边际价值。
+- **如果不做 multi-instance 共享 NIC 形态**：P1-3 已完成，剩余项都没有 profile 证据，先跑一轮单实例 perf 再选型（P2-2 改动面最大，P1-4/5 次之）。P1-6 剩余的 1s 任务绝对值已很小（空闲 CPU 0.05%、单项 <0.02ms/s），只对移动端/后台常驻功耗有边际价值。
 
 ## 2. 已完成项（简）
 
@@ -82,6 +82,13 @@
 - `talen/Cargo.toml` 产品 feature `aes-gcm` → `ring-crypto`（ring 已由 `endpoint-discovery` 编入，无新增依赖、`Cargo.lock` 不变）；线格式不变；同步更新 `docs/talen-design.md`、`docs/cargo-dependency-plan.md`。
 - bench `e2e_datagram`（Windows x86_64，criterion point estimate）：seal/open aes128/aes256 在 1280B/1500B 上由 900~1105ns 降至 249~389ns，加速 2.84x~3.73x（两轮复跑 −65%~−73%，p<0.05）。
 
+### P1-3 UDP 代理路径分配/拷贝（`b14184f`；记录 `3c86c31`；v0.1.13）
+
+- 仅改 `gateway/proxy/` 四个文件：接收缓冲复用 + 128 许可预算（≤8MB）、sink 同步 + `&[u8]`、请求 payload 零拷贝、响应直写 `ZCPacket` + `UdpProxyResponsePackets`、`UdpProxyRuntime` RPITIT 去 `#[async_trait]`。
+- 分配探针复测（1232B payload 往返）：10 事件 / 71428B → 3 事件 / ~1464B，拷贝 4 → 1；接收循环 65536B zeroed/packet → 0；compose 4 分片 5 事件 / 4456B。校验和与 smoltcp 位精确一致。
+- Linux netns/iperf3 端到端 A/B（D8 门槛）：B 节点 CPU rev1280 −7.0%、rev4000 −3.7%、small −2.3%；A 节点持平（耗时在 tun/栈转发，非本方案范围）；无丢包/抖动回归；1000 NAT entry RSS 持平。
+- 详案与审查记录：`docs/udp-proxy-path-optimization-plan-review.md`（§10–§11）。Phase 2（跨 crate 去 `async_trait`）未做。
+
 ## 3. 暂缓：P1-2 压缩就地写 + zstd 解压（不立项）
 
 - **结论**：不做 `compress_into(&mut BytesMut)` 就地写，也不做进程级压缩上下文共享池。
@@ -98,14 +105,6 @@
 - **方向**：合并为进程级 reaper 或 `JoinSet::join_next` 事件驱动；空闲期指数退避 + notify 唤醒；无 STUN server / 无连接 / 无活跃会话时停表；多个固定 ticker 合并到统一调度点。
 - **现状评估**：profile 剩余单项均 <0.02ms/s，空闲 CPU 已 0.05%，中等收益；对移动端/后台常驻有意义。
 - **风险**：清理延迟、探测实时性、超时语义（连接关闭、路由收敛）需逐项核对 + 长时空闲功耗/RSS 对比。
-
-### P1-3 UDP/代理路径缓冲与拷贝（方案 + 基线实测已完成，未实施）
-
-- **详案**：`docs/udp-proxy-path-optimization-plan.md`（逐点清单、实测数据、分阶段方案、验证口径）。
-- **实测基线**（Windows x86_64 release，1232B payload 单分片往返）：10 次分配 / 71 428 B / 4 次拷贝；其中接收循环每响应 datagram `vec![0; 64KB]`（alloc+zero+free 微测 1.78µs），compose 3 次分配（临时 1 260B 零初始化 + `ZCPacket` 1 296B + `Vec` 224B）。
-- **Phase 1**（仅 `gateway/proxy/` 四个文件）：接收缓冲复用 + 许可预算（常驻 ≤8MB，超限回退现状）、sink 改同步 + `&[u8]`、请求 payload 零拷贝借用（`payload_bytes` → `freeze`）、响应直写 ZCPacket + `UdpProxyResponsePackets`、`UdpProxyRuntime` 去 `#[async_trait]`。预期往返 → 3 次分配 / 1 424 B（字节 −98%），拷贝 4 → 1；每响应包省 ~2µs（主要为 64KB 清零）。
-- **Phase 2**（可选，跨 crate）：`VirtualUdpSocket` 去 `#[async_trait]` → 1 次 / 1 296 B。
-- **范围**：仅 `gateway/proxy` 的 UDP NAT 代理路径；`socket/udp/layer.rs`（UDP 会话/隧道层）不在内，另行评估。
 
 ### P1-4 smoltcp reactor 锁与 socket 扫描
 
@@ -153,7 +152,7 @@
 ## 5. 推进顺序与验证基线
 
 1. **P2-5 第一步**（shared virtual NIC 形态）：唯一有实测证据的剩余大项；视结果做第二步或与 P2-3 合流。
-2. **单实例/通用形态**：先单实例 200M UDP perf 定位，再在 P1-3（最局部）与 P2-2 之间选。
+2. **单实例/通用形态**：先单实例 200M UDP perf 定位，再在 P2-2 与 P1-4/5 之间选（P1-3 已完成）。
 3. **功耗目标（移动端/常驻）**：P1-6 剩余 1s 任务，按 profile 逐项核对超时语义后收敛。
 4. **场景触发**：大 peer 规模/路由抖动 → P1-5；smoltcp 代理并发高 → P1-4；多实例部署 → P2-3；高 PPS → P2-4。
 
@@ -178,3 +177,4 @@
 | 2026-12-20 | P1-2 复审暂缓 | — | 无代码改动 |
 | 2026-12-20 | 记录 Linux 实测与 P2-5 证据 | `60b056d` | 文档 |
 | 2026-12-21 | 精简重整 + 下一步建议 | — | 文档 |
+| 2026-12-21 | P1-3 UDP 代理路径 Phase 1 + 审查稿 | `b14184f` / `ad868e6` / `3c86c31` | 3 事件/~1464B；Linux e2e B CPU −2.3%~−7.0%；v0.1.13 已发布 |

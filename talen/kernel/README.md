@@ -23,6 +23,20 @@ Policy:
 
 ## Change log
 
+- 2026-12-23 — In-band direct Phase 1: `socket/udp/inband.rs` (`TLP1` + 16B nonce probe,
+  bounded observation table), `ReflectProbe` RPC on `UdpHolePunchRpc`, public-address
+  resolution prefers member reflection before legacy STUN, unauthenticated STUN responder
+  off by default (`flags.legacy_stun_responder` / `Common` flags 48, `PeerFeatureFlag` 14).
+- 2026-12-21 — UDP proxy path allocation optimization (Phase 1): receive buffer hoist with
+  a 128-permit budget, synchronous sink with `&[u8]`, zero-copy request payload, direct
+  `ZCPacket` response compose, `UdpProxyRuntime` RPITIT.
+- 2026-12-20 — Product AEAD backend defaults to `ring-crypto`; log path drops per-event
+  allocations and buffers rolling file writes (64KB / 100ms); Windows firewall rules
+  consolidated to one inbound interface rule plus inbound/outbound program rules.
+- 2026-12-19 — Removed the upstream secure_mode / Noise / credential stack (`c5d5a30`;
+  PacketType 13–15 / 20–21 reserved). Added `[e2e] require` data-plane sessions
+  (`E2eSessionRpc`, 22B inner-meta/suffix wire overhead) and per-node access-card
+  admission (PacketType 22–24).
 - 2026-12-16 — Added `native`'s `common::entry` module: dual-mode entry
   `config.toml` (single-instance network config vs `instance` manifest),
   strict process-level `[console_logger]` / `[file_logger]` resolution with CLI

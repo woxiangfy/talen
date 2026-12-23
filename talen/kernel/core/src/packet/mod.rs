@@ -137,7 +137,8 @@ bitflags::bitflags! {
         const EXIT_NODE = 0b0000_0100;
         const NO_PROXY = 0b0000_1000;
         const COMPRESSED = 0b0001_0000;
-        // deprecated flags, can be reused.
+        // Liveness probe/echo markers; still in use, do not reuse without
+        // updating docs/protocol.md and the liveness implementation.
         const LIVENESS_PROBE = 0b0010_0000;
         const NOT_SEND_TO_TUN = 0b0100_0000;
         const LIVENESS_ECHO = 0b1000_0000;

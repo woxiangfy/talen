@@ -48,7 +48,7 @@ pub const REASON_UNSUPPORTED_PEER: &str = "unsupported_peer";
 pub const REASON_MALFORMED: &str = "malformed";
 pub const REASON_TOO_MANY_ATTEMPTS: &str = "too_many_attempts";
 
-/// Persistence backend, mirroring `CredentialStorage`.
+/// Persistence backend for the versioned card store.
 pub trait AccessCardStorage: Send + Sync + 'static {
     fn load(&self) -> anyhow::Result<Option<String>>;
     /// Atomically replaces the previously committed card store.

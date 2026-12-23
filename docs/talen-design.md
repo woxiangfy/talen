@@ -2,13 +2,15 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | 架构评审稿（实现核对至 2026-12-12；2026-12-17 补记入口配置双模式） |
+| 文档状态 | 架构评审稿（实现核对至 2026-12-12；2026-12-17 补记入口配置双模式；2026-12-23 标注下述已变更事实） |
 | 日期 | 2026-12-12 |
 | 分析基线 | EasyTier 2.7.1（本仓库 vendored 基线） |
 | 目标产物 | Windows / Linux 单文件可执行程序，两个变体：full（内置本地管理界面）与 mini（无界面，仅基础状态） |
 | 界面形态 | 内嵌静态单页（手写 HTML/CSS/JS，无前端构建链、无第三方运行时） |
 
 > 本文只回答两个问题：整体架构长什么样、是否可行。接口契约、文件结构、依赖声明、命令行参数属于施工图，在各阶段启动时另行产出，不进入本方案。
+
+> **变更注记（2026-12-23）**：上游 secure_mode / Noise / credential 栈已于 2026-12-19 整体删除（`c5d5a30`），加密改走 `[e2e] require`（[e2e-encryption-plan.md](e2e-encryption-plan.md)）；直连准入改为节点本地接入卡（[access-cards-plan.md](access-cards-plan.md)）；控制台已新增 `events` 查询与拓扑/时间线页面（[console-p1-topology-timeline-plan.md](console-p1-topology-timeline-plan.md)）。§4 原 Noise/凭证行与 §5 的 E1 已按现状改写或标注失效；现行实现以 [protocol.md](protocol.md) 与 [core-architecture.md](core-architecture.md) 为准。
 
 ---
 
@@ -125,7 +127,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 
 | 分组 | 功能 | 控制方式 | 成本 | 决策 | 说明 |
 |---|---|---|---|---|---|
-| 内核 | Noise 握手 + x25519 + AES-GCM | 常驻 | 高 | 保留 | 互通前提；AEAD 后端 `ring-crypto` 需显式开启 |
+| 内核 | 端到端加密（`require_e2e`：X25519 + HKDF + AES-GCM） | 配置 | 中 | 保留 | `[e2e] require` 声明即用；AEAD 后端产品默认 `ring-crypto`；上游 secure_mode/Noise 栈已删除 |
 | 内核 | 中继转发（数据 / RPC） | 常驻 | 低 | 保留 | P2P 失败兜底 |
 | 内核 | 路由（延迟优先、按需 P2P） | 常驻 | 低 | 保留 | 选路质量 |
 | 内核 | MTU / 限速 / 流量统计 | 配置 | 低 | 保留 | |
@@ -169,7 +171,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 | 管理 | 日志（文件滚动 / 控制台） | feature | 低 | 保留 | `logging` 独立于 management，需显式开启 |
 | 管理 | 系统服务注册 | 项目自有 | 低 | 保留 | 开机自启 |
 | 安全 | ACL 链 / 规则 / 分组 | 常驻 | 中 | 保留 | 非 feature，内核常态代码 |
-| 安全 | 凭证认证（credential_file） | 常驻 | 中 | 保留 | 需 E1 门控解耦，见 §5 |
+| 安全 | 节点本地准入卡（`[access_control]`，2026-12-19 实施） | 配置 | 低 | 保留 | `require_card` / `verify_card_on_outbound`；卡库由内核 `easytier-cli access-card` 管理 |
 | 安全 | private_mode | 配置 | 低 | 保留 | |
 | 安全 | TCP/UDP 监听白名单 | 配置 | 低 | 保留 | |
 | 生态 | Android / iOS / 鸿蒙 / Magisk | 子 crate | 高 | 移除 | 不在本期产物内；须移出 workspace 成员 |
@@ -203,13 +205,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 
 ## 5. 内核改造面
 
-原则：**协议、加密、路由、中继一律不动**；只保留一处产品化改造 E1，范围包含模块门控与依赖解耦。
-
-| # | 改造 | 位置 | 原因 |
-|---|---|---|---|
-| E1 | 凭证存储门控解耦 | `talen/kernel/native/src/instance/config.rs`、`talen/kernel/native/src/common/mod.rs` | 该函数在无 management 构建下直接返回 `None`，凭证认证静默失效；`credential_manager` 模块整体在 management 门控下，且文件存储依赖 management 专属的 atomic-write-file |
-
-E1 的实际范围不是一处 cfg：需要把 `credential_manager` 模块移出门控、下沉或替换其唯一外部依赖、并把 `runtime_peer_credential_storage` 的 cfg 对齐到实际保留的 feature（management-rpc）。2026-12-12 已完成：模块与 cfg 对齐到 `management-rpc`，文件存储改用本模块的原子写，并带回归用例（`credential_storage_is_active_without_management_feature`）。上游 mini 未开启 management，同样处于凭证静默失效状态，可作为该改造必要性的佐证。
+原则：**协议、加密、路由、中继一律不动**。原 E1（凭证存储门控解耦）已随 2026-12-19 secure_mode / credential 栈整体删除（`c5d5a30`）而失效，当前内核改造面只保留 §4 的功能裁剪与产品层接入卡/E2E（见文首变更注记）。
 
 不需要做的改动：
 
@@ -455,7 +451,7 @@ easytier-windows-x86_64/
 | 默认特性与 CLI 依赖 | `talen/kernel/native/Cargo.toml` 中 `default` 与 `cli` 条目 |
 | 配置项全集 | `talen/kernel/core/src/config/toml.rs` |
 | 运行开关（Flags） | `talen/kernel/proto/proto/common.proto` 第 8–95 行 |
-| 凭证门控（E1） | `talen/kernel/native/src/instance/config.rs` 的 `runtime_peer_credential_storage`；模块门控见 `talen/kernel/native/src/common/mod.rs` 的 `credential_manager` |
+| 准入卡配置 | `talen/kernel/core/src/config/toml.rs` 的 `AccessControlConfig`；相对路径锚定见 `talen/kernel/native/src/common/entry.rs`；E1 原 `credential_file` 已随凭据栈删除 |
 | 实例管理与句柄 | `talen/kernel/native/src/instance/factory.rs` 的 `native_compact_instance_manager_with_runtime`；`talen/kernel/core/src/instance/manager.rs` 的 `run_network_instance` / `instances` |
 | 只读状态接口 | `talen/kernel/core/src/instance/management.rs` 的 `peer_snapshots` / `route_snapshots` / `metric_snapshots` 等 |
 | 启动入口 | `talen/kernel/native/src/easytier-core.rs`；`talen/kernel/native/src/core.rs` 为 CLI 参数定义且受 management 门控，不用作嵌入入口 |

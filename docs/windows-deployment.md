@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 适用版本 | Talen 0.1.10（内核 talen-native 2.7.1） |
+| 适用版本 | Talen 0.1.14（内核 talen-native 2.7.1） |
 | 适用系统 | Windows 10 / 11 x86_64 |
-| 产物 | `tl.exe`（约 12.9 MB，带内嵌管理页）、`tlm.exe`（无界面，不含 `ui` 特性，比 full 小约 0.2 MB） |
+| 产物 | `tl.exe`（约 13 MB，带内嵌管理页）、`tlm.exe`（无界面，不含 `ui` 特性） |
 | 文档范围 | 仅 Windows 单机与多机部署；Linux 产物不在本文范围 |
 
 ---
@@ -115,9 +115,10 @@ query endpoint: \\.\pipe\talen-node-a  (tlm status | peers | routes)
 .\tlm.exe status --pipe node-a
 .\tlm.exe peers  --pipe node-a
 .\tlm.exe routes --pipe node-a
+.\tlm.exe events --pipe node-a --limit 50
 ```
 
-三条命令都是**现查运行中的进程**，不读文件、不依赖任何后台刷新。加 `--json` 得到机器可读输出。
+前三条命令都是**现查运行中的进程**，不读文件、不依赖任何后台刷新；`events` 读取节点进程内最近 1024 条生命周期事件（最新在前，默认 50 条、上限 1024）。都支持 `--json` 得到机器可读输出。
 
 正常输出示例：
 
@@ -224,7 +225,7 @@ complete again once the global peer map fills in (10–15 s after the network se
 `config.toml` 是唯一的入口文件，按顶层是否出现 `instance` 键分两种模式：
 
 - **单实例模式**（没有 `instance` 键）：就是 4.1 的网络配置，可附加进程级日志段；
-- **manifest 多实例模式**（`instance = ["a.toml", "b.toml"]`）：入口只放实例清单与日志段，每个条目是普通网络配置文件（字段与 4.1 相同、**不含日志段**，必须显式写非空且互不重复的 `instance_name`）。`instance` 条目相对 `config.toml` 所在目录解析；实例文件内其它相对路径字段（如 `credential_file`）相对该实例文件自身所在目录解析。manifest 顶层出现网络字段、未知键、空数组、重复路径、自引用都会直接报错，任一实例文件不合法则一个实例都不启动。
+- **manifest 多实例模式**（`instance = ["a.toml", "b.toml"]`）：入口只放实例清单与日志段，每个条目是普通网络配置文件（字段与 4.1 相同、**不含日志段**，必须显式写非空且互不重复的 `instance_name`）。`instance` 条目相对 `config.toml` 所在目录解析；实例文件内其它相对路径字段（如 `card_store_file`）相对该实例文件自身所在目录解析。manifest 顶层出现网络字段、未知键、空数组、重复路径、自引用都会直接报错，任一实例文件不合法则一个实例都不启动。
 
 日志默认行为：控制台 + 文件都输出 `info`，文件写到配置文件同目录的 `talen.log`，单文件 100 MB、保留 10 个滚动文件。日志只属于入口 `config.toml`，进程级单文件（多实例混写，用 `instance_name` 区分）：
 
@@ -554,7 +555,7 @@ Get-Content .\talen-node-a.log -Tail 50
 
 ## 13. 验收清单
 
-- [ ] `.\tlm.exe -V` 输出 `tlm 0.1.10`，`.\tl.exe -V` 输出 `tl 0.1.10`
+- [ ] `.\tlm.exe -V` 输出 `tlm 0.1.14`，`.\tl.exe -V` 输出 `tl 0.1.14`
 - [ ] `.\tlm.exe --help` 首行显示 `Talen (mini)`，`.\tl.exe --help` 首行显示 `Talen (full)`
 - [ ] `status --pipe <NAME>` 显示 `running=true`、`ipv4` 正确
 - [ ] `peers --pipe <NAME>` 能列出对端明细（地址、延迟、流量、`direct`）

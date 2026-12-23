@@ -3,19 +3,20 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | 现行规范 |
-| 日期 | 2026-12-12 |
+| 日期 | 2026-12-23（同步接入卡、`require_e2e`、带内反射与 `events` 查询） |
 | 适用代码 | `talen/`（产品层）与 `talen/kernel/`（内核，EasyTier 2.7.1 基线） |
 | 文档定位 | 线协议与接口契约的速查手册，回答“字节长什么样、字段什么含义、谁负责处理” |
 
-本文只描述**已经实现并正在使用**的协议。协议语义与上游 EasyTier 保持一致，本文不引入新语义；
-与代码冲突时以代码为准，并按 §11 的规则同步修正本文。
+本文只描述**已经实现并正在使用**的协议。线格式以上游 EasyTier 2.7.1 为兼容基线，
+本仓新增语义（接入卡、`require_e2e`、带内反射）均为 additive，不改变旧路径；与代码冲突时
+以代码为准，并按 §11 的规则同步修正本文。
 
 ---
 
 ## 1. 分层总览
 
 ```text
-应用/呈现      内嵌静态页面（full）         CLI: status / peers / routes / trace
+应用/呈现      内嵌静态页面（full）         CLI: status / peers / routes / trace / events
                  |                              |
 产品查询通道    talen 本机 IPC（JSON 行协议，命名管道 / unix socket）      ← 第 6 章
                  |
@@ -25,7 +26,7 @@
                  |
 对等包          PeerManagerHeader + PacketType（数据/握手/心跳/跨网/中继） ← 第 3 章
                  |
-会话加密        每对等端会话：HKDF 派生 + AEAD + epoch/seq 重放窗口         ← 第 2 章
+端到端加密      require_e2e 会话：X25519 + HKDF + AEAD + epoch/seq 重放窗口 ← 第 5.6 节
                  |
 传输隧道        TCP 长度帧 / UDP conn 帧 / WS / QUIC / WireGuard / Ring    ← 第 1 章
 ```
@@ -36,10 +37,11 @@
 
 | 层 | 主要文件 |
 |---|---|
-| 隧道帧 / UDP 会话 | [framed.rs](../talen/kernel/core/src/tunnel/framed.rs)、[udp.rs](../talen/kernel/core/src/socket/udp/session.rs)、[packet.rs](../talen/kernel/core/src/socket/udp/packet.rs) |
+| 隧道帧 / UDP 会话 | [framed.rs](../talen/kernel/core/src/tunnel/framed.rs)、[udp.rs](../talen/kernel/core/src/socket/udp/session.rs)、[packet.rs](../talen/kernel/core/src/socket/udp/packet.rs)、[inband.rs](../talen/kernel/core/src/socket/udp/inband.rs) |
 | 对等包头 / 包类型 | [packet/mod.rs](../talen/kernel/core/src/packet/mod.rs) |
-| 握手 / 心跳 / 中继 | [peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs)、[peer_conn_ping.rs](../talen/kernel/core/src/peers/conn/peer_conn_ping.rs)、[relay_peer_map.rs](../talen/kernel/core/src/peers/relay_peer_map.rs) |
-| 会话加密 | [secure_datagram.rs](../talen/kernel/core/src/tunnel/secure_datagram.rs)、[peer_session.rs](../talen/kernel/core/src/peers/conn/peer_session.rs) |
+| 握手 / 心跳 | [peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs)、[peer_conn_ping.rs](../talen/kernel/core/src/peers/conn/peer_conn_ping.rs) |
+| 接入卡 | [access_card_manager.rs](../talen/kernel/core/src/peers/access_card_manager.rs)、[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs) |
+| 端到端加密 | [secure_datagram.rs](../talen/kernel/core/src/tunnel/secure_datagram.rs)、[e2e/manager.rs](../talen/kernel/core/src/e2e/manager.rs)、[e2e/wire.rs](../talen/kernel/core/src/e2e/wire.rs)、[e2e/rpc.rs](../talen/kernel/core/src/e2e/rpc.rs) |
 | 加密算法 | [tunnel/encrypt/](../talen/kernel/core/src/tunnel/encrypt/mod.rs) |
 | RPC | [rpc/packet.rs](../talen/kernel/core/src/rpc/packet.rs)、[rpc/service_registry.rs](../talen/kernel/core/src/rpc/service_registry.rs) |
 | 协议消息定义 | [talen/kernel/proto/proto/](../talen/kernel/proto/proto/peer_rpc.proto) |
@@ -109,6 +111,8 @@ UDP 上先有会话层（Syn/Sack/Data/Fin），再有隧道负载：
 - `Syn`/`Sack` 的 `magic` 必须成对一致，用于确认“对端确实收到并回了这个会话”。
 - 打洞包（5）必须是 16 字节体，长度不符即丢；`conn_id` 用于匹配发起方事务。
 - V4/V6 重定向包只从回环接口接受，避免被远端当作“打洞放大器”。
+- 无隧道头的裸 UDP 报文若为 `TLP1` + 16 字节 nonce（共 20 字节），按带内反射探测处理：
+  listener 只记录已登记 nonce 的来源地址、绝不回包；未登记或格式不符直接丢弃（§6.3 `ReflectProbe`）。
 
 ### 3.3 WebSocket / WireGuard / Ring / Host 隧道
 
@@ -174,10 +178,10 @@ repair : byte8 = 0x80 | count
 | 9 | RpcResp | 双向 | 对等 RPC 响应 |
 | 10 | ForeignNetworkPacket | 双向 | 跨网封装（§4.4） |
 | 11 / 12 | KcpSrc / KcpDst | 双向 | KCP 代理流，源/目的方向 |
-| 13 / 14 / 15 | NoiseHandshakeMsg1/2/3 | 双向 | 安全模式握手（§5.2） |
+| 13–15, 20 / 21 | （保留） | — | 原 Noise / 中继握手，已随 secure_mode 栈删除，编号不得复用 |
 | 16 / 17 | QuicSrc / QuicDst | 双向 | QUIC 代理流 |
 | 18 / 19 | DataWithKcpSrcModified / DataWithQuicSrcModified | 内部 | 数据包 + 源地址已改写标记，不上线到非代理对端 |
-| 20 / 21 | RelayHandshake / RelayHandshakeAck | 双向 | 中继握手（§5.5） |
+| 22 / 23 / 24 | CardAuthChallenge / CardAuthResponse / CardAuthResult | 双向 | 接入卡认证（§5.2） |
 
 约束：普通包类型必须 `< 64`；`byte 8` 的高两位被 FEC 占用。新增类型不得跨入该区间。
 
@@ -194,7 +198,7 @@ repair : byte8 = 0x80 | count
 | 0x40 | NOT_SEND_TO_TUN | 不写入本机 TUN |
 | 0x80 | LIVENESS_ECHO | 探活回声，`reserved` 为 token |
 
-`0x20/0x80` 在源码注释中标记为可复用位，但当前仍由 liveness 使用，复用前必须同步本表与实现。
+`0x20/0x80` 当前仍由 liveness 探活使用（需双方声明 `liveness-echo-v1`）；标记在进入普通处理前清除。复用前必须同步本表与实现。
 
 ### 4.4 跨网封装（ForeignNetworkPacket）
 
@@ -232,7 +236,7 @@ repair : byte8 = 0x80 | count
 
 ## 5. 连接建立与对等会话
 
-### 5.1 兼容握手（非安全模式）
+### 5.1 基础握手
 
 双方各发一个 `HandShake` 包，payload 为 `peer_rpc.HandshakeRequest`：
 
@@ -241,9 +245,11 @@ repair : byte8 = 0x80 | count
 | `magic` | 固定 `0xd1e1a5e1` |
 | `my_peer_id` | 发起方自身 peer id |
 | `version` | 固定 `1` |
-| `features` | 能力字符串列表（如 FEC 相关能力） |
+| `features` | 能力字符串列表；本仓固定声明 `talen-e2e-v1`、`access-card-v1`、`liveness-echo-v1`，启用 FEC 时另附 FEC 能力串 |
 | `network_name` | 本网络名；回包在不匹配时用 `fg-<对端声明的名字>`，避免泄露真实网络名 |
 | `network_secret_digest` | 32 字节；仅在“网络身份一致”时填真实摘要，否则全零 |
+| `card_auth_required` | 可选；发送方将在基础握手后要求对端完成接入卡认证（按连接角色取 `require_card` / `verify_card_on_outbound`，§5.2） |
+| `e2e_required` | 可选；发送方声明本端要求 E2E 数据面会话（§5.6） |
 
 流程：
 
@@ -251,58 +257,42 @@ repair : byte8 = 0x80 | count
 2. 被动方收到首包后先做接入判定（分配 peer id、校验 network），再回一个 `HandShake`。
 3. 双方以“对端包里的 peer id”作为该连接的对端标识；若与本机 peer id 相同则报 `peer id conflict`。
 4. 超时 5 秒未完成即握手失败。
+5. 握手通过后按 §5.3 顺序完成直连准入。
 
-### 5.2 安全模式握手（Noise XX）
+### 5.2 接入卡认证（access card）
 
-安全模式（`secure_mode`）下改用 Noise，参数固定：
+每个节点可独立签发准入卡；要求验卡的一方在基础握手后、`PeerMap` 注册前验证对端出示的卡，
+不依赖 `network_secret`，也不通过 OSPF 传播卡状态（设计见 [access-cards-plan.md](access-cards-plan.md)）。
+
+- 能力串 `access-card-v1`；动态需求位为 §5.1 的 `card_auth_required`（不是能力）。本端或对端任一方要求时执行；双方可同时发起，全双工收发。attached ring 连接豁免。
+- 三种包的 payload 为 protobuf（PacketType 22 / 23 / 24）：
+
+| 包 | 消息 | 字段 |
+|---|---|---|
+| 22 `CardAuthChallenge` | `CardAuthChallengePb` | `issuer_id`（16B UUID）、`challenge`（32B 随机数） |
+| 23 `CardAuthResponse` | `CardAuthResponsePb` | `card_id`（空表示无匹配出站卡）、`proof`（32B）、`challenge_echo`（回显所应答的 challenge） |
+| 24 `CardAuthResult` | `CardAuthResultPb` | `ok`、`reason`、`retryable` |
+
+- proof 计算：
 
 ```text
-Noise_XX_25519_ChaChaPoly_SHA256
-prologue = "easytier-peerconn-noise"
+LP(x) = u32_be(byte_len(x)) || x
+context = LP("talen-card-auth-v1") || LP(network_name) || LP(issuer_id)
+        || LP(holder_peer_id BE u32) || LP(issuer_peer_id BE u32)
+        || LP(card_id) || challenge          // challenge 固定 32B，不加长度前缀
+proof = HMAC-SHA256(card_secret, context)
 ```
 
-消息体为 protobuf，且整个 Noise 消息作为 `payload` 放进对应 `PacketType` 的包：
+- 验卡方检查：`card_id` 由本节点签发、状态 `active` 且未过期、challenge 属于本连接且未使用未超时、proof 恒定时间比较通过。失败且 `retryable=true` 时换发新 challenge（旧 challenge 作废）；单 challenge TTL 5 秒、整阶段 10 秒、每方向最多 3 次，超限或不可重试即关闭连接。
+- 失败原因码：`no_card`、`card_unknown`、`card_revoked`、`card_expired`、`invalid_proof`、`issuer_mismatch`、`challenge_invalid`、`timeout`、`unsupported_peer`、`malformed`、`too_many_attempts`。
+- 通过后验卡连接登记 `card_id → (peer_id, conn_id)` 绑定；撤销或到期会关闭绑定连接。卡库与签发/导入/撤销命令由内核 `easytier-cli access-card` 管理，产品 `tl` / `tlm` 不暴露该命令。
 
-| 步骤 | PacketType | 消息 | 关键字段 |
-|---|---|---|---|
-| 1 | 13 `NoiseHandshakeMsg1` | `PeerConnNoiseMsg1Pb` | `version=1`、`a_network_name`、`a_session_generation`、`a_conn_id`、`client_encryption_algorithm`、`features` |
-| 2 | 14 `NoiseHandshakeMsg2` | `PeerConnNoiseMsg2Pb` | `b_network_name`、`role_hint`、`action`、`b_session_generation`、`root_key_32`、`initial_epoch`、`b_conn_id`、`a_conn_id_echo`、`secret_proof_32`、`server_encryption_algorithm`、`features` |
-| 3 | 15 `NoiseHandshakeMsg3` | `PeerConnNoiseMsg3Pb` | `a_conn_id_echo`、`b_conn_id_echo`、`secret_proof_32`、`secret_digest`(32B) |
+### 5.3 直连准入顺序
 
-语义要点：
-
-- `role_hint`：`1` = 同网络正常加入；`2` = 网络名不匹配（此时 msg2 的 `b_network_name` 回 `fg-<a 的名字>`，且不带 `secret_proof_32`）。
-- `a_conn_id/b_conn_id` 双向回声用于绑定同一次握手，防止消息错配；不匹配立即失败。
-- `secret_proof_32` = 用 network_secret 对 Noise handshake hash 做 HMAC-SHA256，证明持有密钥。
-- `action` 取值 `Join / Sync / Create`：
-  - `Create`：服务端没有该对等端的会话，生成新 `root_key` 与 `session_generation=1`；
-  - `Join`：双方 generation 一致，复用已有会话，不重发 root key；
-  - `Sync`：generation 不一致，服务端下发当前 `root_key` 与更高的 `initial_epoch`，双方从该 epoch 重新计数。
-- 握手完成后**不再发送** `HandShake` 包；双方本地用握手结果构造等价的 `HandshakeRequest` 作为连接信息（兼容上层读取）。
-- 认证结论（`SecureAuthLevel` / `PeerIdentityType`）由 §5.3 的规则给出，并写入连接快照。
-
-超时与重试：msg2/msg3 等待均为 5 秒；失败即断开该连接。
-
-### 5.3 认证等级与身份类型
-
-`SecureAuthLevel`：
-
-| 值 | 名称 | 判定 |
-|---|---|---|
-| 0 | None | 未加密 |
-| 1 | EncryptedUnauthenticated | 已加密，但既无 proof 也无固定公钥 |
-| 2 | PeerVerified | 对端静态公钥命中固定公钥或受信列表 |
-| 3 | NetworkSecretConfirmed | `secret_proof_32` 校验通过 |
-
-`PeerIdentityType`：`Admin`（持有网络密钥）、`Credential`（受信凭据）、`SharedNode`（不同网络节点的共享接入）。
-
-判定优先级（[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs) 内矩阵）：
-
-1. proof 校验通过 → `NetworkSecretConfirmed`
-2. 固定公钥匹配 → `PeerVerified`
-3. 公钥在受信列表 → `PeerVerified`
-4. 发起方无网络密钥 → `EncryptedUnauthenticated`
-5. 其余 → 拒绝握手
+1. 基础握手完成，校验 network identity（`network_name` / `network_secret_digest`）与 peer id 冲突。
+2. E2E 直连准入：本地 `[e2e] require = true` 且对端握手未声明 `talen-e2e-v1` → 拒绝连接（attached ring 豁免）。
+3. 接入卡认证（§5.2，attached ring 豁免）；未通过不注册。
+4. 注册进 `PeerMap`，之后才参与 OSPF 路由与数据面。
 
 ### 5.4 心跳（Ping/Pong）
 
@@ -311,64 +301,51 @@ prologue = "easytier-peerconn-noise"
 | `Ping` | `seq: u32 LE`（4 字节） | 心跳请求 |
 | `Pong` | 回显同一 `seq` | 心跳应答 |
 
-- 单次等待 2 秒；连续 5 次失败判定连接不可用。
+- 单次等待 2 秒；连续 5 次失败且失败窗口达到 30 秒才判定连接不可用。
 - 心跳包走独立高优先级队列，不受数据队列拥塞影响。
-- 间隔由吞吐自适应，上限可配；`LIVENESS_PROBE/ECHO` 是心跳的补充探活，可让对端不回 `Pong` 而用回声位回应。
+- 间隔随吞吐自适应并带退避；`LIVENESS_PROBE/ECHO` 是心跳的补充探活（位见 §4.3，`reserved` 携带 token），可让对端不回 `Pong` 而用回声位回应；双方未声明 `liveness-echo-v1` 时不使用。
 
-### 5.5 中继握手（跨多跳直连）
+### 5.5 中继转发
 
-当两节点只能经中间节点转发时，使用独立的中继握手协商会话：
+中继不单独握手，也不建立逐跳会话：发送端按路由解析下一跳，由 `relay_peer_map` 逐跳转发。
+E2E 会话在源与目的端之间生效，中继只见密文且不解密/不改写载荷；未启用 E2E 时包只受网络密钥加密（§5.6）。
 
-```text
-Noise_IK_25519_ChaChaPoly_SHA256
-prologue = "easytier-relay-noise"
-```
+### 5.6 数据加密
 
-| 步骤 | PacketType | 消息 | 关键字段 |
-|---|---|---|---|
-| 1 | 20 `RelayHandshake` | `RelayNoiseMsg1Pb` | `version=1`、`a_session_generation`、`a_conn_id`、`client_encryption_algorithm` |
-| 2 | 21 `RelayHandshakeAck` | `RelayNoiseMsg2Pb` | `action`、`b_session_generation`、`root_key_32`、`initial_epoch`、`b_conn_id`、`a_conn_id_echo`、`server_encryption_algorithm` |
+**网络密钥加密（基线路径）**
 
-- IK 模式要求发起方已通过路由信息拿到对端静态公钥。
-- 单次超时 5 秒，最多 3 次尝试，退避基数 200 ms；失败期间每对等端最多缓存 32 个待发包。
-- 中继握手的包在转发路径上不加密（`should_skip_encrypt` 明确排除 20/21），会话建立后数据走 §5.6 的会话加密。
-
-### 5.6 会话密钥与数据加密
-
-每对 `(network_name, peer_id)` 一个会话，密钥材料：
-
-```text
-root_key(32B)  ← 随机生成，或由服务端在 Join/Sync/Create 中下发
-traffic_key    = HKDF-SHA256(salt=0^32, ikm=root_key,
-                             info="et-traffic" || epoch(BE u32) || dir(u8))
-dir = 0 (peer_id 较小者 → 较大者)，1 (反方向)
-```
-
-- AEAD 密钥：AES-128-GCM 取 `traffic_key[0..16]`；AES-256-GCM / ChaCha20-Poly1305 取全部 32 字节。
-- 算法由双方的 `client_encryption_algorithm` / `server_encryption_algorithm` 决定，且必须一致，否则握手失败。
-
-加密后的包布局（`payload` 区域）：
+- 密钥由 `network_secret` 直接派生：`key_128 = DefaultHasher(secret)` 迭代生成 16B；`key_256 = DefaultHasher(secret || "easytier-256bit-key")` 迭代生成 32B；具体算法见 [encrypt/mod.rs](../talen/kernel/core/src/tunnel/encrypt/mod.rs) 的 `derive_key_128/256`。
+- 算法：产品默认后端 `ring-crypto`，AES-256-GCM 为默认算法，AES-128-GCM 可选；ChaCha20 等为编译特性。整网成员共享同一密钥。
+- 加密后包布局（`payload` 区域）：
 
 ```text
 [密文][tag 16][nonce 12]
 ```
 
-- `nonce = epoch(BE u32) || seq(BE u64)`，共 12 字节，随包尾部传输，接收端直接取用。
-- `ENCRYPTED` 位标记是否已加密；会话过滤在发送前加密、接收后解密，握手包与心跳包不参与。
-- 重放保护：每方向维护 256 位滑动窗口，每个方向同时保留当前与前一个 epoch；只接受“领先不超过 3 个 epoch”的包。
-- epoch 轮换：发送满 1,000,000 包或满 10 分钟切换下一个 epoch；idle 30 秒的接收槽位被回收。
-- 失效条件：连续 10 次解密失败、对端公钥不匹配、算法不一致、会话空闲 60 秒（GC）→ 会话作废，需要重新握手。
-- `Sync` 场景下若 root key 未变，接收侧给予 5 秒“旧 epoch 宽限”，避免在途包被误丢。
+- `ENCRYPTED` 位标记是否已加密；压缩先于加密，线序为 `[压缩后密文][tag 16][nonce 12]`。
+- legacy nonce 为 12 字节：每个加密器实例随机生成 8 字节前缀 + 32 位计数器；计数回绕时改写前缀，线格式不变。
+- 中继、同网成员均可解密该层（网络级密钥），不提供端点隔离。
 
-网络级加密（非会话层）使用 `network_secret` 直接派生密钥：
+**端到端加密（`[e2e] require = true`，可选）**
+
+- 仅保护数据类包（`Data(1)`、`KcpSrc/Dst(11/12)`、`QuicSrc/Dst(16/17)`、`18/19`）；控制面（握手、心跳、接入卡、路由、RPC）走原路径，协商本身依赖 network-key 加密的 RPC 传输。
+- 声明与传播：能力串 `talen-e2e-v1` 无条件声明；`HandshakeRequest.e2e_required` 与 `PeerFeatureFlag.require_e2e = 13` 传播动态策略。`must_e2e(peer) = local.require || advertised_require`；直连时声明节点拒绝无能力串的对端。
+- 会话协商：`peer_rpc.E2eSessionRpc.Negotiate`，1 个 RTT。`auth_key = HMAC-SHA256(network_secret, "talen-e2e-auth-v1")`；请求 proof 用 `"talen-e2e-req-v2"` 覆盖请求前缀，应答 proof 用 `"talen-e2e-resp-v2"` 覆盖完整 transcript（域标签、`network_name`、双方 peer id、双方临时公钥/nonce、`session_id`、`generation`、双方 `e2e_required`、算法列表与所选算法）。先验 proof 再生成临时 X25519 密钥。
+- 密钥派生：`shared = X25519(临时私钥, 对端临时公钥)`（拒绝全零/低阶点）；`root_key = HKDF-SHA256(salt=SHA-256(transcript), ikm=shared, info="talen-e2e-session-v1")`；会话内每方向每个 epoch 的流量密钥沿用 `HKDF-SHA256(salt=0^32, ikm=root_key, info="et-traffic" || epoch(BE u32) || dir(u8))`，`dir=0` 为 `AToB`（发起方→应答方）、`1` 为反向。临时私钥、`shared`、`root_key` 用后 `zeroize`。
+- 算法：`aes-256-gcm`（默认、优先）与 `aes-128-gcm`，由应答方从发起方列表中选第一个可用项；无交集失败，不降级。
+- 数据面线格式：
 
 ```text
-key_128 = DefaultHasher(secret) 派生 16B
-key_256 = DefaultHasher(secret || "easytier-256bit-key") 派生 32B
+plaintext_payload
+  || inner_meta(14B: from_peer_id u32 | to_peer_id u32 | packet_type u8 | immutable_flags u8 | session_generation u32)
+  -> SecureDatagramSession AEAD 封装（尾部追加 tag 16B + nonce 12B）
+  || suffix_magic(8B "TE2Ev1\0\0")
 ```
 
-该路径用于“未启用安全模式”的整网加密；启用安全模式后，加密交给上面的会话层，
-压缩仍在加密前完成（[peer_manager.rs](../talen/kernel/core/src/peers/peer_manager.rs) 的发送管线）。
+- 相对 plaintext 共增 50 字节（`inner_meta` 14 + AEAD tail 28 + magic 8）；`hdr.len` 保持原 payload 长度语义不变。`immutable_flags = outer_flags & (EXIT_NODE|NO_PROXY|COMPRESSED|NOT_SEND_TO_TUN)`，解密后逐字段比对 `inner_meta`，不一致即丢。
+- 强制点：`must_e2e=true` 时发送侧无 Active 会话即丢弃（不回退 legacy），接收侧只接受 E2E 包，禁止进入 network-key 解密分支；`must_e2e=false` 时带 magic 且有会话走 E2E 解密，失败直接丢弃。本机回环与 attached ring 豁免；foreign 上下文不协商、不携带 `require_e2e`。
+- 重放保护：每方向 256 位滑动窗口，保留当前与前一个 epoch，只接受领先不超过 3 个 epoch 的包；发送满 1,000,000 包或 10 分钟轮换 epoch；空闲 30 秒的接收槽位回收。legacy 会话连续 10 次解密失败会作废；E2E 会话不因解密失败自动失效，仅丢弃并计数。
+- 生命周期（默认）：`session_max_lifetime_sec = 3600`，到期前剩余 10%（最多 5 分钟）预协商 `generation+1`；旧会话保留 `rekey_grace_sec = 30` 秒宽限；协商期间受保护 Data 进有界首包队列（16 包 / 64KB / 2s）。重试复用同一 `(session_id, generation)`，应答方幂等重发同一应答；并发发起时 `peer_id` 较小者胜出。
 
 ---
 
@@ -426,10 +403,11 @@ method_index u8 范围的方法序号
 |---|---|---|
 | `peer_rpc.OspfRouteRpc` | `SyncRouteInfo` | 路由/拓扑同步（§6.4） |
 | `peer_rpc.DirectConnectorRpc` | `GetIpList`、`SendUdpHolePunchPacket` | 查询对端地址列表、请求对端向我方地址发打洞包 |
-| `peer_rpc.UdpHolePunchRpc` | `SelectPunchListener`、`SendPunchPacketCone`、`SendPunchPacketHardSym`、`SendPunchPacketEasySym`、`SendPunchPacketBothEasySym`、`ReflectProbe` | UDP 打洞（对称/锥形 NAT 组合）；`ReflectProbe` 为带内直连的成员反射地址观测（`docs/inband-direct-design.md`） |
+| `peer_rpc.UdpHolePunchRpc` | `SelectPunchListener`、`SendPunchPacketCone`、`SendPunchPacketHardSym`、`SendPunchPacketEasySym`、`SendPunchPacketBothEasySym`、`ReflectProbe` | UDP 打洞（对称/锥形 NAT 组合）；`ReflectProbe` 为带内直连的成员反射地址观测（§3.2、[inband-direct-design.md](inband-direct-design.md)） |
 | `peer_rpc.TcpHolePunchRpc` | `ExchangeMappedAddr` | TCP 打洞地址交换 |
 | `peer_rpc.PeerCenterRpc` | `ReportPeers`、`GetGlobalPeerMap` | 上报直连邻居与延迟、拉取全局邻居图（带 digest 增量） |
 | `peer_rpc.PublicIpv6AddrRpc` | `AcquireLease`、`RenewLease`、`ReleaseLease`、`GetLease` | 公网 IPv6 前缀租约 |
+| `peer_rpc.E2eSessionRpc` | `Negotiate` | 端到端加密会话协商（§5.6） |
 | `magic_dns.MagicDnsServerRpc` | `Handshake`、`Heartbeat`、`UpdateDnsRecord`、`GetDnsRecord` | Magic DNS 记录同步 |
 
 打洞 RPC 的关键语义：
@@ -451,7 +429,7 @@ method_index u8 范围的方法序号
 |---|---|
 | `my_peer_id` / `my_session_id` | 发送方标识与本次会话号 |
 | `is_initiator` | 是否主动发起方（回包需 echo） |
-| `peer_infos` | `RoutePeerInfo` 列表，每个条目含 `peer_id`、`inst_id`、`cost`、`ipv4_addr`、`proxy_cidrs`、`hostname`、NAT 类型、`version`、`peer_route_id`、`network_length`、`ipv6_addr`、`groups`、`noise_static_pubkey`、受信凭据公钥等 |
+| `peer_infos` | `RoutePeerInfo` 列表，每个条目含 `peer_id`、`inst_id`、`cost`、`ipv4_addr`、`proxy_cidrs`、`hostname`、`udp_nat_type` / `tcp_nat_type`、`version`、`easytier_version`、`feature_flag`、`peer_route_id`、`network_length`、`quic_port`（已弃用）、`ipv6_addr`、`groups`、`ipv6_public_addr_prefix` / `ipv6_public_addr_lease`；18/19 及其旧字段名已 `reserved` |
 | `conn_info` (oneof) | `conn_bitmap`（位图压缩的邻居集合）或 `conn_peer_list`（显式列表，旧对端兼容） |
 | `foreign_network_infos` | 本节点已知的跨网条目（key=peer_id+network_name，value 含 foreign_peer_ids、secret digest、本网 peer id） |
 
@@ -495,7 +473,7 @@ method_index u8 范围的方法序号
 | `api.instance.AclManageRpcService` | 同上 | ACL 统计与白名单 |
 | `api.instance.PortForwardManageRpcService` | 同上 | 端口转发列表 |
 | `api.instance.StatsRpcService` | 同上 | 指标快照 / Prometheus 文本 |
-| `api.instance.CredentialManageRpcService` | 同上 | 凭据签发、吊销、列举、Upsert |
+| `api.instance.AccessCardManageRpcService` | 同上 | 接入卡签发、列表、撤销、更新与出站卡导入/移除（§5.2） |
 | `api.config.ConfigRpcService` | [api_config.proto](../talen/kernel/proto/proto/api_config.proto) | 配置补丁与读取 |
 | `api.logger.LoggerRpcService` | [api_logger.proto](../talen/kernel/proto/proto/api_logger.proto) | 文件日志级别读写 |
 | `api.manage.WebClientService` | [api_manage.proto](../talen/kernel/proto/proto/api_manage.proto) | 实例创建/保留/删除/采集/元信息 |
@@ -538,7 +516,7 @@ method_index u8 范围的方法序号
 
 ## 8. 产品本机查询通道（talen）
 
-这是 talen 产品层自有协议，用于 `status` / `peers` / `routes` / 探测与路径追踪，不参与节点互通。
+这是 talen 产品层自有协议，用于 `status` / `peers` / `routes` / `events` / `probe` / `trace_path`，不参与节点互通。
 
 ### 8.1 端点与生命周期
 
@@ -564,11 +542,12 @@ method_index u8 范围的方法序号
 {"op":"status"}
 {"op":"peers"}
 {"op":"routes"}
+{"op":"events"}
 {"op":"probe","peer_id":42,"instance":"node-a"}
 {"op":"trace_path","peer_id":42}
 ```
 
-`probe` / `trace_path` 的 `instance` 可省略；省略时取第一个运行中的实例。指定名称但不存在时，`probe` 报错、`trace_path` 返回 `null`。
+`probe` / `trace_path` 的 `instance` 可省略；省略时取第一个运行中的实例。指定名称但不存在时，`probe` 报错、`trace_path` 返回 `null`。`events` 没有 `instance` 参数，返回进程级事件环（所有实例，最新在前，容量 1024 条）。
 
 响应统一信封：
 
@@ -584,6 +563,7 @@ method_index u8 范围的方法序号
 | `status` | `{pid, updated_unix, instances:[{instance_id, instance_name, peer_id, hostname, running, ipv4, peer_count, direct_peer_count, listeners}]}` |
 | `peers` | `[{instance, peer_id, ipv4, hostname, cost, latency_ms, loss_rate, rx_bytes, tx_bytes, tunnel, nat, version, direct, next_hop}]` |
 | `routes` | `[{instance, peer_id, hostname, ipv4, next_hop_peer_id, cost, path_latency_ms, proxy_cidrs, version}]` |
+| `events` | `[{seq, unix_ms, instance, instance_id, category, kind, summary, peer_id?, error?, detail?}]`（最新在前；`peer_id`/`error`/`detail` 按需省略） |
 | `probe` | `{rtt_us}`（一次往返的微秒数） |
 | `trace_path` | `[peer_id...]`（由近及远的跳数序列）或 `null`（不可达） |
 
@@ -601,19 +581,21 @@ method_index u8 范围的方法序号
 
 | 项 | 值 | 位置 |
 |---|---|---|
-| 兼容/Noise 握手等待 | 5 s | peer_conn |
-| 中继握手 | 5 s × 3 次，退避基数 200 ms | relay_peer_map |
-| 心跳等待 | 2 s，连续 5 次失败断链 | peer_conn_ping |
+| 基础握手等待 | 5 s | peer_conn |
+| 接入卡认证 | challenge 5 s / 整阶段 10 s / 每方向最多 3 次 | access_card_manager、peer_conn |
+| 心跳等待 | 单次 2 s；连续 5 次失败且窗口达 30 s 断链 | peer_conn_ping |
 | TCP 帧上限 | 2000 B | framed |
 | UDP RPC 预算 | 1300 B（含隧道开销） | rpc/packet |
 | RPC 分片上限 | 32768 片 | rpc/packet |
-| 会话重放窗口 | 256 位，2 个 epoch | secure_datagram |
+| 会话重放窗口 | 256 位，2 个 epoch；领先不超过 3 个 epoch | secure_datagram |
 | epoch 轮换 | 1,000,000 包 或 10 min | secure_datagram |
-| 会话空闲回收 | 60 s | peer_session |
-| 解密失败阈值 | 10 次 | secure_datagram |
-| 打洞注册未认领过期 | 30 s | connectivity/listener |
+| 接收槽位空闲回收 | 30 s | secure_datagram |
+| 解密失败阈值 | 10 次（E2E 会话不因此失效） | secure_datagram |
+| 带内反射 claim TTL / 上限 | 200–5000 ms（夹取）/ 256 条 | socket/udp/inband |
+| E2E 会话生命周期 | 1 h（默认）；旧会话宽限 30 s；首包队列 16 包 / 64 KiB / 2 s | config/e2e |
+| E2E 协商限速 | 全局 100 次/s；每 peer 应答缓存 8 条 | e2e/manager |
+| 打洞注册未认领过期 | 30 s | connectivity/hole_punch/udp/server |
 | 本机查询超时 | 请求 5 s / 应答 5 s | talen/ipc |
-| 中继待发包缓存 | 每对等端 32 个 | relay_peer_map |
 
 ---
 
@@ -626,7 +608,7 @@ method_index u8 范围的方法序号
 3. `flags` 已分配位不得改义；新语义使用新位或新包类型。
 4. TCP 帧、UDP 隧道头的字段顺序与字节序。
 5. 握手消息的字段号；已发布字段只能新增，不能换号或改类型。
-6. `nonce = epoch(BE) || seq(BE)` 的构造方式与 AEAD tail 顺序（tag 在前、nonce 在后）。
+6. AEAD 尾部顺序（tag 在前、nonce 在后）与两套 nonce 构造：legacy 为 8B 前缀 + 4B 计数器，E2E 为 `epoch(BE u32) || seq(BE u64)`。
 
 ### 10.2 protobuf 前向兼容
 
@@ -636,14 +618,14 @@ method_index u8 范围的方法序号
 
 ### 10.3 能力协商
 
-- 连接级：`HandshakeRequest.features` / Noise 消息的 `features`。
-- 拓扑级：`common.PeerFeatureFlag`（是否公网服务器、是否接受 KCP/QUIC、是否可中继、是否支持带内直连 `support_inband_direct` 等）。
+- 连接级：`HandshakeRequest.features`（`talen-e2e-v1`、`access-card-v1`、`liveness-echo-v1` 等）。
+- 拓扑级：`common.PeerFeatureFlag`（是否公网服务器、是否接受 KCP/QUIC、是否可中继、是否要求 E2E `require_e2e`、是否支持带内直连 `support_inband_direct` 等）。
 - 控制级：`HeartbeatRequest` 的 `support_*` 位。
 - 新增能力必须“未声明即按最保守行为处理”，不允许“未声明却默认启用”。
 
 ### 10.4 版本号
 
-- 握手 `magic = 0xd1e1a5e1`，`version = 1`；中继 Noise `version = 1`。
+- 握手 `magic = 0xd1e1a5e1`，`version = 1`。
 - `RoutePeerInfo.easytier_version` 是字符串，仅用于展示与排障，不参与协议分支。
 
 ---
@@ -654,7 +636,8 @@ method_index u8 范围的方法序号
 
 1. 先改 `talen/kernel/proto/proto/*.proto` 并在本文对应章节更新字段表。
 2. 补/改单元测试：包布局（`packet/mod.rs`）、FEC 判别（`fec/wire.rs`）、会话重放与轮换
-   （`secure_datagram.rs`）、RPC 分片（`rpc/packet.rs`）。
+   （`secure_datagram.rs`）、E2E 协商与封装（`e2e/`）、接入卡（`access_card_manager.rs`、`peers/tests.rs`）、
+   RPC 分片（`rpc/packet.rs`）。
 3. 运行校验：
 
 ```text
@@ -673,6 +656,6 @@ cargo test -p talen-core --lib
 
 - IPv4 分片与 IPv6 扩展头的地址翻译不受支持；ICMP 错误报文不回译（影响 PMTU 发现）。
 - FEC 只对数据类包生效，控制包始终按普通包发送。
-- `SecureAuthLevel::None` 仅表示未加密；不能当作“已认证”。
+- legacy 网络密钥加密对同网成员与中继可见；需要端点隔离时须启用 `[e2e] require`。E2E 不防元数据（头部/包长/时序）与端点身份冒充。
 - 管理面 JSON 通道不暴露 `api.manage.WebClientService`，实例生命周期操作需走 protobuf RPC 或产品层。
-- 本文不覆盖 `archive/upstream/` 下的任何实现，也不承诺与其历史行为一致。
+- 本文不覆盖 `docs/legacy/` 下的历史设计，也不承诺与已删除的上游 secure_mode 行为一致。

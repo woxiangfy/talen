@@ -1,4 +1,8 @@
-# Inspect credential users from the CLI
+# Inspect credential users from the CLI（已废弃）
+
+> **已废弃（2026-12-19）**：`credential` CLI 服务与 `credential_manager` 已随上游 secure_mode
+> 生态整体删除（`c5d5a30`）。当前直连准入见 [protocol.md](../protocol.md) §5.2（接入卡）与
+> [access-cards-plan.md](../access-cards-plan.md)。以下内容仅作历史参考。
 
 > **Kernel capability reference.** `easytier-cli` is the upstream kernel CLI
 > and is not built by this repository; the shipped `tlm` and `tl`

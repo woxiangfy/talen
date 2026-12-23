@@ -1,5 +1,13 @@
 # EasyTier Domain Context
 
+> **Talen note (2026-12-23):** this file inherits upstream EasyTier domain context.
+> The upstream `secure_mode` / Noise / credential ecosystem was removed here on
+> 2026-12-19 (`c5d5a30`); sections describing credential grants, Secure Mode /
+> credential peers (and any legacy web-manager paths removed in this repository)
+> are historical, not current behavior. Current encryption and admission are
+> `require_e2e` and per-node access cards; see `docs/protocol.md`,
+> `docs/e2e-encryption-plan.md`, and `docs/access-cards-plan.md`.
+
 ## Module layers
 
 `talen-core` layers dependencies from `foundation` upward through the
