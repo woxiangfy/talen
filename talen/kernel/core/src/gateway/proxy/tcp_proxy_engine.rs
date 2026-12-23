@@ -327,7 +327,7 @@ impl TcpProxyEngine {
         };
 
         if new_syn {
-            tracing::info!(
+            tracing::debug!(
                 src = ?entry.src(),
                 translated_src = ?entry.translated_src,
                 real_dst = ?entry.real_dst(),

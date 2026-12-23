@@ -373,7 +373,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             );
             return;
         };
-        tracing::info!(
+        tracing::debug!(
             ?socket_addr,
             "tcp connection accepted for proxy, nat dst: {:?}",
             entry.real_dst()
@@ -426,21 +426,21 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         };
         let mut dst_stream: Box<dyn TcpProxyStream> = Box::new(dst_stream);
 
-        tracing::info!(?entry, "tcp connection to dst established");
+        tracing::debug!(?entry, "tcp connection to dst established");
         if entry.state() == TcpNatEntryState::ConnectingDst {
             entry.set_state(TcpNatEntryState::Connected);
         }
 
         let ret = copy_bidirectional(src_stream.as_mut(), dst_stream.as_mut()).await;
-        tracing::info!(nat_entry = ?entry, ret = ?ret, "nat tcp connection closed");
+        tracing::debug!(nat_entry = ?entry, ret = ?ret, "nat tcp connection closed");
 
         entry.set_state(TcpNatEntryState::ClosingSrc);
         let ret = timeout(Duration::from_secs(10), src_stream.shutdown()).await;
-        tracing::info!(nat_entry = ?entry, ret = ?ret, "src tcp stream shutdown");
+        tracing::debug!(nat_entry = ?entry, ret = ?ret, "src tcp stream shutdown");
 
         entry.set_state(TcpNatEntryState::ClosingDst);
         let ret = timeout(Duration::from_secs(10), dst_stream.shutdown()).await;
-        tracing::info!(nat_entry = ?entry, ret = ?ret, "dst tcp stream shutdown");
+        tracing::debug!(nat_entry = ?entry, ret = ?ret, "dst tcp stream shutdown");
 
         drop(src_stream);
         drop(dst_stream);
