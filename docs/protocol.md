@@ -426,7 +426,7 @@ method_index u8 范围的方法序号
 |---|---|---|
 | `peer_rpc.OspfRouteRpc` | `SyncRouteInfo` | 路由/拓扑同步（§6.4） |
 | `peer_rpc.DirectConnectorRpc` | `GetIpList`、`SendUdpHolePunchPacket` | 查询对端地址列表、请求对端向我方地址发打洞包 |
-| `peer_rpc.UdpHolePunchRpc` | `SelectPunchListener`、`SendPunchPacketCone`、`SendPunchPacketHardSym`、`SendPunchPacketEasySym`、`SendPunchPacketBothEasySym` | UDP 打洞（对称/锥形 NAT 组合） |
+| `peer_rpc.UdpHolePunchRpc` | `SelectPunchListener`、`SendPunchPacketCone`、`SendPunchPacketHardSym`、`SendPunchPacketEasySym`、`SendPunchPacketBothEasySym`、`ReflectProbe` | UDP 打洞（对称/锥形 NAT 组合）；`ReflectProbe` 为带内直连的成员反射地址观测（`docs/inband-direct-design.md`） |
 | `peer_rpc.TcpHolePunchRpc` | `ExchangeMappedAddr` | TCP 打洞地址交换 |
 | `peer_rpc.PeerCenterRpc` | `ReportPeers`、`GetGlobalPeerMap` | 上报直连邻居与延迟、拉取全局邻居图（带 digest 增量） |
 | `peer_rpc.PublicIpv6AddrRpc` | `AcquireLease`、`RenewLease`、`ReleaseLease`、`GetLease` | 公网 IPv6 前缀租约 |
@@ -441,6 +441,7 @@ method_index u8 范围的方法序号
 - `SendPunchPacketHardSym`：生日攻击式端口扫描，响应返回 `next_port_index` 供下轮续扫。
 - `SendPunchPacketEasySym`：按 `base_port_num/max_port_num/is_incremental` 指定端口区间。
 - `SendPunchPacketBothEasySym`：双方可预测 NAT；`is_busy` 表示对端正在与别的节点打洞。
+- `ReflectProbe`：请求携带 16 字节随机 nonce 与 `timeout_ms`（服务端夹取 200–5000ms），服务端按认证调用方 `src_peer_id` 登记有界观测表（上限 256 条）并返回本机 `udp_listeners`/`interface_ipv4s` 与已观测到的源地址（仅本人可读）。对应 UDP 探测包为 `TLP1` + nonce（20 字节），listener 只记录源地址、绝不回包；无认证 STUN responder 默认关闭，仅 `flags.legacy_stun_responder` 开启时恢复。
 
 ### 6.4 路由同步（SyncRouteInfo）
 
@@ -636,7 +637,7 @@ method_index u8 范围的方法序号
 ### 10.3 能力协商
 
 - 连接级：`HandshakeRequest.features` / Noise 消息的 `features`。
-- 拓扑级：`common.PeerFeatureFlag`（是否公网服务器、是否接受 KCP/QUIC、是否可中继等）。
+- 拓扑级：`common.PeerFeatureFlag`（是否公网服务器、是否接受 KCP/QUIC、是否可中继、是否支持带内直连 `support_inband_direct` 等）。
 - 控制级：`HeartbeatRequest` 的 `support_*` 位。
 - 新增能力必须“未声明即按最保守行为处理”，不允许“未声明却默认启用”。
 

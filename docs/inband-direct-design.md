@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | 设计稿，待评审；**未实施** |
+| 文档状态 | Phase 0 已评审（结论见 §10）；**Phase 1 已实施**（记录见 §12）；Phase 2/3 待实施 |
 | 日期 | 2026-12-23 |
 | 涉及范围 | `kernel/core/src/connectivity/{stun,hole_punch,direct}`、`socket/udp/{listener,layer,packet}`、`peers/route`、`proto/peer_rpc.proto`、实例配置 |
 | 关联文档 | `docs/talen-design.md`、`docs/upstream-residue.md` §1.1、`docs/protocol.md` |
@@ -218,14 +218,15 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 | 资源 | 观测表与候选列表均有容量/TTL/长度上限；检查有每对节点并发与总预算；沿用现有信号量与黑名单 |
 | 兼容路径风险 | 开放 responder 默认关闭后，若有节点被旧配置当作 STUN 服务器使用，会探测超时；迁移文档需提示：过渡期可临时开 `legacy_stun_responder` |
 
-## 10. 开放问题（评审需拍板）
+## 10. Phase 0 评审结论（2026-12-23）
 
-1. **反射点资格**：默认只允许 `is_public_server=true` 的已认证 peer，还是任意已认证 peer？（建议前者；避免向完全不可达的节点白发探测。）
-2. **是否第一版就暴露 `direct_mode` 开关**，还是只靠能力位自动选择？（建议先自动，保持配置面干净。）
-3. **反射点地址获取**：用现成 `GetIpList` 数据还是随 `ReflectProbeResponse` 一起返回？（建议后者，少一次往返且语义内聚。）
-4. **`nat` 列展示**：允许出现非枚举值的文本（如观测到的 `IP:port`）还是只映射到现有 `NatType` 枚举？涉及 UI/序列化兼容。
-5. **过渡期长度**：旧协议支持保留到哪个版本；`legacy_stun_responder` 是否需要文档/告警。
-6. **候选交换承载**：扩展 `UdpHolePunchRpc` 还是新开独立服务？涉及旧节点收到未知 RPC 的错误处理。
+1. **反射点资格**：默认优先 `is_public_server=true` 的已认证直连成员；没有公网成员时再轮换其他声明了 `support_inband_direct` 的已连成员（实测不可达则自动换下一个，不报错）。不新增配置项。
+2. **`direct_mode` 开关**：第一版不暴露，靠能力位自动选择；`legacy_stun_responder`（默认 `false`）是唯一新增开关，用于过渡期兼容旧节点把本节点当 STUN 服务器。
+3. **反射点地址获取**：随 `ReflectProbeResponse` 返回 `udp_listeners` + `interface_ipv4s`，不额外调用 `GetIpList`。
+4. **`nat` 列展示**：Phase 1 不改展示与序列化；Phase 2 再降级为观测展示。
+5. **过渡期长度**：`stun_servers` 旧路径行为不变、继续可用；`legacy_stun_responder` 默认关闭并标注弃用；具体移除版本在 Phase 3 单独评审。
+6. **候选交换承载**：统一扩展现有 `UdpHolePunchRpc`（`ReflectProbe` 为 method index 6；相应用例也复用其每 peer 令牌桶限速），不新开服务。
+7. **nonce 形态**：用 16 字节随机 nonce（128 bit）代替草案中的 `uint32 transaction_id`，降低离路猜测/重放概率；RPC 请求/响应回显该 nonce 供调用方校验。
 
 ## 11. 测试计划
 
@@ -233,3 +234,35 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 - **集成（`kernel/native/src/tests/three_node.rs` 等现有工具）**：无 STUN 配置下的反射与打洞；半途换反射点；对端不支持能力位时回退旧路径；旧节点仍按 `SendPunchPacket*` 完成打洞。
 - **回归**：`stun_servers` 显式配置仍工作；`resolve_public_addr_with_policy` 在反射失败时正确降级到 Mapped/旧 STUN；`get_udp_port_mapping` 相关的 easy-sym 分支在旧路径下不受影响。
 - **手工验收脚本**：Windows/Linux 各一 NAT 节点 + 一台公网节点，检查 `peers` 输出、日志无开放 responder 回包、抓包确认陌生 STUN 探测无响应。
+
+## 12. Phase 1 实施记录（2026-12-23）
+
+### 12.1 接口契约
+
+| 项 | 契约 |
+|---|---|
+| `common.Flags.legacy_stun_responder` | 字段号 **48**，默认 `false`；仅显式开启时 UDP listener / hole-punch socket 才回应无认证 STUN binding 请求 |
+| `common.PeerFeatureFlag.support_inband_direct` | 字段号 **14**；普通成员置 `true`，foreign-network 上下文强制 `false` |
+| `peer_rpc.UdpHolePunchRpc.ReflectProbe` | method index **6**；`ReflectProbeRequest { bytes nonce = 1; uint32 timeout_ms = 2; }`（nonce 必须 16 字节），`ReflectProbeResponse { bytes nonce = 1; repeated common.Url udp_listeners = 2; repeated common.Ipv4Addr interface_ipv4s = 3; optional common.SocketAddr observed = 4; }` |
+| 探测包线格式 | 固定 20 字节：magic `TLP1` + 16 字节 nonce（`socket/udp/inband.rs`）；长度不符或 magic 不符不识别；`data[4..8]` 与 STUN magic 不同 |
+| 观测表 | `InbandReflectRegistry`：节点级，由 `CoreListenerRuntime` 的 UDP listener 与 `CoreUdpHolePunchRuntime` 共享；TTL 夹取 `200..=5000 ms`；容量上限 `256` 条（满了拒绝新登记，过期自动回收）；`owner` 为已认证 RPC 调用方 `src_peer_id`；同一 nonce 仅 owner 可刷新/读取；首个到达的探测源地址胜出，不抖动 |
+| RPC 处理 | 复用 `UdpHolePunchRpcEndpoint` 的每 peer 令牌桶；缺 `src_peer_id` 或 nonce 非 16 字节直接拒绝；无观测表（如测试 mock/未装配）返回 `RemoteRejected` |
+| RPC 超时 | `ReflectProbe` 客户端超时 `1500 ms` |
+| 解析常量 | 每次解析最多 `4` 个反射点；登记 TTL `800 ms`；每反射点 `3` 轮探测、轮间 `80 ms` 后轮询 RPC；响应派生目标上限 `16`（过滤 unspecified/loopback/multicast 与端口 0，去重后按 SocketAddr 排序） |
+
+### 12.2 落地路径
+
+- `socket/udp/inband.rs`（新增）：探测包构造/解析、`InbandReflectRegistry` 及单测。
+- `socket/udp/packet.rs`：`classify_udp_datagram` 新增 `InbandProbe { nonce }` 分支（先于 STUN 判定）。
+- `socket/udp/layer.rs` / `listener.rs`：`UdpSessionLayer::new_with_parts(socket, responder, stun_responder_enabled, inband_probes)`；收到探测包只 `record_probe`，从不回包；STUN 回包仅在 `stun_responder_enabled` 时发生。
+- `listener/transport.rs` / `instance/mod.rs`：实例级共享 `Arc<InbandReflectRegistry>` 注入 UDP listener 与 `CoreUdpHolePunchService`；`legacy_stun_responder` 取自 `flags.legacy_stun_responder`；出站 UDP 会话层（`connectivity/transport/udp.rs`、`connectivity/direct/udp.rs`）与 raw UDP listener 默认不再开启 STUN responder。
+- `connectivity/hole_punch/udp/{runtime,server,rpc}.rs`：`UdpHolePunchSignaling/Inbound` 增加 `reflect_probe`；`UdpHolePunchRuntime` 增加 `inband_reflect_registry()` / `local_reflect_addrs()` 默认方法；`UdpHolePunchPeerSource` 增加 `inband_reflect_candidates()` 默认方法（`PeerManagerCore` 实现：直连、支持能力位、公网服务器优先）。
+- `connectivity/hole_punch/udp/binding.rs`：`resolve_public_addr` 先经 `try_inband_reflectors` 轮换尝试成员反射（发送探测 → 轮询 RPC 读观测），失败再回退 `StunSocketMapper`（`stun_servers` 旧路径）；UPnP 租约流程不变；观测成功通过 `StunInfoProvider::report_observed_public_addr` 回填 `StunInfo.public_ip`，使既有打洞客户端（NAT 类型 `Unknown` → `ConeToCone`）无需改信令即可继续执行。
+- `connectivity/stun/collector.rs`：未配置外部 STUN 的启动告警降为 debug（改为说明由带内反射提供地址）；新增 `inband_public_ip` 合入 `get_stun_info().public_ip`。
+- `peers/context.rs` / `peers/foreign_network/mod.rs`：`support_inband_direct` 声明与 foreign 降级。
+
+### 12.3 Phase 1 边界（未做，留给 Phase 2/3）
+
+- 仍未做候选交换与并行连通性检查；`get_punch_hole_method` / NAT 类型仍参与任务筛选与派发（无 STUN 配置时双方 `Unknown`，按 `ConeToCone` 旧流程执行）。
+- 无观测结果缓存（每次 `resolve_public_addr` 按需探测）；无显式“对端必须有 UDP listener”预检（响应为空则换下一个反射点）。
+- 仅 IPv4 反射；`nat` 列展示未改；反射点负载/每对限流沿用现有 RPC 令牌桶。
