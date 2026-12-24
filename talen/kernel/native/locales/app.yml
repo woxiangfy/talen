@@ -296,6 +296,24 @@ core_clap:
   tcp_stun_servers:
     en: "Override default TCP STUN servers. If unset, TCP STUN uses stun-servers when configured, otherwise default TCP STUN servers. If configured but empty, TCP STUN is disabled"
     zh-CN: "覆盖内置的默认 TCP STUN server 列表；如果未设置，TCP STUN 会优先使用 stun-servers，否则使用默认 TCP STUN server 列表；如果设置了但是为空，则禁用 TCP STUN"
+  p2p_mode:
+    en: "P2P role: off (default, no direct connection and no reflection), direct (initiate/accept direct connections), reflector (provide in-band address observation), both"
+    zh-CN: "P2P 角色：off（默认，不直连也不提供反射服务）、direct（主动/被动建立直连）、reflector（提供带内地址观测）、both（两者兼有）"
+  p2p_udp_method:
+    en: "allow in-band UDP direct connections (default true when p2p-mode contains direct; only valid for mode direct/both)"
+    zh-CN: "是否允许带内 UDP 直连（mode 为 direct/both 时默认 true；仅 mode 含 direct 时可写）"
+  p2p_tcp_method:
+    en: "allow TCP hole punching (default false; requires the tcp-hole-punch build feature and reflector TCP observation; only valid for mode direct/both)"
+    zh-CN: "是否允许 TCP 打洞（默认 false；需构建启用 tcp-hole-punch 且具备反射点 TCP 观测；仅 mode 含 direct 时可写）"
+  p2p_preconnect:
+    en: "if true, proactively punch for all eligible peers in the background; default false only punches for peers this node recently sent business data to"
+    zh-CN: "为 true 时后台预先为所有可用对端打洞；默认 false 只在本机向某对端发过业务数据后才为该对端打洞"
+  p2p_fallback:
+    en: "if true (default), fall back to relay when no direct path is available; false drops instead of relaying"
+    zh-CN: "为 true（默认）时直连不可用允许退回中继；false 表示直连不可用即丢包、不回落中继"
+  no_p2p_udp_port_mapping:
+    en: "disable automatic UDP port mapping (UPnP-IGD / NAT-PMP) for UDP direct connections"
+    zh-CN: "禁用 UDP 直连时的自动 UDP 端口映射（UPnP-IGD / NAT-PMP）"
   check_config:
     en: Check config validity without starting the network
     zh-CN: 检查配置文件的有效性并退出

@@ -8,6 +8,7 @@ use std::{
 
 use super::DhcpConfig;
 use super::E2eConfig;
+use super::P2pConfig;
 pub use super::{EncryptionAlgorithm, gateway::PortForwardConfig};
 #[cfg(feature = "rich-config-errors")]
 use ariadne::{CharSet, Config as AriadneConfig, IndexType, Label, Report, ReportKind, Source};
@@ -146,6 +147,12 @@ pub trait ConfigLoader: Send + Sync {
 
     fn get_stun_servers_v6(&self) -> Option<Vec<String>>;
     fn set_stun_servers_v6(&self, servers: Option<Vec<String>>);
+
+    /// Raw `[p2p]` section as written by the user, if present.
+    fn get_p2p_config(&self) -> Option<P2pConfig> {
+        None
+    }
+    fn set_p2p_config(&self, _config: Option<P2pConfig>) {}
 
     fn get_access_control(&self) -> Option<AccessControlConfig> {
         None
@@ -423,6 +430,9 @@ struct Config {
     #[serde(default)]
     flags: FlagsPatch,
 
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2p: Option<P2pConfig>,
+
     acl: Option<Acl>,
 
     tcp_whitelist: Option<Vec<String>>,
@@ -500,6 +510,9 @@ impl TomlConfig {
     fn config_for_dump(&self) -> Config {
         let mut config = self.config.lock().unwrap().clone();
         Self::normalize_config_source(&mut config);
+        if let Some(p2p) = config.p2p.take() {
+            config.p2p = Some(p2p.normalized_for_dump());
+        }
         config
     }
 
@@ -547,7 +560,12 @@ impl TomlConfig {
         config_str: &str,
     ) -> Result<Self, anyhow::Error> {
         let mut config = toml::de::from_str::<Config>(config_str).map_err(|err| {
-            let message = format_toml_parse_error(source_name, config_str, &err);
+            let mut message = format_toml_parse_error(source_name, config_str, &err);
+            if err.to_string().contains("tcp_stun_servers") {
+                message.push_str(
+                    "\nnote: [p2p] does not accept tcp_stun_servers; public address observation is provided by the same-network member with mode = \"reflector\"",
+                );
+            }
             anyhow::Error::new(err).context(message)
         })?;
 
@@ -976,6 +994,14 @@ impl ConfigLoader for TomlConfig {
 
     fn set_stun_servers_v6(&self, servers: Option<Vec<String>>) {
         self.config.lock().unwrap().stun_servers_v6 = servers;
+    }
+
+    fn get_p2p_config(&self) -> Option<P2pConfig> {
+        self.config.lock().unwrap().p2p.clone()
+    }
+
+    fn set_p2p_config(&self, config: Option<P2pConfig>) {
+        self.config.lock().unwrap().p2p = config;
     }
 
     fn get_access_control(&self) -> Option<AccessControlConfig> {

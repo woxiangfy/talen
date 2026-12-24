@@ -9,6 +9,7 @@ pub mod dns;
 pub mod e2e;
 mod encryption;
 pub mod gateway;
+pub mod p2p;
 pub mod peers;
 pub mod runtime;
 pub mod toml;
@@ -17,6 +18,9 @@ pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use e2e::{E2E_FEATURE, E2eAlgorithm, E2eConfig, E2eHotConfig};
 pub use encryption::EncryptionAlgorithm;
+pub use p2p::{
+    P2pConfig, P2pMode, P2pPolicy, P2pResolution, legacy_p2p_flags_present, resolve_p2p_policy,
+};
 pub use toml::AccessControlConfig;
 
 // Default STUN server lists are intentionally empty.
@@ -271,18 +275,6 @@ impl Default for PeerPolicyConfig {
             encryption_required: true,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct P2pPolicyFlags {
-    pub disable_udp_hole_punching: bool,
-    pub disable_sym_hole_punching: bool,
-    pub disable_upnp: bool,
-    pub lazy_p2p: bool,
-    pub disable_p2p: bool,
-    pub need_p2p: bool,
-    pub inband_direct: bool,
-    pub inband_reflector: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -717,15 +717,15 @@ mod tests {
                     protocol: 6,
                 }),
             ] {
-                for p2p_only in [true, false] {
+                for fallback in [false, true] {
                     let mut packet = ZCPacket::new_with_payload(b"business data");
                     packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
                     packet.flow_hash = flow_key.map(Into::into);
                     let result = send_msg_internal(
-                        &peers, &foreign, &relay, None, None, None, packet, 2, p2p_only,
+                        &peers, &foreign, &relay, None, None, None, packet, 2, fallback,
                     )
                     .await;
-                    if !direct && p2p_only {
+                    if !direct && !fallback {
                         assert!(matches!(result, Err(Error::PeerNoConnectionError(2))));
                         continue;
                     }

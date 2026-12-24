@@ -183,19 +183,63 @@ impl CoreInstanceConfig {
         host: &CoreInstanceHostConfig,
     ) -> anyhow::Result<Self> {
         let mut flags = host.runtime_flags(config.get_flags());
-        if flags.inband_reflector
-            && !config
-                .get_listeners()
-                .unwrap_or_default()
-                .iter()
-                .any(|url| url.scheme().eq_ignore_ascii_case("udp"))
-        {
-            tracing::warn!(
-                "flags.inband_reflector requires at least one udp:// listener; \
-                 disabling the in-band reflection service"
-            );
-            flags.inband_reflector = false;
+        let listener_uris = config.get_listener_uris();
+        let udp_listener_count = listener_uris
+            .iter()
+            .filter(|url| url.scheme().eq_ignore_ascii_case("udp"))
+            .count();
+        let has_udp_listener = udp_listener_count > 0;
+        let raw_p2p = config.get_p2p_config();
+        let raw_patch = config.get_flags_patch();
+        let tcp_build_supported =
+            cfg!(feature = "tcp-hole-punch") && host.tcp_hole_punching_enabled;
+        let p2p_resolution = crate::config::resolve_p2p_policy(
+            raw_p2p.as_ref(),
+            &flags,
+            &raw_patch,
+            has_udp_listener,
+            tcp_build_supported,
+        )?;
+        let p2p = p2p_resolution.policy;
+        for warning in &p2p_resolution.warnings {
+            tracing::warn!(target: "p2p", "{warning}");
         }
+        if p2p_resolution.legacy_ignored {
+            tracing::debug!(
+                target: "p2p",
+                "legacy P2P flags are ignored because [p2p] is configured"
+            );
+        }
+        if p2p_resolution.legacy_mapped {
+            tracing::info!(
+                target: "p2p",
+                "p2p: legacy flags mapped: mode={} (udp_method={}, tcp_method={}); remove deprecated flags in the next release",
+                p2p.mode,
+                p2p.allows_udp(),
+                p2p.allows_tcp()
+            );
+        }
+        tracing::info!(target: "p2p", "{}", p2p.startup_summary(udp_listener_count));
+        if p2p_resolution.defaulted_off {
+            tracing::info!(
+                target: "p2p",
+                "p2p: direct is disabled by default (mode=off); add [p2p] mode = \"direct\"/\"reflector\" if you need direct connections"
+            );
+        }
+        // Apply the resolved policy to the effective flags so downstream
+        // components keep one source of truth (the snapshot carries `p2p`
+        // explicitly; these fields preserve legacy consumers).
+        flags.inband_direct = p2p.allows_udp();
+        flags.inband_reflector = p2p.serves_reflector();
+        flags.disable_p2p = !p2p.allows_direct();
+        flags.need_p2p = false;
+        flags.disable_udp_hole_punching = false;
+        flags.disable_sym_hole_punching = false;
+        flags.disable_tcp_hole_punching = !p2p.allows_tcp();
+        flags.lazy_p2p = !p2p.preconnect;
+        flags.p2p_only = !p2p.fallback;
+        flags.disable_upnp = !p2p.udp_port_mapping_active();
+        flags.legacy_stun_responder = false;
         if flags.enable_udp_fec {
             let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
                 + if flags.enable_encryption {
@@ -284,6 +328,7 @@ impl CoreInstanceConfig {
                 hmac_secret_digest: false,
                 access_control: access_control.clone(),
                 e2e: e2e.clone(),
+                p2p,
             });
         if let Some(access_control) = &access_control {
             let policy_enabled =
@@ -374,14 +419,30 @@ impl CoreInstanceConfig {
                 provider_supported: host.public_ipv6_provider_supported,
             },
         };
-        let stun_servers = config.get_stun_servers();
+        // A configuration using the new `[p2p]` section never consumes
+        // external STUN servers: public address observation comes from
+        // same-network reflectors. Legacy configs keep the old transition.
+        let legacy_stun_allowed = raw_p2p.is_none();
+        let stun_servers = if legacy_stun_allowed {
+            config.get_stun_servers()
+        } else {
+            None
+        };
         let default_stun = StunServerConfig::default();
-        let tcp_stun_servers = config
-            .get_tcp_stun_servers()
-            .or_else(|| stun_servers.clone());
-        let udp_v6_servers = config
-            .get_stun_servers_v6()
-            .or_else(|| stun_servers.as_ref().map(|_| Vec::new()));
+        let tcp_stun_servers = if legacy_stun_allowed {
+            config
+                .get_tcp_stun_servers()
+                .or_else(|| stun_servers.clone())
+        } else {
+            None
+        };
+        let udp_v6_servers = if legacy_stun_allowed {
+            config
+                .get_stun_servers_v6()
+                .or_else(|| stun_servers.as_ref().map(|_| Vec::new()))
+        } else {
+            None
+        };
         let tcp_v6_servers = if tcp_stun_servers.is_none() && udp_v6_servers.is_none() {
             default_stun.tcp_v6_servers
         } else {
@@ -454,6 +515,7 @@ impl CoreInstanceConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{P2pMode, P2pPolicy};
 
     #[test]
     fn udp_fec_rejects_mtu_overhead_underflow() {
@@ -935,6 +997,329 @@ data_compress_algo = "Zstd"
             } else {
                 CompressionAlgoPb::None as i32
             }
+        );
+    }
+
+    #[test]
+    fn p2p_section_populates_policy_features_and_legacy_flag_mirror() {
+        let config = TomlConfig::new_from_str(
+            r#"
+listeners = ["udp://0.0.0.0:11010"]
+
+[network_identity]
+network_name = "p2p"
+network_secret = "secret"
+
+[p2p]
+mode = "direct"
+preconnect = true
+fallback = false
+udp_port_mapping = false
+"#,
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        let policy = normalized.peer.snapshot.p2p;
+        assert_eq!(policy.mode, P2pMode::Direct);
+        assert!(policy.allows_udp());
+        assert!(!policy.allows_tcp());
+        assert!(policy.preconnect);
+        assert!(!policy.fallback);
+        assert!(!policy.udp_port_mapping);
+        assert!(!policy.udp_port_mapping_active());
+
+        let features = normalized.peer.snapshot.runtime.feature_flags;
+        assert!(features.support_inband_direct);
+        assert!(features.inband_direct);
+        assert!(!features.inband_reflector);
+        assert!(!features.tcp_direct);
+        assert!(!features.disable_p2p);
+        assert!(!features.need_p2p);
+
+        let flags = &normalized.peer.snapshot.flags;
+        assert!(flags.inband_direct);
+        assert!(!flags.inband_reflector);
+        assert!(!flags.disable_p2p);
+        assert!(flags.p2p_only);
+        assert!(!flags.lazy_p2p);
+        assert!(flags.disable_upnp);
+        assert!(flags.disable_tcp_hole_punching);
+        assert!(!flags.disable_udp_hole_punching);
+        assert!(!flags.disable_sym_hole_punching);
+
+        let both = TomlConfig::new_from_str(
+            r#"
+listeners = ["udp://0.0.0.0:11010"]
+
+[network_identity]
+network_name = "p2p"
+network_secret = "secret"
+
+[p2p]
+mode = "both"
+"#,
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&both).unwrap();
+        let policy = normalized.peer.snapshot.p2p;
+        assert_eq!(policy.mode, P2pMode::Both);
+        assert!(policy.allows_udp());
+        assert!(policy.serves_reflector());
+        assert!(policy.fallback);
+        assert!(!policy.preconnect);
+        assert!(policy.udp_port_mapping);
+        let features = normalized.peer.snapshot.runtime.feature_flags;
+        assert!(features.inband_direct);
+        assert!(features.inband_reflector);
+        assert!(normalized.peer.snapshot.flags.inband_reflector);
+    }
+
+    #[test]
+    fn p2p_section_rejects_invalid_configurations() {
+        let header = "[network_identity]\nnetwork_name = \"p2p\"\nnetwork_secret = \"secret\"\n";
+        let listen_udp = "listeners = [\"udp://0.0.0.0:11010\"]\n";
+        let cases = [
+            (
+                format!("{header}[p2p]\nmode = \"reflector\"\n"),
+                "udp:// listener",
+            ),
+            (
+                format!("{listen_udp}{header}[p2p]\nmode = \"reflector\"\nudp_method = false\n"),
+                "only apply to mode",
+            ),
+            (
+                format!("{header}[p2p]\nmode = \"off\"\ntcp_method = false\n"),
+                "only apply to mode",
+            ),
+            (
+                format!(
+                    "{listen_udp}{header}[p2p]\nmode = \"direct\"\nudp_method = false\ntcp_method = false\n"
+                ),
+                "at least one of udp_method / tcp_method must be true",
+            ),
+            (
+                format!(
+                    "{listen_udp}{header}[p2p]\nmode = \"direct\"\nudp_method = false\ntcp_method = true\n"
+                ),
+                "reflector TCP observation",
+            ),
+            (
+                format!("{header}[p2p]\nmode = \"off\"\nfallback = false\n"),
+                "fallback = false requires mode",
+            ),
+            (
+                format!("{header}[p2p]\nmode = \"off\"\npreconnect = true\n"),
+                "preconnect = true requires mode",
+            ),
+        ];
+        for (text, expected) in cases {
+            let config = TomlConfig::new_from_str(&text).unwrap();
+            let error = CoreInstanceConfig::from_toml(&config)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "expected `{expected}` in `{error}` for:\n{text}"
+            );
+        }
+
+        let error = TomlConfig::new_from_str(
+            "[network_identity]\nnetwork_name = \"p2p\"\nnetwork_secret = \"secret\"\n[p2p]\nmode = \"direct\"\ntcp_stun_servers = [\"stun.example.com:3478\"]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("[p2p] does not accept tcp_stun_servers"),
+            "{error}"
+        );
+
+        let error = TomlConfig::new_from_str(
+            "[network_identity]\nnetwork_name = \"p2p\"\nnetwork_secret = \"secret\"\n[p2p]\nmode = \"both\"\nmethods = [\"udp\"]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown field"), "{error}");
+
+        let error = TomlConfig::new_from_str(
+            "[network_identity]\nnetwork_name = \"p2p\"\nnetwork_secret = \"secret\"\n[p2p]\nmode = \"sideways\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        for expected in ["off", "direct", "reflector", "both"] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn p2p_section_ignores_legacy_flags_and_external_stun() {
+        let error = TomlConfig::new_from_str(
+            r#"
+listeners = ["udp://0.0.0.0:11010"]
+stun_servers = ["external.example.com:3478"]
+tcp_stun_servers = ["tcp.external.example.com:3478"]
+
+[network_identity]
+network_name = "p2p"
+network_secret = "secret"
+
+[p2p]
+mode = "direct"
+udp_method = false
+tcp_method = true
+
+[flags]
+inband_direct = false
+disable_p2p = true
+lazy_p2p = true
+p2p_only = true
+disable_upnp = true
+"#,
+        )
+        .unwrap();
+        // tcp_method = true is rejected in P1 before any legacy/stun logic.
+        let error = CoreInstanceConfig::from_toml(&error)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("reflector TCP observation"), "{error}");
+
+        let config = TomlConfig::new_from_str(
+            r#"
+listeners = ["udp://0.0.0.0:11010"]
+stun_servers = ["external.example.com:3478"]
+tcp_stun_servers = ["tcp.external.example.com:3478"]
+
+[network_identity]
+network_name = "p2p"
+network_secret = "secret"
+
+[p2p]
+mode = "direct"
+
+[flags]
+inband_direct = false
+disable_p2p = true
+lazy_p2p = true
+p2p_only = true
+disable_upnp = true
+"#,
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        let policy = normalized.peer.snapshot.p2p;
+        assert_eq!(policy.mode, P2pMode::Direct);
+        assert!(policy.allows_udp());
+        assert!(!policy.preconnect);
+        assert!(policy.fallback);
+        assert!(policy.udp_port_mapping);
+        let features = normalized.peer.snapshot.runtime.feature_flags;
+        assert!(features.inband_direct);
+        assert!(!features.disable_p2p);
+        assert!(normalized.connectivity.stun.udp_servers.is_empty());
+        assert!(normalized.connectivity.stun.tcp_servers.is_empty());
+        assert!(normalized.connectivity.stun.udp_v6_servers.is_empty());
+    }
+
+    #[test]
+    fn legacy_flags_without_p2p_are_mapped_and_default_is_off() {
+        let default = CoreInstanceConfig::from_toml(&TomlConfig::default()).unwrap();
+        assert_eq!(default.peer.snapshot.p2p, P2pPolicy::default());
+        assert!(!default.peer.snapshot.flags.inband_direct);
+        assert!(default.peer.snapshot.flags.disable_p2p);
+        assert!(!default.peer.snapshot.runtime.feature_flags.inband_direct);
+
+        let legacy = TomlConfig::new_from_str(
+            r#"
+listeners = ["udp://0.0.0.0:11010"]
+
+[network_identity]
+network_name = "p2p"
+network_secret = "secret"
+
+[flags]
+inband_direct = true
+inband_reflector = true
+lazy_p2p = true
+p2p_only = true
+disable_upnp = true
+"#,
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&legacy).unwrap();
+        let policy = normalized.peer.snapshot.p2p;
+        assert_eq!(policy.mode, P2pMode::Both);
+        assert!(policy.allows_udp());
+        assert_eq!(policy.allows_tcp(), cfg!(feature = "tcp-hole-punch"));
+        assert!(!policy.preconnect);
+        assert!(!policy.fallback);
+        assert!(!policy.udp_port_mapping);
+        let features = normalized.peer.snapshot.runtime.feature_flags;
+        assert!(features.inband_direct);
+        assert!(features.inband_reflector);
+        assert!(!features.disable_p2p);
+        assert!(!features.need_p2p);
+        assert_eq!(features.tcp_direct, cfg!(feature = "tcp-hole-punch"));
+    }
+
+    #[cfg(feature = "config-write")]
+    #[test]
+    fn p2p_dump_reload_roundtrip_keeps_effective_policy() {
+        let config = TomlConfig::new_from_str(
+            r#"
+listeners = ["udp://0.0.0.0:11010"]
+
+[network_identity]
+network_name = "p2p"
+network_secret = "secret"
+
+[p2p]
+mode = "direct"
+preconnect = true
+fallback = false
+udp_port_mapping = false
+"#,
+        )
+        .unwrap();
+        let before = CoreInstanceConfig::from_toml(&config)
+            .unwrap()
+            .peer
+            .snapshot
+            .p2p;
+        let dumped = config.dump();
+        assert!(dumped.contains("[p2p]"), "{dumped}");
+        assert!(dumped.contains("mode = \"direct\""), "{dumped}");
+        assert!(dumped.contains("preconnect = true"), "{dumped}");
+        assert!(dumped.contains("fallback = false"), "{dumped}");
+        assert!(dumped.contains("udp_port_mapping = false"), "{dumped}");
+        let reloaded = TomlConfig::new_from_str(&dumped).unwrap();
+        let after = CoreInstanceConfig::from_toml(&reloaded)
+            .unwrap()
+            .peer
+            .snapshot
+            .p2p;
+        assert_eq!(before, after);
+
+        let explicit_off = TomlConfig::new_from_str(
+            r#"
+[network_identity]
+network_name = "p2p"
+network_secret = "secret"
+
+[p2p]
+mode = "off"
+"#,
+        )
+        .unwrap();
+        let dumped = explicit_off.dump();
+        assert!(dumped.contains("[p2p]"), "{dumped}");
+        assert!(dumped.contains("mode = \"off\""), "{dumped}");
+        let reloaded = TomlConfig::new_from_str(&dumped).unwrap();
+        assert_eq!(
+            CoreInstanceConfig::from_toml(&reloaded)
+                .unwrap()
+                .peer
+                .snapshot
+                .p2p,
+            P2pPolicy::default()
         );
     }
 }

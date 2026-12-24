@@ -33,34 +33,50 @@ impl BackOff {
     }
 }
 
+/// Whether `peer` explicitly participates in direct connections.
+///
+/// `allow_public_server = false` excludes public relay/reflector members from
+/// being punching targets. Peers that advertise `disable_p2p` (legacy
+/// `mode = "off"`) are never targeted; legacy `need_p2p` no longer overrides
+/// either side's configuration.
+pub fn peer_allows_direct(
+    feature_flag: Option<&PeerFeatureFlag>,
+    allow_public_server: bool,
+) -> bool {
+    feature_flag
+        .is_some_and(|flag| (allow_public_server || !flag.is_public_server) && !flag.disable_p2p)
+}
+
+/// UDP in-band direct requires both sides to opt in (`inband_direct` bit).
+pub fn should_try_udp_direct(flag: Option<&PeerFeatureFlag>, allow_public_server: bool) -> bool {
+    peer_allows_direct(flag, allow_public_server)
+        && flag.is_some_and(|flag| flag.support_inband_direct && flag.inband_direct)
+}
+
+/// TCP direct requires both sides to opt in (`tcp_direct` bit).
+pub fn should_try_tcp_direct(flag: Option<&PeerFeatureFlag>, allow_public_server: bool) -> bool {
+    peer_allows_direct(flag, allow_public_server) && flag.is_some_and(|flag| flag.tcp_direct)
+}
+
+/// Generic direct-connect eligibility for a peer (method-agnostic).
 pub fn should_try_p2p_with_peer(
     feature_flag: Option<&PeerFeatureFlag>,
     allow_public_server: bool,
-    local_disable_p2p: bool,
-    local_need_p2p: bool,
+    local_allows_direct: bool,
 ) -> bool {
-    feature_flag
-        .map(|flag| {
-            (allow_public_server || !flag.is_public_server)
-                && (!local_disable_p2p || flag.need_p2p)
-                && (!flag.disable_p2p || local_need_p2p)
-        })
-        .unwrap_or(!local_disable_p2p)
+    local_allows_direct && peer_allows_direct(feature_flag, allow_public_server)
 }
 
+/// Background (pre-connect) eligibility: same as [`should_try_p2p_with_peer`]
+/// when `preconnect` is enabled; the traffic-driven mode decides per peer from
+/// recent traffic instead.
 pub fn should_background_p2p_with_peer(
     feature_flag: Option<&PeerFeatureFlag>,
     allow_public_server: bool,
-    lazy_p2p: bool,
-    local_disable_p2p: bool,
-    local_need_p2p: bool,
+    local_allows_direct: bool,
+    preconnect: bool,
 ) -> bool {
-    should_try_p2p_with_peer(
-        feature_flag,
-        allow_public_server,
-        local_disable_p2p,
-        local_need_p2p,
-    ) && (!lazy_p2p || feature_flag.map(|flag| flag.need_p2p).unwrap_or(false))
+    preconnect && should_try_p2p_with_peer(feature_flag, allow_public_server, local_allows_direct)
 }
 
 #[cfg(test)]
@@ -79,134 +95,107 @@ mod tests {
     }
 
     #[test]
-    fn lazy_background_p2p_requires_need_p2p() {
-        let no_need_p2p = PeerFeatureFlag {
-            need_p2p: false,
+    fn p2p_opt_in_requires_both_sides() {
+        let opted_in = PeerFeatureFlag {
+            support_inband_direct: true,
+            inband_direct: true,
             ..Default::default()
         };
-        let need_p2p = PeerFeatureFlag {
-            need_p2p: true,
+        let opted_out = PeerFeatureFlag {
+            support_inband_direct: true,
+            inband_direct: false,
             ..Default::default()
         };
+        let legacy_no_bit = PeerFeatureFlag::default();
 
-        assert!(should_background_p2p_with_peer(
-            Some(&no_need_p2p),
-            false,
-            false,
-            false,
-            false
-        ));
-        assert!(!should_background_p2p_with_peer(
-            Some(&no_need_p2p),
-            false,
-            true,
-            false,
-            false
-        ));
-        assert!(should_background_p2p_with_peer(
-            Some(&need_p2p),
-            false,
-            true,
-            false,
-            false
-        ));
+        assert!(should_try_udp_direct(Some(&opted_in), false));
+        assert!(!should_try_udp_direct(Some(&opted_out), false));
+        assert!(!should_try_udp_direct(Some(&legacy_no_bit), false));
+        assert!(!should_try_udp_direct(None, false));
+        assert!(!should_try_p2p_with_peer(Some(&opted_in), false, false));
     }
 
     #[test]
     fn p2p_policy_respects_public_server_setting() {
         let public_server = PeerFeatureFlag {
             is_public_server: true,
+            support_inband_direct: true,
+            inband_direct: true,
             ..Default::default()
         };
 
-        assert!(!should_try_p2p_with_peer(
-            Some(&public_server),
-            false,
-            false,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&public_server),
-            true,
-            false,
-            false
-        ));
+        assert!(!should_try_udp_direct(Some(&public_server), false));
+        assert!(should_try_udp_direct(Some(&public_server), true));
         assert!(!should_background_p2p_with_peer(
             Some(&public_server),
             false,
-            false,
-            false,
-            false
+            true,
+            true
         ));
         assert!(should_background_p2p_with_peer(
             Some(&public_server),
             true,
-            false,
-            false,
-            false
+            true,
+            true
         ));
     }
 
     #[test]
-    fn disable_p2p_only_allows_need_p2p_exceptions() {
-        let normal_peer = PeerFeatureFlag::default();
-        let need_peer = PeerFeatureFlag {
-            need_p2p: true,
-            ..Default::default()
-        };
-        let disable_peer = PeerFeatureFlag {
-            disable_p2p: true,
+    fn disable_p2p_peer_is_never_targeted_even_with_need_p2p() {
+        let normal_peer = PeerFeatureFlag {
+            support_inband_direct: true,
+            inband_direct: true,
             ..Default::default()
         };
         let disable_need_peer = PeerFeatureFlag {
             disable_p2p: true,
             need_p2p: true,
+            support_inband_direct: true,
+            inband_direct: true,
+            ..Default::default()
+        };
+        let need_peer = PeerFeatureFlag {
+            need_p2p: true,
+            support_inband_direct: true,
+            inband_direct: true,
             ..Default::default()
         };
 
-        assert!(should_try_p2p_with_peer(
-            Some(&normal_peer),
-            false,
-            false,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(None, false, false, false));
-        assert!(!should_try_p2p_with_peer(None, false, true, false));
+        assert!(should_try_p2p_with_peer(Some(&normal_peer), false, true));
         assert!(!should_try_p2p_with_peer(
-            Some(&normal_peer),
-            false,
-            true,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&need_peer),
-            false,
-            true,
-            false
-        ));
-        assert!(!should_try_p2p_with_peer(
-            Some(&disable_peer),
-            false,
-            false,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&disable_peer),
-            false,
+            Some(&disable_need_peer),
             false,
             true
         ));
-        assert!(should_try_p2p_with_peer(
-            Some(&disable_need_peer),
+        // A peer's `need_p2p` cannot make this node punch when it is off.
+        assert!(!should_try_p2p_with_peer(Some(&need_peer), false, false));
+        assert!(!should_try_p2p_with_peer(None, false, true));
+    }
+
+    #[test]
+    fn background_requires_preconnect_and_tcp_requires_its_own_bit() {
+        let udp_peer = PeerFeatureFlag {
+            support_inband_direct: true,
+            inband_direct: true,
+            ..Default::default()
+        };
+        assert!(!should_background_p2p_with_peer(
+            Some(&udp_peer),
+            false,
+            true,
+            false
+        ));
+        assert!(should_background_p2p_with_peer(
+            Some(&udp_peer),
             false,
             true,
             true
         ));
-        assert!(!should_try_p2p_with_peer(
-            Some(&disable_need_peer),
-            false,
-            true,
-            false
-        ));
+        assert!(!should_try_tcp_direct(Some(&udp_peer), false));
+        let tcp_peer = PeerFeatureFlag {
+            tcp_direct: true,
+            ..Default::default()
+        };
+        assert!(should_try_tcp_direct(Some(&tcp_peer), false));
     }
 }

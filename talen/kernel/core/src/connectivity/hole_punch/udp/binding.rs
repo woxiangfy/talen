@@ -368,9 +368,6 @@ where
         socket_context: SocketContext,
         protocol: Arc<dyn ClientProtocolUpgrader<HostTcpSocket<H>>>,
         inband_reflect: Arc<InbandReflectRegistry>,
-        inband_direct: bool,
-        inband_reflector: bool,
-        legacy_stun_responder: bool,
         local_listeners: Arc<dyn LocalListenerUrls>,
     ) -> Self {
         let stun_mapper = stun.clone();
@@ -387,9 +384,6 @@ where
             events,
             socket_context,
             inband_reflect,
-            inband_direct,
-            inband_reflector,
-            legacy_stun_responder,
             local_listeners,
         ));
         let sym_punch_lock = UdpSymPunchLock::default();
@@ -416,21 +410,18 @@ where
     }
 
     pub(crate) async fn start(&self) -> anyhow::Result<()> {
-        let policy = self.peer_source.p2p_policy_flags();
-        if policy.disable_udp_hole_punching {
-            return Ok(());
-        }
-        // Hole punching is strictly opt-in: only a node with flags.inband_direct
-        // starts punch attempts. A reflector-only node still registers the RPC
-        // service so it can answer ReflectProbe without joining punch tasks.
-        let serves_rpc = policy.inband_direct || policy.inband_reflector;
-        if !serves_rpc {
+        let policy = self.peer_source.p2p_policy();
+        // Hole punching is strictly opt-in: only `mode` allowing direct with
+        // `udp_method = true` starts punch attempts. A reflector-only node
+        // still registers the RPC service so it can answer ReflectProbe
+        // without joining punch tasks. `off` registers nothing.
+        if !policy.allows_udp() && !policy.serves_reflector() {
             return Ok(());
         }
         self.server.start().await;
         self.peer_source
             .register_rpc_service(UdpHolePunchRpcServer::new(Arc::downgrade(&self.server)));
-        if policy.inband_direct {
+        if policy.allows_udp() {
             self.client.run_as_client();
         }
         Ok(())
@@ -589,9 +580,6 @@ where
     events: Arc<dyn crate::events::CoreEventSink>,
     socket_context: SocketContext,
     inband_reflect: Arc<InbandReflectRegistry>,
-    inband_direct: bool,
-    inband_reflector: bool,
-    legacy_stun_responder: bool,
     local_listeners: Arc<dyn LocalListenerUrls>,
     direct_check_permits: Arc<Semaphore>,
 }
@@ -611,9 +599,6 @@ where
         events: Arc<dyn crate::events::CoreEventSink>,
         socket_context: SocketContext,
         inband_reflect: Arc<InbandReflectRegistry>,
-        inband_direct: bool,
-        inband_reflector: bool,
-        legacy_stun_responder: bool,
         local_listeners: Arc<dyn LocalListenerUrls>,
     ) -> Self {
         Self {
@@ -624,9 +609,6 @@ where
             events,
             socket_context,
             inband_reflect,
-            inband_direct,
-            inband_reflector,
-            legacy_stun_responder,
             local_listeners,
             direct_check_permits: Arc::new(Semaphore::new(DIRECT_CHECK_MAX_CONCURRENT)),
         }
@@ -636,7 +618,8 @@ where
         Arc::new(UdpSessionLayer::new_with_parts(
             socket,
             self.host.clone(),
-            self.legacy_stun_responder,
+            // The legacy unauthenticated STUN responder has been retired.
+            false,
             Some(self.inband_reflect.clone()),
         ))
     }
@@ -694,7 +677,7 @@ where
             self.events.clone(),
             socket,
             &local_listener,
-            self.peer_source.p2p_policy_flags().disable_upnp,
+            !self.peer_source.p2p_policy().udp_port_mapping_active(),
             inband_addr,
         )
         .await
@@ -709,9 +692,8 @@ where
         socket: &Arc<HostUdpSocket<H>>,
     ) -> Option<SocketAddr> {
         // In-band reflection only runs for nodes that explicitly opted into
-        // punching; otherwise the node stays passive and keeps legacy STUN
-        // behaviour unchanged.
-        if !self.inband_direct {
+        // UDP punching; otherwise the node stays passive.
+        if !self.peer_source.p2p_policy().allows_udp() {
             return None;
         }
         let reflectors = self.peer_source.inband_reflect_candidates().await;
@@ -766,15 +748,16 @@ where
     }
 
     fn inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
-        // Only advertise and serve reflection when the service was explicitly
-        // enabled; otherwise ReflectProbe fails with "in-band reflection
-        // disabled" and no claim is recorded.
-        self.inband_reflector
+        // Only advertise and serve reflection when the policy enables the
+        // reflector role; otherwise ReflectProbe fails and no claim is recorded.
+        self.peer_source
+            .p2p_policy()
+            .serves_reflector()
             .then(|| self.inband_reflect.clone())
     }
 
     fn inband_direct_enabled(&self) -> bool {
-        self.inband_direct
+        self.peer_source.p2p_policy().allows_udp()
     }
 
     async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<Ipv4Addr>) {
@@ -871,9 +854,9 @@ where
         &self,
         local: DirectAttemptId,
     ) -> anyhow::Result<Option<DirectCheckSetup>> {
-        if !self.inband_direct {
+        if !self.peer_source.p2p_policy().allows_udp() {
             tracing::debug!(
-                "in-band direct: punching is not enabled (flags.inband_direct); skipping check"
+                "in-band direct: punching is not enabled by the effective p2p policy; skipping check"
             );
             return Ok(None);
         }
@@ -887,10 +870,10 @@ where
         let local_port = socket.local_addr()?.port();
         let local_listener: url::Url = format!("udp://0.0.0.0:{local_port}").parse()?;
 
-        // Best-effort UPnP/PCP/NAT-PMP mapping so a Mapped candidate can be
+        // Best-effort UPnP-IGD / NAT-PMP mapping so a Mapped candidate can be
         // advertised alongside Host/Reflected ones.
         let lease = match self.platform.clone() {
-            Some(platform) if !self.peer_source.p2p_policy_flags().disable_upnp => {
+            Some(platform) if self.peer_source.p2p_policy().udp_port_mapping_active() => {
                 match start_udp_port_mapping(platform, self.events.clone(), &local_listener).await {
                     Ok(lease) => lease,
                     Err(error) => {
@@ -943,7 +926,7 @@ where
         let layer = Arc::new(UdpSessionLayer::new_with_direct_checks(
             socket,
             self.host.clone(),
-            self.legacy_stun_responder,
+            false,
             Some(self.inband_reflect.clone()),
             registry.clone(),
         ));

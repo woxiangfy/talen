@@ -23,7 +23,7 @@ use url::Url;
 
 use crate::{
     config::{
-        P2pPolicyFlags, PeerId, ProxyNetworkConfig,
+        P2pPolicy, PeerId, ProxyNetworkConfig,
         peers::{
             AclRuleConfig, HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig,
             PeerRuntimeSnapshot,
@@ -1577,22 +1577,12 @@ impl PeerManagerCore {
         (self.context.hostname(), self.context.ipv4().map(Into::into))
     }
 
-    pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
-        let flags = self.context.flags();
-        P2pPolicyFlags {
-            disable_udp_hole_punching: flags.disable_udp_hole_punching,
-            disable_sym_hole_punching: flags.disable_sym_hole_punching,
-            disable_upnp: flags.disable_upnp,
-            lazy_p2p: flags.lazy_p2p,
-            disable_p2p: flags.disable_p2p,
-            need_p2p: flags.need_p2p,
-            inband_direct: flags.inband_direct,
-            inband_reflector: flags.inband_reflector,
-        }
+    pub fn p2p_policy(&self) -> P2pPolicy {
+        self.context.p2p_policy()
     }
 
     pub fn tcp_hole_punching_disabled(&self) -> bool {
-        self.context.flags().disable_tcp_hole_punching
+        !self.p2p_policy().allows_tcp()
     }
 
     pub fn get_peer_map(&self) -> Arc<PeerMap> {
@@ -1706,11 +1696,10 @@ impl PeerManagerCore {
     }
 
     pub fn mark_recent_traffic(&self, dst_peer_id: PeerId) {
-        let flags = self.context.flags();
-        self.recent_traffic
-            .mark(dst_peer_id, flags.disable_p2p, flags.lazy_p2p, |peer_id| {
-                self.has_directly_connected_conn(peer_id)
-            });
+        let policy = self.p2p_policy();
+        self.recent_traffic.mark(dst_peer_id, policy, |peer_id| {
+            self.has_directly_connected_conn(peer_id)
+        });
     }
 
     pub fn has_recent_traffic(&self, peer_id: PeerId, now: Instant) -> bool {
@@ -2115,7 +2104,7 @@ impl PeerManagerCore {
                             Some(&manager),
                             packet,
                             peer_id,
-                            false,
+                            true,
                         )
                         .await
                         {
@@ -2447,11 +2436,12 @@ impl RecentTrafficTracker {
         }
     }
 
+    /// Record outbound traffic to `dst_peer_id` when the policy drives punching
+    /// from demand (`preconnect = false`).
     pub fn mark<F>(
         &self,
         dst_peer_id: PeerId,
-        disable_p2p: bool,
-        lazy_p2p: bool,
+        policy: P2pPolicy,
         mut has_directly_connected_conn: F,
     ) where
         F: FnMut(PeerId) -> bool,
@@ -2460,7 +2450,8 @@ impl RecentTrafficTracker {
             return;
         }
 
-        if disable_p2p || !lazy_p2p || has_directly_connected_conn(dst_peer_id) {
+        if !policy.allows_direct() || policy.preconnect || has_directly_connected_conn(dst_peer_id)
+        {
             return;
         }
 
@@ -2869,12 +2860,10 @@ impl PeerOutboundPacketRouter {
         dst_peer_id: PeerId,
         packet_policy: PeerPacketPolicy,
     ) {
-        self.recent_traffic.mark(
-            dst_peer_id,
-            packet_policy.disable_p2p,
-            packet_policy.lazy_p2p,
-            |peer_id| self.has_directly_connected_conn(peer_id),
-        );
+        self.recent_traffic
+            .mark(dst_peer_id, packet_policy.p2p, |peer_id| {
+                self.has_directly_connected_conn(peer_id)
+            });
     }
 
     async fn run_nic_packet_process_pipeline(&self, mut data: ZCPacket) -> Option<ZCPacket> {
@@ -2904,7 +2893,7 @@ impl PeerOutboundPacketRouter {
         dst_peer_id: PeerId,
         packet_policy: PeerPacketPolicy,
     ) -> Result<(), Error> {
-        if packet_policy.p2p_only && !self.peers.has_peer(dst_peer_id) {
+        if !packet_policy.fallback && !self.peers.has_peer(dst_peer_id) {
             return Err(Error::RouteError(None));
         }
         Ok(())
@@ -3012,7 +3001,7 @@ impl PeerOutboundPacketRouter {
             Some(&self.e2e),
             msg,
             dst_peer_id,
-            packet_policy.p2p_only,
+            packet_policy.fallback,
         )
         .await;
         if result.is_ok() {
@@ -3181,7 +3170,7 @@ impl PeerOutboundPacketRouter {
                 Some(&self.e2e),
                 msg,
                 cur_to_peer_id,
-                packet_policy.p2p_only,
+                packet_policy.fallback,
             )
             .await;
         }
@@ -3263,7 +3252,7 @@ impl PeerOutboundPacketRouter {
                 Some(&self.e2e),
                 msg,
                 *peer_id,
-                packet_policy.p2p_only,
+                packet_policy.fallback,
             )
             .await
             {
@@ -3576,7 +3565,7 @@ impl PeerPacketRouter {
                 Some(&self.e2e),
                 ret,
                 to_peer_id,
-                false,
+                true,
             )
             .await;
             if ret.is_err() {
@@ -3928,7 +3917,8 @@ pub(crate) async fn send_msg_internal(
     e2e: Option<&E2eSessionManager>,
     msg: ZCPacket,
     dst_peer_id: PeerId,
-    p2p_only: bool,
+    // Whether the message may fall back to relay when no direct path exists.
+    fallback: bool,
 ) -> Result<(), Error> {
     let Some(msg) = prepare_outbound_packet(msg, dst_peer_id, encryptor, e2e) else {
         return Ok(());
@@ -3955,7 +3945,7 @@ pub(crate) async fn send_msg_internal(
         let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
             match peer.try_send_msg(msg).await? {
                 None => return Ok(()),
-                Some(_) if p2p_only => {
+                Some(_) if !fallback => {
                     return Err(Error::PeerNoConnectionError(dst_peer_id));
                 }
                 Some(msg) => msg,
@@ -5217,6 +5207,17 @@ mod tests {
         assert!(recent_have_traffic.contains_key(&future_peer));
     }
 
+    fn demand_policy() -> P2pPolicy {
+        P2pPolicy {
+            mode: crate::config::P2pMode::Direct,
+            udp_method: true,
+            tcp_method: false,
+            preconnect: false,
+            fallback: true,
+            udp_port_mapping: true,
+        }
+    }
+
     #[test]
     fn recent_traffic_notifies_only_when_demand_becomes_active() {
         let tracker = RecentTrafficTracker::new(1);
@@ -5224,12 +5225,12 @@ mod tests {
         let signal = tracker.p2p_demand_notify();
 
         let initial_version = signal.version();
-        tracker.mark(peer_id, false, true, |_| false);
+        tracker.mark(peer_id, demand_policy(), |_| false);
         assert_eq!(signal.version(), initial_version + 1);
 
         let first_seen = *tracker.recent_have_traffic.get(&peer_id).unwrap();
         std::thread::sleep(Duration::from_millis(5));
-        tracker.mark(peer_id, false, true, |_| false);
+        tracker.mark(peer_id, demand_policy(), |_| false);
         assert_eq!(
             signal.version(),
             initial_version + 1,
@@ -5241,7 +5242,7 @@ mod tests {
         if let Some(mut last_seen) = tracker.recent_have_traffic.get_mut(&peer_id) {
             *last_seen = Instant::now() - RECENT_HAVE_TRAFFIC_TTL - Duration::from_millis(1);
         }
-        tracker.mark(peer_id, false, true, |_| false);
+        tracker.mark(peer_id, demand_policy(), |_| false);
         assert_eq!(signal.version(), initial_version + 2);
     }
 
@@ -5254,7 +5255,7 @@ mod tests {
             .insert(peer_id, Instant::now() + Duration::from_secs(1));
 
         assert!(tracker.has(peer_id, Instant::now(), |_| false));
-        tracker.mark(peer_id, false, true, |_| false);
+        tracker.mark(peer_id, demand_policy(), |_| false);
     }
 
     struct CaptureDataPackets(mpsc::UnboundedSender<Vec<u8>>);

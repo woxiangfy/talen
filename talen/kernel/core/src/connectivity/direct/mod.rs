@@ -324,7 +324,7 @@ where
         let data = &self.0;
         data.peer_blacklist.cleanup();
         let my_peer_id = data.peer_manager.my_peer_id();
-        let policy = data.peer_manager.p2p_policy_flags();
+        let policy = data.peer_manager.p2p_policy();
         let now = Instant::now();
         data.peer_manager
             .get_route()
@@ -335,15 +335,13 @@ where
                 let static_allowed = should_background_p2p_with_peer(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
-                    policy.lazy_p2p,
-                    policy.disable_p2p,
-                    policy.need_p2p,
+                    policy.allows_direct(),
+                    policy.preconnect,
                 );
                 let dynamic_allowed = should_try_p2p_with_peer(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
-                    policy.disable_p2p,
-                    policy.need_p2p,
+                    policy.allows_direct(),
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 route.peer_id != my_peer_id
                     && (static_allowed || dynamic_allowed)

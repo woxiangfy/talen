@@ -7,7 +7,9 @@
 | 涉及范围 | `kernel/core/src/connectivity/{stun,hole_punch,direct}`、`socket/udp/{listener,layer,packet}`、`peers/route`、`proto/peer_rpc.proto`、实例配置 |
 | 关联文档 | `docs/talen-design.md`、`docs/upstream-residue.md` §1.1、`docs/protocol.md` |
 
-> 一句话：把“公网地址观测 + 直连建立”从**独立的 STUN 服务器列表 + NAT 类型分类**，改成**已认证成员之间互相反射 + 候选地址并行连通性探测**。配置面只剩 `[[peer]]`、`listeners`，以及两个显式 opt-in 开关 `flags.inband_direct` / `flags.inband_reflector`（见 §17）。
+> 一句话：把“公网地址观测 + 直连建立”从**独立的 STUN 服务器列表 + NAT 类型分类**，改成**已认证成员之间互相反射 + 候选地址并行连通性探测**。
+>
+> **配置面说明（2026-12-24 更新）**：§17 描述的两个旧开关 `flags.inband_direct` / `flags.inband_reflector` 已被 `docs/p2p-config-redesign.md` 的 `[p2p]` 配置段取代（`mode = "direct" / "reflector" / "both"`）；该 §17 保留为历史实现记录，用户配置请以 `docs/p2p-configuration.md` 为准。旧 flags 在未写 `[p2p]` 时仍按迁移规则换算。
 
 ---
 
@@ -411,6 +413,8 @@ ip netns exec labnode_a ping -c 3 10.144.144.2              # 仍应 3/3，确�
 - Phase 3 清理（移除常驻分类器、旧 `SendPunchPacket*` 与 `get_punch_hole_method`）；旧路径保持可用。
 
 ## 17. 显式开关：打洞客户端与 UDP 反射服务（2026-12-24 调整）
+
+> **已被取代（2026-12-24）**：本节记录的 `flags.inband_direct` / `flags.inband_reflector` 配置方式已迁移为 `[p2p]` 配置段，见 `docs/p2p-config-redesign.md` 与 `docs/p2p-configuration.md`。本节仅保留当时的设计与实现记录。
 
 ### 17.1 规则
 

@@ -100,6 +100,7 @@ fn build_foreign_peer_context(
     feature_flags.support_inband_direct = false;
     feature_flags.inband_direct = false;
     feature_flags.inband_reflector = false;
+    feature_flags.tcp_direct = false;
     feature_flags.avoid_relay_data =
         desired_foreign_avoid_relay_data(&parent_context_dyn, relay_data);
 
@@ -123,6 +124,8 @@ fn build_foreign_peer_context(
         host_routing: parent_context_dyn.host_routing_policy(),
     };
     let mut snapshot = PeerRuntimeSnapshot::new(runtime, flags);
+    // Foreign network contexts never take part in P2P direct connectivity.
+    snapshot.p2p = crate::config::P2pPolicy::default();
     snapshot.easytier_version = parent_context_dyn.easytier_version();
     snapshot.ospf_update_my_foreign_network_interval_sec =
         parent_context_dyn.ospf_update_my_foreign_network_interval_sec();

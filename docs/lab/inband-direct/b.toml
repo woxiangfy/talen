@@ -13,7 +13,9 @@ uri = "tcp://203.0.113.10:11010"
 [flags]
 mtu = 1380
 dev_name = "tun0"
-inband_direct = true
+
+[p2p]
+mode = "direct"
 
 [console_logger]
 level = "debug"

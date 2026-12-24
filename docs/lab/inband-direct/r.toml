@@ -10,7 +10,9 @@ network_secret = "inband-direct-lab-2026"
 [flags]
 mtu = 1380
 dev_name = "tun0"
-inband_reflector = true
+
+[p2p]
+mode = "reflector"
 
 [console_logger]
 level = "debug"

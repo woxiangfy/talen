@@ -35,7 +35,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 use strum::VariantArray;
-use talen_core::config::{DhcpConfig, EncryptionAlgorithm};
+use talen_core::config::{DhcpConfig, EncryptionAlgorithm, P2pConfig, P2pMode};
 use tokio::io::AsyncReadExt;
 
 use crate::tunnel::IpScheme;
@@ -418,8 +418,67 @@ struct NetworkOptions {
     )]
     tcp_stun_servers: Option<Vec<String>>,
 
+    #[arg(
+        long = "p2p-mode",
+        env = "ET_P2P_MODE",
+        value_parser = parse_p2p_mode,
+        help = t!("core_clap.p2p_mode").to_string()
+    )]
+    p2p_mode: Option<P2pMode>,
+
+    #[arg(
+        long = "p2p-udp-method",
+        env = "ET_P2P_UDP_METHOD",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help = t!("core_clap.p2p_udp_method").to_string()
+    )]
+    p2p_udp_method: Option<bool>,
+
+    #[arg(
+        long = "p2p-tcp-method",
+        env = "ET_P2P_TCP_METHOD",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help = t!("core_clap.p2p_tcp_method").to_string()
+    )]
+    p2p_tcp_method: Option<bool>,
+
+    #[arg(
+        long = "p2p-preconnect",
+        env = "ET_P2P_PRECONNECT",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help = t!("core_clap.p2p_preconnect").to_string()
+    )]
+    p2p_preconnect: Option<bool>,
+
+    #[arg(
+        long = "p2p-fallback",
+        env = "ET_P2P_FALLBACK",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help = t!("core_clap.p2p_fallback").to_string()
+    )]
+    p2p_fallback: Option<bool>,
+
+    #[arg(
+        long = "no-p2p-udp-port-mapping",
+        env = "ET_NO_P2P_UDP_PORT_MAPPING",
+        help = t!("core_clap.no_p2p_udp_port_mapping").to_string()
+    )]
+    no_p2p_udp_port_mapping: bool,
+
     #[arg(long, env = "ET_TLD_DNS_ZONE", hide = true)]
     tld_dns_zone: Option<String>,
+}
+
+fn parse_p2p_mode(value: &str) -> Result<P2pMode, String> {
+    value.parse::<P2pMode>().map_err(|error| error.to_string())
 }
 
 #[derive(Parser, Debug)]
@@ -933,6 +992,36 @@ impl NetworkOptions {
                 old_tcp_stun_servers.extend(tcp_stun_servers.iter().cloned());
                 cfg.set_tcp_stun_servers(Some(old_tcp_stun_servers));
             }
+        }
+
+        let p2p_udp_port_mapping = self.no_p2p_udp_port_mapping.then_some(false);
+        let p2p_override = self.p2p_mode.is_some()
+            || self.p2p_udp_method.is_some()
+            || self.p2p_tcp_method.is_some()
+            || self.p2p_preconnect.is_some()
+            || self.p2p_fallback.is_some()
+            || p2p_udp_port_mapping.is_some();
+        if p2p_override {
+            let mut p2p = cfg.get_p2p_config().unwrap_or_default();
+            if self.p2p_mode.is_some() {
+                p2p.mode = self.p2p_mode;
+            }
+            if self.p2p_udp_method.is_some() {
+                p2p.udp_method = self.p2p_udp_method;
+            }
+            if self.p2p_tcp_method.is_some() {
+                p2p.tcp_method = self.p2p_tcp_method;
+            }
+            if self.p2p_preconnect.is_some() {
+                p2p.preconnect = self.p2p_preconnect;
+            }
+            if self.p2p_fallback.is_some() {
+                p2p.fallback = self.p2p_fallback;
+            }
+            if p2p_udp_port_mapping.is_some() {
+                p2p.udp_port_mapping = p2p_udp_port_mapping;
+            }
+            cfg.set_p2p_config(Some(p2p));
         }
         Ok(())
     }
@@ -2105,6 +2194,60 @@ tcp_stun_servers = ["tcp.example.com:3478"]
         assert_eq!(cfg.get_stun_servers(), Some(Vec::new()));
         assert_eq!(cfg.get_stun_servers_v6(), Some(Vec::new()));
         assert_eq!(cfg.get_tcp_stun_servers(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn p2p_cli_options_parse_and_merge_without_clobbering_existing_section() {
+        let cli = Cli::try_parse_from([
+            "talen",
+            "--p2p-mode",
+            "direct",
+            "--p2p-udp-method",
+            "false",
+            "--p2p-tcp-method",
+            "--p2p-preconnect",
+            "--p2p-fallback=false",
+            "--no-p2p-udp-port-mapping",
+        ])
+        .unwrap();
+        assert_eq!(cli.network_options.p2p_mode, Some(P2pMode::Direct));
+        assert_eq!(cli.network_options.p2p_udp_method, Some(false));
+        assert_eq!(cli.network_options.p2p_tcp_method, Some(true));
+        assert_eq!(cli.network_options.p2p_preconnect, Some(true));
+        assert_eq!(cli.network_options.p2p_fallback, Some(false));
+        assert!(cli.network_options.no_p2p_udp_port_mapping);
+
+        assert!(Cli::try_parse_from(["talen", "--p2p-mode", "bogus"]).is_err());
+
+        let cfg = TomlConfigLoader::new_from_str(
+            r#"
+[p2p]
+mode = "both"
+preconnect = true
+udp_port_mapping = true
+"#,
+        )
+        .unwrap();
+        NetworkOptions {
+            p2p_mode: Some(P2pMode::Direct),
+            p2p_fallback: Some(false),
+            no_p2p_udp_port_mapping: true,
+            ..Default::default()
+        }
+        .merge_into(&cfg)
+        .unwrap();
+        let p2p = cfg.get_p2p_config().unwrap();
+        assert_eq!(p2p.mode, Some(P2pMode::Direct));
+        assert_eq!(p2p.udp_method, None);
+        assert_eq!(p2p.tcp_method, None);
+        assert_eq!(p2p.preconnect, Some(true));
+        assert_eq!(p2p.fallback, Some(false));
+        assert_eq!(p2p.udp_port_mapping, Some(false));
+
+        let empty = TomlConfigLoader::default();
+        NetworkOptions::default().merge_into(&empty).unwrap();
+        assert!(empty.get_p2p_config().is_none());
+        assert!(empty.get_flags_patch().inband_direct.is_none());
     }
 
     #[test]

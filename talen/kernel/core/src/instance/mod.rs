@@ -43,10 +43,7 @@ use crate::{
         StunDnsRuntime, StunInfoCollector, StunInfoProvider, StunServerConfig, StunSocketMapper,
     },
     connectivity::{
-        direct::{
-            DirectConnectorHost, DirectConnectorManager, DirectConnectorOptions,
-            ForeignDirectConnectorRpcRegistrar,
-        },
+        direct::{DirectConnectorHost, DirectConnectorManager, DirectConnectorOptions},
         hole_punch::udp::CoreUdpHolePunchService,
         manual::{
             ManualConnectorManager, ManualConnectorOptions,
@@ -524,22 +521,18 @@ where
             public_ipv6_events,
         );
         let running_listeners = Arc::new(RunningListenerRegistry::default());
+        let p2p_policy = runtime_config.snapshot().peer.p2p;
         let stun = (connectivity_mode == CoreConnectivityMode::Full)
             .then(|| Self::prepare_stun(&adapters, &config.connectivity));
-        let (peer_stun, foreign_rpc_registrar): (
-            Arc<dyn PeerStunInfoSource>,
-            Arc<dyn crate::peers::foreign_network::ForeignNetworkRpcRegistrar>,
-        ) = match &stun {
-            Some(stun) => (
-                Arc::new(CoreStunPeerInfoSource(stun.clone())),
-                Arc::new(ForeignDirectConnectorRpcRegistrar::new(
-                    adapters.host.clone(),
-                    stun.clone(),
-                    running_listeners.clone(),
-                )),
-            ),
-            None => (Arc::new(()), Arc::new(())),
+        // The legacy `DirectConnectorRpc` service is retired: foreign networks
+        // receive no direct-connector registrar.
+        let peer_stun: Arc<dyn PeerStunInfoSource> = match &stun {
+            Some(stun) => Arc::new(CoreStunPeerInfoSource(stun.clone())),
+            None => Arc::new(()),
         };
+        let foreign_rpc_registrar: Arc<
+            dyn crate::peers::foreign_network::ForeignNetworkRpcRegistrar,
+        > = Arc::new(());
         let peer_manager = Arc::new(PeerManagerCore::new(
             config.peer,
             runtime_config.clone(),
@@ -665,9 +658,6 @@ where
         let has_listener_work =
             !transports.is_empty() || !external_factories.is_empty() || !failures.is_empty();
         let inband_reflect = Arc::new(InbandReflectRegistry::new());
-        let legacy_stun_responder = runtime_config.snapshot().peer.flags.legacy_stun_responder;
-        let inband_direct = runtime_config.snapshot().peer.flags.inband_direct;
-        let inband_reflector = runtime_config.snapshot().peer.flags.inband_reflector;
         let listener = has_listener_work.then(|| {
             Arc::new(CoreListenerRuntime::new_with_events(
                 host.clone(),
@@ -679,8 +669,10 @@ where
                 accepted_transport_handler,
                 events.clone(),
                 running_listeners.clone(),
-                inband_reflector.then(|| inband_reflect.clone()),
-                legacy_stun_responder,
+                p2p_policy
+                    .serves_reflector()
+                    .then(|| inband_reflect.clone()),
+                false,
             ))
         });
         let protocol = (connectivity_mode != CoreConnectivityMode::InboundOnly).then(|| {
@@ -727,9 +719,6 @@ where
                     direct_options.udp_bind.context.clone(),
                     protocol.clone(),
                     inband_reflect.clone(),
-                    inband_direct,
-                    inband_reflector,
-                    legacy_stun_responder,
                     running_listeners.clone(),
                 )
             });
@@ -812,21 +801,10 @@ where
                     )),
                 )
             });
-        let direct = match (stun, protocol) {
-            (Some(stun), Some(protocol)) => {
-                Some(DirectConnectorManager::new_with_running_listeners(
-                    peer_manager.clone(),
-                    host.clone(),
-                    protected_tcp_ports,
-                    stun,
-                    running_listeners.clone(),
-                    dns,
-                    protocol,
-                    direct_options,
-                ))
-            }
-            _ => None,
-        };
+        // The legacy STUN-based DirectConnector (old NAT-matrix UDP punching and
+        // `DirectConnectorRpc`) has been retired in favor of in-band direct.
+        // The module stays compiled until the cleanup release (P3).
+        let direct: Option<DirectConnectorManager<H>> = None;
         let peer_center = Arc::new(PeerCenterInstance::new(peer_manager.clone()));
         #[cfg(feature = "public-ipv6-provider")]
         let public_ipv6_provider = PublicIpv6ProviderRuntime::new(

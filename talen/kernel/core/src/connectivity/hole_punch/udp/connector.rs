@@ -23,9 +23,8 @@ use crate::connectivity::hole_punch::policy::BackOff;
 use super::{
     BLACKLIST_TIMEOUT_SEC, UdpBothEasySymPunchClient, UdpHolePunchClientError,
     UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignaling, UdpHolePunchTransportSink,
-    UdpNatType, UdpPunchClientMethod, UdpPunchSocket, UdpPunchTaskInfo, UdpSymToConePunchClient,
-    collect_udp_punch_tasks, direct::run_direct_client_attempt, punch_cone_to_cone,
-    should_blacklist_signal_error,
+    UdpNatType, UdpPunchSocket, UdpPunchTaskInfo, UdpSymToConePunchClient, collect_udp_punch_tasks,
+    direct::run_direct_client_attempt, punch_cone_to_cone, should_blacklist_signal_error,
 };
 
 #[derive(Clone, Default)]
@@ -458,7 +457,7 @@ where
         data.blacklist.cleanup();
 
         let my_peer_id = data.peer_source.local_peer_id();
-        let policy = data.peer_source.p2p_policy_flags();
+        let policy = data.peer_source.p2p_policy();
         let candidates = data.peer_source.candidates().await;
         let peers_to_connect =
             collect_udp_punch_tasks(my_peer_id, my_nat_type, policy, candidates, |peer_id| {
@@ -481,22 +480,10 @@ where
         item: Self::CollectPeerItem,
     ) -> JoinHandle<Result<Self::TaskRet, Error>> {
         let data = self.0.clone();
-        if item.direct {
-            return tokio::spawn(data.direct_attempt(item));
-        }
-        let disable_sym_hole_punching = data
-            .peer_source
-            .p2p_policy_flags()
-            .disable_sym_hole_punching;
-        let punch_method = item
-            .my_nat_type
-            .get_punch_hole_method(item.dst_nat_type, disable_sym_hole_punching);
-        match punch_method {
-            UdpPunchClientMethod::ConeToCone => tokio::spawn(data.cone_to_cone(item)),
-            UdpPunchClientMethod::SymToCone => tokio::spawn(data.sym_to_cone(item)),
-            UdpPunchClientMethod::EasySymToEasySym => tokio::spawn(data.both_easy_sym(item)),
-            _ => unreachable!(),
-        }
+        // The legacy NAT-type matrix has been retired; only in-band direct
+        // attempts are collected.
+        debug_assert!(item.direct);
+        tokio::spawn(data.direct_attempt(item))
     }
 
     async fn all_task_done(&self) {

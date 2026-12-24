@@ -327,23 +327,28 @@ http://127.0.0.1:52341/?token=<TOKEN>
 | `flags.bind_device` | 是否绑定物理网卡；控制面测试建议 `false` |
 | `flags.dev_name` | 虚拟网卡名；留空自动分配 `et_1`、`et_2`…（见第 7 节验证命令） |
 | `[[peer]].uri` | 主动连接的对端地址，例如 `tcp://10.0.0.2:11010` |
-| `stun_servers` | UDP STUN 服务器列表；**默认为空**，见下方「STUN 与打洞」 |
-| `tcp_stun_servers` | TCP STUN 服务器列表；不配则沿用 `stun_servers` |
+| `[p2p]` | 直连角色与打洞开关，见下方「直连与打洞」 |
 
-`flags` 里还有 `disable_p2p`、`disable_tcp_hole_punching`、`disable_udp_hole_punching`、`enable_ipv6` 等开关。**不要照抄冒烟测试里的 `disable_* = true`**，那会让节点只能按 `[[peer]]` 直连，不适合生产。
+`flags` 里还有 `enable_ipv6` 等通用开关；旧的 `disable_p2p`、`disable_tcp_hole_punching`、`disable_udp_hole_punching`、`inband_direct`、`inband_reflector`、`lazy_p2p`、`p2p_only`、`disable_upnp` 已由 `[p2p]` 配置段取代（未写 `[p2p]` 时仍按迁移规则换算）。**不要照抄冒烟测试里的 `disable_* = true`**，那会让节点只能按 `[[peer]]` 直连，不适合生产。
 
-### STUN 与打洞（默认关闭）
+### 直连与打洞（`[p2p]`，默认关闭）
 
-talen **不内置任何 STUN 服务器**——既不指向上游 `easytier.cn`，也不指向任何第三方。开箱状态下 NAT 类型恒为 `Unknown`，节点间按 `[[peer]]` / 中继通信，不会打洞。
+talen **不内置也不要求外部 STUN 服务器**——公网地址观测由同网络中 `mode` 含 `reflector` 的公网节点完成。开箱不写 `[p2p]` 时 `mode = "off"`：不直连、不提供反射服务，节点间按 `[[peer]]` / 中继通信。
 
-需要打洞时显式配置，且**至少 2 个可解析地址**（只配 1 个时 NAT 判定同样恒为 `Unknown`，等于没配）：
+需要直连时：
 
 ```toml
-stun_servers = ["stun.example.com:3478", "stun2.example.com:3478"]
-tcp_stun_servers = ["stun-tcp.example.com:3478"]   # 可选，TCP 打洞用
+# A、B 等想直连的节点（双方都要写）
+[p2p]
+mode = "direct"
+
+# 网内至少一台公网节点作为反射点（保留 udp:// listener 并放行 UDP）
+listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
+[p2p]
+mode = "reflector"
 ```
 
-启动日志里出现 `no STUN servers configured: NAT detection and hole punching are disabled` 即表示当前未配置。地址完全由你掌控：可指向自建 STUN，或任何你信任的服务。
+启动日志会打印 `p2p: mode=... udp_method=... tcp_method=... preconnect=... fallback=... udp_port_mapping=... udp_listeners=...`，以它为准。可选的 `preconnect`、`fallback`、`udp_port_mapping`、`udp_method`、`tcp_method` 与旧配置迁移见 `docs/p2p-configuration.md`。
 
 ---
 

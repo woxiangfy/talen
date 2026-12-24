@@ -18,11 +18,11 @@ use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    config::{P2pPolicyFlags, PeerId},
+    config::{P2pPolicy, PeerId},
     connectivity::{
         hole_punch::{
             HolePunchRpcRegistry, HolePunchTunnelSink,
-            policy::{BackOff, should_background_p2p_with_peer, should_try_p2p_with_peer},
+            policy::{BackOff, should_try_tcp_direct},
         },
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrade, ServerProtocolUpgrader},
         stun::StunInfoProvider,
@@ -74,9 +74,7 @@ pub struct TcpPunchCandidate {
 pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
     fn local_peer_id(&self) -> PeerId;
 
-    fn p2p_policy_flags(&self) -> P2pPolicyFlags;
-
-    fn tcp_hole_punching_disabled(&self) -> bool;
+    fn p2p_policy(&self) -> P2pPolicy;
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal>;
 
@@ -741,24 +739,20 @@ where
         }
 
         self.blacklist.cleanup();
-        let policy = self.peer_source.p2p_policy_flags();
+        let policy = self.peer_source.p2p_policy();
+        if !policy.allows_tcp() {
+            return Vec::new();
+        }
         let local_peer_id = self.peer_source.local_peer_id();
         let mut peers_to_connect = Vec::new();
         for candidate in self.peer_source.candidates().await {
-            let static_allowed = should_background_p2p_with_peer(
-                candidate.feature_flag.as_ref(),
-                false,
-                policy.lazy_p2p,
-                policy.disable_p2p,
-                policy.need_p2p,
-            );
-            let dynamic_allowed = should_try_p2p_with_peer(
-                candidate.feature_flag.as_ref(),
-                false,
-                policy.disable_p2p,
-                policy.need_p2p,
-            ) && candidate.has_recent_traffic;
-            if !static_allowed && !dynamic_allowed {
+            // TCP direct needs both sides to opt in via the `tcp_direct` bit;
+            // `preconnect = false` (default) only selects peers with recent
+            // outbound traffic.
+            if !should_try_tcp_direct(candidate.feature_flag.as_ref(), false) {
+                continue;
+            }
+            if !policy.preconnect && !candidate.has_recent_traffic {
                 continue;
             }
 
@@ -888,8 +882,8 @@ where
     }
 
     pub fn run(&self) {
-        if self.peer_source.tcp_hole_punching_disabled() {
-            tracing::debug!("tcp hole punch disabled by runtime configuration");
+        if !self.peer_source.p2p_policy().allows_tcp() {
+            tracing::debug!("tcp hole punch disabled by effective p2p policy");
             return;
         }
         self.server.start();

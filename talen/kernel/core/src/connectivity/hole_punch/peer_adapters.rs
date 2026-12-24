@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use quanta::Instant;
 
 use crate::{
-    config::{P2pPolicyFlags, PeerId},
+    config::{P2pPolicy, PeerId},
     foundation::task::ExternalTaskSignal,
     peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
     proto::{
@@ -33,8 +33,8 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
         PeerManagerCore::my_peer_id(self)
     }
 
-    fn p2p_policy_flags(&self) -> P2pPolicyFlags {
-        PeerManagerCore::p2p_policy_flags(self)
+    fn p2p_policy(&self) -> P2pPolicy {
+        PeerManagerCore::p2p_policy(self)
     }
 
     async fn candidates(&self) -> Vec<UdpPunchCandidate> {
@@ -153,12 +153,8 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         PeerManagerCore::my_peer_id(self)
     }
 
-    fn p2p_policy_flags(&self) -> P2pPolicyFlags {
-        PeerManagerCore::p2p_policy_flags(self)
-    }
-
-    fn tcp_hole_punching_disabled(&self) -> bool {
-        PeerManagerCore::tcp_hole_punching_disabled(self)
+    fn p2p_policy(&self) -> P2pPolicy {
+        PeerManagerCore::p2p_policy(self)
     }
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {

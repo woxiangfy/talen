@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use super::super::{HolePunchTunnelSink, port_mapping::UdpPortMappingLease};
 
 use crate::{
-    config::P2pPolicyFlags,
+    config::P2pPolicy,
     connectivity::{
         protocol::ClientProtocolUpgrader,
         transport::{ConnectedTransport, ConnectedUdpSession},
@@ -435,7 +435,7 @@ where
 #[async_trait]
 pub trait UdpHolePunchPeerSource: Send + Sync {
     fn local_peer_id(&self) -> crate::config::PeerId;
-    fn p2p_policy_flags(&self) -> P2pPolicyFlags;
+    fn p2p_policy(&self) -> P2pPolicy;
 
     async fn candidates(&self) -> Vec<super::UdpPunchCandidate>;
 
@@ -468,7 +468,7 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
     }
 
     /// Whether this node explicitly opted into UDP hole punching / in-band
-    /// direct (`flags.inband_direct`). Servers reject punch requests when off.
+    /// direct (`p2p.allows_udp()`). Servers reject punch requests when off.
     fn inband_direct_enabled(&self) -> bool {
         true
     }

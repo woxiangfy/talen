@@ -11,7 +11,7 @@ use talen_proto::common::{Flags, PeerFeatureFlag, StunInfo};
 
 use crate::proto::acl::{Acl, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule};
 
-use super::{AccessControlConfig, CoreConfig, E2eConfig, NetworkIdentity};
+use super::{AccessControlConfig, CoreConfig, E2eConfig, NetworkIdentity, P2pPolicy};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AclRuleConfig {
@@ -234,6 +234,9 @@ pub struct PeerRuntimeSnapshot {
     pub max_direct_conns_per_peer_in_foreign_network: usize,
     pub hmac_secret_digest: bool,
     pub access_control: Option<AccessControlConfig>,
+    /// Effective P2P / direct-connect policy for this network context.
+    #[serde(default)]
+    pub p2p: P2pPolicy,
     /// E2E policy for this network context. Foreign contexts always carry the
     /// default (disabled) configuration.
     pub e2e: E2eConfig,
@@ -242,6 +245,7 @@ pub struct PeerRuntimeSnapshot {
 impl PeerRuntimeSnapshot {
     pub fn new(runtime: PeerRuntimeConfig, flags: Flags) -> Self {
         let avoid_relay_data_preference = runtime.feature_flags.avoid_relay_data;
+        let p2p = P2pPolicy::from_flags(&flags);
         Self {
             runtime,
             easytier_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -253,6 +257,7 @@ impl PeerRuntimeSnapshot {
             max_direct_conns_per_peer_in_foreign_network: 3,
             hmac_secret_digest: false,
             access_control: None,
+            p2p,
             e2e: E2eConfig::default(),
         }
     }

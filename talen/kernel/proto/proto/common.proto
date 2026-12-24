@@ -295,6 +295,11 @@ message PeerFeatureFlag {
   // never set it.
   bool inband_reflector = 16;
 
+  // Peer explicitly opts into TCP hole punching as a direct connection method
+  // ([p2p] mode direct/both with tcp_method = true). Foreign contexts never
+  // set it.
+  bool tcp_direct = 17;
+
   // 8 (is_credential_peer) / 12 (secure_mode) removed with the secure_mode
   // credential ecosystem; numbers kept reserved, never reused.
   reserved 8, 12;

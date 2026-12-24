@@ -79,6 +79,7 @@ pub struct PeerRuntimeSnapshotInput {
     pub hmac_secret_digest: bool,
     pub access_control: Option<crate::config::AccessControlConfig>,
     pub e2e: crate::config::E2eConfig,
+    pub p2p: crate::config::P2pPolicy,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -128,6 +129,7 @@ impl PeerRuntimeSnapshot {
             hmac_secret_digest,
             access_control,
             e2e,
+            p2p,
         } = input;
         let feature_flags = PeerFeatureFlag {
             kcp_input: !flags.disable_kcp_input,
@@ -135,17 +137,18 @@ impl PeerRuntimeSnapshot {
             support_conn_list_sync: true,
             quic_input: !flags.disable_quic_input,
             no_relay_quic: flags.disable_relay_quic,
-            need_p2p: flags.need_p2p,
-            disable_p2p: flags.disable_p2p,
+            need_p2p: false,
+            disable_p2p: !p2p.allows_direct(),
             avoid_relay_data: flags.disable_relay_data,
             require_e2e: e2e.require,
             support_inband_direct: true,
-            inband_direct: flags.inband_direct,
-            inband_reflector: flags.inband_reflector,
+            inband_direct: p2p.allows_udp(),
+            inband_reflector: p2p.serves_reflector(),
+            tcp_direct: p2p.allows_tcp(),
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
-            p2p_enabled: !flags.disable_p2p,
+            p2p_enabled: p2p.allows_direct(),
             relay_peer_rpc: flags.relay_all_peer_rpc,
             relay_data: !flags.disable_relay_data,
             latency_first: flags.latency_first,
@@ -189,6 +192,7 @@ impl PeerRuntimeSnapshot {
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
             access_control,
+            p2p,
             e2e,
         }
     }
@@ -483,20 +487,23 @@ fn config_ipv6(value: &IpPrefix) -> Option<Ipv6Inet> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PeerPacketPolicy {
     pub(crate) disable_relay_data: bool,
-    pub(crate) p2p_only: bool,
+    /// Whether sending may fall back to relay when no direct path exists.
+    pub(crate) fallback: bool,
     pub(crate) latency_first: bool,
-    pub(crate) disable_p2p: bool,
-    pub(crate) lazy_p2p: bool,
+    pub(crate) p2p: crate::config::P2pPolicy,
 }
 
 impl PeerPacketPolicy {
     fn from_flags(flags: &Flags) -> Self {
+        Self::from_parts(flags, crate::config::P2pPolicy::from_flags(flags))
+    }
+
+    fn from_parts(flags: &Flags, p2p: crate::config::P2pPolicy) -> Self {
         Self {
             disable_relay_data: flags.disable_relay_data,
-            p2p_only: flags.p2p_only,
-            latency_first: flags.latency_first && !flags.p2p_only,
-            disable_p2p: flags.disable_p2p,
-            lazy_p2p: flags.lazy_p2p,
+            fallback: p2p.fallback,
+            latency_first: flags.latency_first && p2p.fallback,
+            p2p,
         }
     }
 }
@@ -518,6 +525,10 @@ pub(crate) trait PeerContext: Send + Sync {
 
     fn flags(&self) -> Flags {
         Flags::default()
+    }
+
+    fn p2p_policy(&self) -> crate::config::P2pPolicy {
+        crate::config::P2pPolicy::from_flags(&self.flags())
     }
 
     fn packet_policy(&self) -> PeerPacketPolicy {
@@ -719,9 +730,14 @@ impl PeerContext for CorePeerContext {
         self.snapshot().flags.clone()
     }
 
+    fn p2p_policy(&self) -> crate::config::P2pPolicy {
+        self.snapshot().p2p
+    }
+
     fn packet_policy(&self) -> PeerPacketPolicy {
-        self.config
-            .with_snapshot(|snapshot| PeerPacketPolicy::from_flags(&snapshot.peer.flags))
+        self.config.with_snapshot(|snapshot| {
+            PeerPacketPolicy::from_parts(&snapshot.peer.flags, snapshot.peer.p2p)
+        })
     }
 
     fn host_routing_policy(&self) -> HostRoutingPolicy {
@@ -1073,6 +1089,7 @@ pub(crate) mod tests {
             },
             network_identity: NetworkIdentity::new("host-network".to_owned(), "secret".to_owned()),
             stun_info: StunInfo::default(),
+            p2p: crate::config::P2pPolicy::from_flags(&flags),
             flags,
             host_routing: HostRoutingPolicy {
                 local_exit_node_fallback: true,
@@ -1122,7 +1139,9 @@ pub(crate) mod tests {
         assert!(runtime.feature_flags.support_conn_list_sync);
         assert!(!runtime.feature_flags.quic_input);
         assert!(runtime.feature_flags.no_relay_quic);
-        assert!(runtime.feature_flags.need_p2p);
+        // `need_p2p` is always false in the new model: a peer can no longer
+        // override our own P2P policy.
+        assert!(!runtime.feature_flags.need_p2p);
         assert!(runtime.feature_flags.disable_p2p);
         assert!(runtime.feature_flags.avoid_relay_data);
         assert!(!snapshot.avoid_relay_data_preference);

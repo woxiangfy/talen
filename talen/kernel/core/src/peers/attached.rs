@@ -295,6 +295,7 @@ fn build_peer_snapshot(
     snapshot.flags.relay_all_peer_rpc = false;
     snapshot.flags.disable_relay_data = true;
     snapshot.flags.p2p_only = false;
+    snapshot.p2p = crate::config::P2pPolicy::default();
     snapshot.avoid_relay_data_preference = true;
     snapshot.peer_group_memberships.clear();
 
