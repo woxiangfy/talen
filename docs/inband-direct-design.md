@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | Phase 0 已评审（§10）；Phase 1 已实施（§12）；**Phase 2 核心链路已实施**（§13，复审发现与剩余项见 §14）；Phase 3 待评审 |
-| 日期 | 2026-12-23 |
+| 文档状态 | Phase 0 已评审（§10）；Phase 1 已实施（§12）；**Phase 2 已实施**（§13–§14），并在 Linux netns 模拟 NAT 完成端到端实测（§15）；Phase 3 待评审 |
+| 日期 | 2026-12-23（2026-12-24 补 §15 实测） |
 | 涉及范围 | `kernel/core/src/connectivity/{stun,hole_punch,direct}`、`socket/udp/{listener,layer,packet}`、`peers/route`、`proto/peer_rpc.proto`、实例配置 |
 | 关联文档 | `docs/talen-design.md`、`docs/upstream-residue.md` §1.1、`docs/protocol.md` |
 
@@ -143,7 +143,7 @@ message ExchangeDirectCandidatesResponse {
 ```
 （最终线格式与字段号以 §13.1 与 `peer_rpc.proto` 为准。）
 
-- 检查凭证：每次 attempt 由发起方生成 `(attempt_id: u32, token: [u8; 16])`；请求/响应经已认证 RPC 互相交换，之后 UDP 探测/回包均携带 `TLD1` 固定 41 字节头（`magic | kind(1=Probe,2=Reply) | target attempt_id+token | source attempt_id+token`）。只有携带本端存活 attempt 凭证、且 `source` 等于已绑定对端凭证的包才会被响应；其余静默丢弃。
+- 检查凭证：每次 attempt 由发起方生成 `(attempt_id: u32, token: [u8; 16])`；请求/响应经已认证 RPC 互相交换，之后 UDP 探测/回包均携带 `TLD1` 固定 45 字节头（`magic | kind(1=Probe,2=Reply) | target attempt_id+token | source attempt_id+token`）。只有携带本端存活 attempt 凭证、且 `source` 等于已绑定对端凭证的包才会被响应；其余静默丢弃。
 
 - 列表长度上限（如 8 条）防止放大；优先顺序 `Host > Mapped > Reflected`，但检查阶段对全部候选并行打（数量小，串行反而慢）。
 - **检查行为**：
@@ -211,7 +211,7 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 
 - 实现：候选生成/交换 RPC；并行检查调度器；peer-reflexive 新候选回传；接入 `connect_with_socket`/`admit`；`get_punch_hole_method` 退出决策；展示字段降级。
 - 验收：
-  1. 公网↔NAT、NAT↔NAT（非对称）在无 STUN 配置下直连成功，路由 `direct=yes` 且成本按既有逻辑更新；对称↔对称失败时保持中继且无异常日志风暴。
+  1. 公网↔NAT、NAT↔NAT（非对称）在无 STUN 配置下直连成功，路由 `direct=yes` 且成本按既有逻辑更新；对称↔对称失败时保持中继且无异常日志风暴（Linux netns 模拟 NAT 已实测，见 §15；真实三机待手工复验）。
   2. `three_node` 及现有 connectivity 集成测试回归通过；旧 `SendPunchPacket*` 对旧节点路径仍可用。
   3. 长时间运行无新增常驻探测流量（只有按需检查与 TTL 缓存刷新）。
 
@@ -288,7 +288,7 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 |---|---|
 | `peer_rpc.UdpHolePunchRpc.ExchangeDirectCandidates` | method index **7**；客户端超时 `3000 ms`；请求/响应字段号见 §5.3（`attempt_id=1`, `token=2`, `candidates=3`）；`token` 必须 16 字节，否则 `RemoteRejected`；缺认证 `src_peer_id` 拒绝；无 runtime 能力时返回 `RemoteRejected("in-band direct unavailable")` |
 | `peer_rpc.DirectCandidate` | `kind=1`（`HOST=0 / MAPPED=1 / REFLECTED=2`）、`addr=2`、`priority=3`、`optional source_peer_id=4`；`priority = kind_rank*100 + index`（`HOST < MAPPED < REFLECTED`） |
-| 探测/回包线格式 | `TLD1` 固定 **41 字节**：`magic(4) | kind(1) | target attempt_id(4)+token(16) | source attempt_id(4)+token(16)`；`kind=1 Probe / 2 Reply`；长度、magic 或 kind 不符即不识别（`socket/udp/direct.rs`） |
+| 探测/回包线格式 | `TLD1` 固定 **45 字节**：`magic(4) | kind(1) | target attempt_id(4)+token(16) | source attempt_id(4)+token(16)`；`kind=1 Probe / 2 Reply`；长度、magic 或 kind 不符即不识别（`socket/udp/direct.rs`） |
 | 检查凭证 | `DirectAttemptId { attempt_id: u32, token: [u8; 16] }`；每 attempt 随机生成，仅在已认证 RPC 中交换 |
 | attempt 表 | `DirectCheckRegistry`（每个候选检查 socket 一张）：上限 `8` 条（`DIRECT_CHECK_MAX_ATTEMPTS`），TTL `10 s`（`DIRECT_CHECK_ATTEMPT_TTL`）；`set_remote` 只能绑定一次且须匹配本地 token；仅对携带存活本地 attempt 凭证且 `source` 匹配已绑定对端凭证的 Probe 回 Reply；Reply 携带合法凭证时记录**首个**源地址为已验证地址并通知驱动；`finish` 释放条目 |
 | 候选清洗 | `sanitize_direct_candidates`：过滤端口 0、未指定/回环/组播/广播/链路本地地址；按 `(priority, kind_rank, addr)` 排序；按地址去重（低优先级值先者胜）；截断至 `8` 条（`DIRECT_MAX_CANDIDATES`）；本地发送前与收到对端列表后各执行一次 |
@@ -328,4 +328,54 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 5. **Mapped 候选条件**：仅在 UPnP/PCP/NAT-PMP 租约提供 gateway 外部端口且反射观测到公网 IP 时生成；无租约或无公网观测则跳过，不会用错误端口构造候选。
 6. **Open NAT 节点**：`collect_udp_punch_tasks` 仍在 `my_nat_type.is_open()` 时返回空，因此 open 节点不主动发起直连检查，但可作为 RPC 响应方执行 `ExchangeDirectCandidates` 并 accept 对端 SYN。
 7. **能力协商缺省**：对端 `feature_flag` 缺失或 `support_inband_direct=false` 视为不支持，继续走旧 NAT 矩阵与 `SendPunchPacket*` 路径。
-8. **未完成项（留待后续）**：Phase 2 §8 验收 1 的真实/模拟 NAT 端到端集成用例、§5.4 的 `nat` 展示降级与诊断字段、以及 Phase 3 清理（移除常驻分类器与旧 RPC）尚未实施；现有旧路径与 `SendPunchPacket*` 保持可用。
+8. **模拟 NAT 端到端已验收（2026-12-24）**：Linux 单机 netns 三节点拓扑（cone↔cone、cone↔sym 直连成功且停中继仍通；sym↔sym 超时保持中继且无日志风暴）见 §15。剩余事项：真实三机（家宽/热点/云主机）手工复验、把 netns 拓扑做成 `cargo test` 内的自动化用例（当前为 `docs/lab/inband-direct/lab.sh` 脚本）、§5.4 的 `nat` 展示降级与诊断字段、以及 Phase 3 清理（移除常驻分类器、旧 RPC 与 `SendPunchPacket*`）；现有旧路径保持可用。
+
+## 15. Linux 单机 netns 模拟 NAT 端到端实测（2026-12-24）
+
+环境：Debian 13 / 4 vCPU 测试机，内核 6.12；三节点使用同一 release 二进制（含 §13 与本轮两处修复），不配置 `stun_servers`。脚本与节点配置见 `docs/lab/inband-direct/`。
+
+### 15.1 拓扑与 NAT 规则
+
+- `labnode_a`（内网 10.10.1.2，虚拟 IP 10.144.144.1）位于 `labnat_a` 后，公网口 203.0.113.1；
+- `labnode_b`（内网 10.10.2.2，虚拟 IP 10.144.144.2）位于 `labnat_b` 后，公网口 203.0.113.2；
+- `labnode_r`（203.0.113.10，虚拟 IP 10.144.144.3）接在公网桥 `labbr` 上，作为 TCP/UDP 中继与反射点，监听 `tcp/udp 11010`；
+- `lab-a` / `lab-b` 只配 `[[peer]] uri = "tcp://203.0.113.10:11010"`；`lab-r` 不配 `[[peer]]`，由 A/B 主动连入；三节点同一 `network_name/network_secret`，虚拟网段 `10.144.144.0/24`；
+- **cone NAT**：出向 `SNAT --to-source <公网IP>`（端口保持）+ 入向 `PREROUTING -i wan -p udp -j DNAT --to-destination <内网IP>`（任意 UDP 均可打入）；`FORWARD` 默认 DROP，仅放行 `lan→wan` 与 `wan→lan`；
+- **对称 NAT（sym）**：出向 `SNAT --to-source <公网IP>:40000-49999 --random`（仅 UDP；TCP 固定源地址以保持控制隧道），`FORWARD` 只放行 `lan→wan` 与 `ESTABLISHED,RELATED`，入向新流丢弃；
+- ICMP 不做 SNAT，因此 sym 场景下 `ping 203.0.113.10` 不通属预期，不影响 TCP/UDP 控制面与被测数据面。
+
+### 15.2 复现
+
+```bash
+# Linux 测试机（root；需要 iproute2、iptables、conntrack；抓包可选 tcpdump）
+cp -r docs/lab/inband-direct /root/lab
+cd /root/talen && cargo build --release -p talen            # 产物 target/release/tlm
+/root/lab/lab.sh up cone cone && /root/lab/lab.sh start
+/root/talen/target/release/tlm peers --pipe laba            # 等 lab-b 行变为 tunnel=udp / direct=yes
+ip netns exec labnode_a ping -c 3 10.144.144.2              # 虚拟 IP 数据面
+kill "$(cat /root/lab/r.pid)" && sleep 5                    # 停中继
+ip netns exec labnode_a ping -c 3 10.144.144.2              # 仍应 3/3，确认不依赖中继
+/root/lab/lab.sh down                                       # 清理 netns 与进程
+# 其他组合：/root/lab/lab.sh up cone sym | up sym sym（先 down 再 up）
+```
+
+### 15.3 实测结果
+
+| 场景 | 结果（`tlm peers --pipe laba` 的 `lab-b` 行） | 数据面 | 关键日志（`in-band direct` 前缀） |
+|---|---|---|---|
+| cone ↔ cone | 约 10 s 内 `tunnel=udp`、`direct=yes`（cost 由 2 降为 1） | A→B ping 3/3，avg ≈1.1 ms；停 `labnode_r` 后仍 3/3 | A：`accepted a peer session remote_addr=203.0.113.2:<port>`、`check connected remote_addr=203.0.113.2:<port>`、`admitted a transport`；B 对称出现 `connected`/`accepted` |
+| cone ↔ sym | 约 14 s 内 `tunnel=udp`、`direct=yes` | A↔B 双向 ping 3/3，avg ≈1.0–1.2 ms；停 R 后仍 3/3 | B（sym）`connected remote_addr=203.0.113.1:<A 的映射>`；A `accepted remote_addr=203.0.113.2:<sym NAT 新建映射端口>`（随机端口 40000–49999，不在交换列表中，peer-reflexive 生效） |
+| sym ↔ sym | 保持 `tunnel=-`、`direct=relay`（cost 2） | 经 R 中继 ping 3/3，avg ≈1.2 ms | 每轮 `responder check timed out` → `did not connect; retrying after backoff`；16 s 内每端 8 条 direct 日志，无风暴（退避生效） |
+
+### 15.4 实测发现并修复的缺陷
+
+真实 RPC/UDP 路径暴露了两处此前单测未覆盖的缺陷（均已修复并补回归测试）：
+
+1. **RPC endpoint 的 inbound 委托缺失**：`rpc.rs` 中 `impl UdpHolePunchInbound for UdpHolePunchRpcEndpoint` 只委托了旧打洞方法，缺少 `reflect_probe` 与 `exchange_direct_candidates`；RPC handler 通过 `UdpHolePunchInbound::xxx(self, ...)` 调用时落到 trait 默认实现，分别返回 `RemoteRejected("in-band reflection not supported")` 与 `RemoteRejected("in-band direct not supported")`。表现：`ReflectProbe` 失败，候选只剩 Host（`candidates=1`）；候选交换毫秒级被拒。修复：在 endpoint 的 inbound 实现补两个委托到 `self.inner`；`server.rs` 新增 `rpc_endpoint_delegates_inband_inbound_to_server` 回归测试。
+2. **探测包 target/source 写反**：`DirectProbePacket::probe(target, source)` 要求 `target=对端 attempt`、`source=本机 attempt`，而 `run_direct_attempt_inner` 写成 `probe(local, remote)`。表现：双方各自每 200 ms 向对端候选发 45 字节 `TLD1`，但对端 `DirectCheckRegistry` 按 `target.attempt_id` 查不到本机 attempt，从不回 Reply，5 s 超时（抓包见双向周期 Probe、无 Reply）。修复为 `probe(remote, local)`；`connectivity/hole_punch/udp/direct.rs` 单测中的 `FakeCheckSocket::send_raw` 改为解析 `TLD1` 并断言 `kind/source/target`。
+
+### 15.5 验证
+
+- `cargo test -p talen-core --lib`：1076 passed / 0 failed / 1 ignored（含新增回归测试）。
+- 改动文件 `cargo clippy -p talen-core --lib --tests` 无告警；已用 `rustfmt --edition 2024` 格式化。
+- 未做：真实三台机器（家宽/热点/云主机）手工复验；netns 拓扑尚未做成 `cargo test` 自动化用例（脚本需 root 与 netns）；§5.4 `nat` 展示降级；Phase 3 清理。

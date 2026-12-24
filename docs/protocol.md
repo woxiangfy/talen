@@ -113,7 +113,7 @@ UDP 上先有会话层（Syn/Sack/Data/Fin），再有隧道负载：
 - V4/V6 重定向包只从回环接口接受，避免被远端当作“打洞放大器”。
 - 无隧道头的裸 UDP 报文若为 `TLP1` + 16 字节 nonce（共 20 字节），按带内反射探测处理：
   listener 只记录已登记 nonce 的来源地址、绝不回包；未登记或格式不符直接丢弃（§6.3 `ReflectProbe`）。
-- 无隧道头的裸 UDP 报文若以 `TLD1` 开头且总长为 41 字节，按带内直连检查包处理：
+- 无隧道头的裸 UDP 报文若以 `TLD1` 开头且总长为 45 字节，按带内直连检查包处理：
   `magic(4) | kind(1: 1=Probe, 2=Reply) | target attempt_id(4) + target token(16) | source attempt_id(4) + source token(16)`。
   候选检查 socket 仅对携带本机存活 attempt 凭证且 `source` 与已绑定对端凭证一致的包回 Reply；
   Reply 携带的源地址即对端验证地址（可为 peer-reflexive）。其余一律静默丢弃，不分配状态（§6.3 `ExchangeDirectCandidates`）。
