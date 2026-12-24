@@ -1,3 +1,4 @@
+mod direct;
 mod inband;
 mod layer;
 mod listener;
@@ -12,6 +13,11 @@ const UDP_SESSION_RESEND_INTERVAL: std::time::Duration = std::time::Duration::fr
 const UDP_SESSION_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const UDP_SESSION_QUEUE_CAPACITY: usize = 128;
 
+pub use direct::{
+    DIRECT_ATTEMPT_TOKEN_LEN, DIRECT_CHECK_ATTEMPT_TTL, DIRECT_PROBE_PACKET_LEN, DirectAttemptId,
+    DirectCheckRegistry, DirectProbeKind, DirectProbePacket, build_direct_probe_packet,
+    parse_direct_attempt_token, parse_direct_probe_packet,
+};
 pub use inband::{
     INBAND_PROBE_NONCE_LEN, INBAND_PROBE_PACKET_LEN, INBAND_REFLECT_MAX_CLAIMS,
     INBAND_REFLECT_MAX_TTL_MS, INBAND_REFLECT_MIN_TTL_MS, InbandProbeNonce, InbandReflectRegistry,

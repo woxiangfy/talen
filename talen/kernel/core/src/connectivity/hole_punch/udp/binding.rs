@@ -7,32 +7,39 @@ use std::{
 
 use anyhow::Context as _;
 use async_trait::async_trait;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
     connectivity::{
         LocalListenerUrls,
         direct::DirectConnectorHost,
-        hole_punch::port_mapping::{UdpPortMappingPlatform, start_udp_port_mapping},
+        hole_punch::port_mapping::{
+            UdpPortMappingLease, UdpPortMappingPlatform, start_udp_port_mapping,
+        },
         hole_punch::{HolePunchRpcRegistry, HolePunchTunnelSink},
         protocol::ClientProtocolUpgrader,
         stun::{StunInfoProvider, StunSocketMapper},
     },
+    foundation::time::sleep,
     proto::peer_rpc::UdpHolePunchRpcServer,
     socket::{
         IpVersion, ListenerConnectionCounter, SocketContext,
         tcp::VirtualTcpSocketFactory,
         udp::{
-            InbandProbeNonce, InbandReflectRegistry, UdpBindOptions, UdpSessionLayer,
-            UdpSessionSocket, UdpSessionStunResponder, VirtualUdpSocket, VirtualUdpSocketFactory,
+            DIRECT_CHECK_ATTEMPT_TTL, DirectAttemptId, DirectCheckRegistry, InbandProbeNonce,
+            InbandReflectRegistry, UdpBindOptions, UdpSessionLayer, UdpSessionSocket,
+            UdpSessionStunResponder, VirtualUdpSocket, VirtualUdpSocketFactory,
             build_inband_probe_packet,
         },
     },
 };
 
 use super::{
+    DirectCandidate, DirectCandidateKind, DirectCheckSetup, DirectCheckSocket,
     ProtocolUdpHolePunchTransportSink, ReflectProbe, UdpHolePunchConnector, UdpHolePunchPeerSource,
     UdpHolePunchRuntime, UdpHolePunchSignaling, UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket,
     UdpResolvedPublicAddr, UdpSymPunchLock,
+    direct::{candidate_priority, sanitize_direct_candidates},
     rpc::{PeerRpcUdpHolePunchSignaling, UdpHolePunchRpcEndpoint, UdpHolePunchRpcSource},
 };
 
@@ -46,6 +53,8 @@ const INBAND_REFLECT_PROBE_ROUNDS: usize = 3;
 const INBAND_REFLECT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
 /// Upper bound on probe targets derived from one reflector's reply.
 const INBAND_REFLECT_MAX_TARGETS: usize = 16;
+/// Upper bound on concurrent candidate check sockets per node.
+const DIRECT_CHECK_MAX_CONCURRENT: usize = 32;
 
 /// Candidate probe destinations for one reflector: each usable interface IPv4
 /// combined with every UDP listener port, plus concrete listener hosts (e.g.
@@ -108,6 +117,133 @@ where
         }
     }
     None
+}
+
+/// Observe this socket's public source address through one reflector.
+async fn reflect_observe_via<S, G>(
+    socket: &Arc<S>,
+    signaling: &G,
+    peer_id: crate::config::PeerId,
+) -> Option<SocketAddr>
+where
+    S: VirtualUdpSocket + 'static,
+    G: UdpHolePunchSignaling,
+{
+    let nonce: InbandProbeNonce = rand::random();
+    let request = ReflectProbe {
+        nonce,
+        timeout_ms: INBAND_REFLECT_PROBE_TIMEOUT_MS,
+    };
+    let reply = match signaling.reflect_probe(peer_id, request.clone()).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            tracing::debug!(?error, %peer_id, "in-band reflect probe register failed");
+            return None;
+        }
+    };
+    if let Some(observed) = reply.observed {
+        return Some(observed);
+    }
+    let targets = inband_probe_targets(&reply.udp_listeners, &reply.interface_ipv4s);
+    if targets.is_empty() {
+        tracing::debug!(
+            %peer_id,
+            listeners = reply.udp_listeners.len(),
+            interface_ipv4s = reply.interface_ipv4s.len(),
+            "in-band reflector returned no probe targets"
+        );
+        return None;
+    }
+    let packet = build_inband_probe_packet(&nonce);
+    for _ in 0..INBAND_REFLECT_PROBE_ROUNDS {
+        for target in &targets {
+            if let Err(error) = socket.send_to(&packet, *target).await {
+                tracing::debug!(?error, ?target, %peer_id, "failed to send in-band probe");
+            }
+        }
+        sleep(INBAND_REFLECT_POLL_INTERVAL).await;
+        match signaling.reflect_probe(peer_id, request.clone()).await {
+            Ok(next) => {
+                if let Some(addr) = next.observed {
+                    tracing::debug!(%peer_id, mapped_addr = %addr, "in-band reflect probe observed");
+                    return Some(addr);
+                }
+            }
+            Err(error) => {
+                tracing::debug!(?error, %peer_id, "in-band reflect probe poll failed");
+            }
+        }
+    }
+    None
+}
+
+/// Probe every reflector concurrently and return all observations in
+/// reflector preference order. Used by Phase 2 candidate generation so a
+/// node exposes one `Reflected` candidate per distinct mapping.
+async fn collect_inband_observations<S, G>(
+    socket: &Arc<S>,
+    signaling: &G,
+    reflectors: Vec<crate::config::PeerId>,
+) -> Vec<(crate::config::PeerId, SocketAddr)>
+where
+    S: VirtualUdpSocket + 'static,
+    G: UdpHolePunchSignaling,
+{
+    let probes = reflectors
+        .into_iter()
+        .take(INBAND_REFLECT_MAX_REFLECTORS)
+        .map(|peer_id| async move {
+            let observed = reflect_observe_via(socket, signaling, peer_id).await;
+            (peer_id, observed)
+        });
+    futures::future::join_all(probes)
+        .await
+        .into_iter()
+        .filter_map(|(peer_id, observed)| observed.map(|addr| (peer_id, addr)))
+        .collect()
+}
+
+async fn host_candidates<H>(
+    host: &H,
+    context: &SocketContext,
+    local_port: u16,
+) -> Vec<DirectCandidate>
+where
+    H: DirectConnectorHost,
+{
+    let ip_list = host
+        .collect_ip_addrs(&context.clone().with_ip_version(IpVersion::V4))
+        .await;
+    let mut addrs: Vec<Ipv4Addr> = ip_list
+        .interface_ipv4s
+        .into_iter()
+        .map(Ipv4Addr::from)
+        .collect();
+    if let Some(public_ipv4) = ip_list.public_ipv4 {
+        let public_ipv4 = Ipv4Addr::from(public_ipv4);
+        if !public_ipv4.is_unspecified() {
+            addrs.push(public_ipv4);
+        }
+    }
+    addrs.sort_unstable();
+    addrs.dedup();
+    addrs
+        .into_iter()
+        .filter(|ip| {
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_link_local())
+        })
+        .enumerate()
+        .map(|(index, ip)| DirectCandidate {
+            kind: DirectCandidateKind::Host,
+            addr: SocketAddr::V4(SocketAddrV4::new(ip, local_port)),
+            priority: candidate_priority(DirectCandidateKind::Host, index as u32),
+            source_peer_id: None,
+        })
+        .collect()
 }
 
 async fn resolve_public_addr_with_policy<S>(
@@ -300,6 +436,78 @@ where
     }
 }
 
+struct CoreDirectCheckSocket<H>
+where
+    H: DirectConnectorHost,
+    HostUdpSocket<H>: VirtualUdpSocket,
+{
+    layer: Arc<CoreUdpSessionLayer<H>>,
+    registry: Arc<DirectCheckRegistry>,
+    local: DirectAttemptId,
+    _lease: Option<Box<dyn UdpPortMappingLease>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<H> std::fmt::Debug for CoreDirectCheckSocket<H>
+where
+    H: DirectConnectorHost,
+    HostUdpSocket<H>: VirtualUdpSocket,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreDirectCheckSocket")
+            .field("local", &self.local)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl<H> DirectCheckSocket for CoreDirectCheckSocket<H>
+where
+    H: DirectConnectorHost + Send + Sync + 'static,
+    HostUdpSocket<H>: VirtualUdpSocket + 'static,
+{
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.layer.local_addr()
+    }
+
+    async fn send_raw(&self, data: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+        self.layer.send_raw(data, target).await
+    }
+
+    async fn connect(&self, remote: SocketAddr) -> anyhow::Result<UdpPunchSocket> {
+        let session = self
+            .layer
+            .connect(remote)
+            .await
+            .map_err(|error| anyhow::anyhow!("direct check connect failed: {error}"))?;
+        Ok(UdpPunchSocket::new(session, remote, self.layer.clone()))
+    }
+
+    async fn accept(&self) -> anyhow::Result<UdpPunchSocket> {
+        let session = self.layer.accept().await?;
+        let remote_addr = session.peer_addr()?;
+        Ok(UdpPunchSocket::new(
+            session,
+            remote_addr,
+            self.layer.clone(),
+        ))
+    }
+
+    fn set_remote_attempt(&self, remote: DirectAttemptId) {
+        self.registry.set_remote(self.local, remote);
+    }
+
+    fn verified_addr(&self) -> watch::Receiver<Option<SocketAddr>> {
+        self.registry
+            .verified_receiver(self.local)
+            .unwrap_or_else(|| watch::channel(None).1)
+    }
+
+    fn finish(&self) {
+        self.registry.finish(self.local);
+    }
+}
+
 struct CoreUdpPunchAcceptor<H>
 where
     H: VirtualUdpSocketFactory,
@@ -374,6 +582,7 @@ where
     inband_reflect: Arc<InbandReflectRegistry>,
     legacy_stun_responder: bool,
     local_listeners: Arc<dyn LocalListenerUrls>,
+    direct_check_permits: Arc<Semaphore>,
 }
 
 impl<H, P> CoreUdpHolePunchRuntime<H, P>
@@ -404,6 +613,7 @@ where
             inband_reflect,
             legacy_stun_responder,
             local_listeners,
+            direct_check_permits: Arc::new(Semaphore::new(DIRECT_CHECK_MAX_CONCURRENT)),
         }
     }
 
@@ -490,71 +700,7 @@ where
         let signaling = PeerRpcUdpHolePunchSignaling::new(self.peer_source.clone());
         try_inband_reflectors(reflectors, |peer_id| {
             let signaling = &signaling;
-            async move {
-                let nonce: InbandProbeNonce = rand::random();
-                let request = ReflectProbe {
-                    nonce,
-                    timeout_ms: INBAND_REFLECT_PROBE_TIMEOUT_MS,
-                };
-                let reply = match signaling.reflect_probe(peer_id, request.clone()).await {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        tracing::debug!(
-                            ?error,
-                            %peer_id,
-                            "in-band reflect probe register failed"
-                        );
-                        return None;
-                    }
-                };
-                if let Some(observed) = reply.observed {
-                    return Some(observed);
-                }
-                let targets = inband_probe_targets(&reply.udp_listeners, &reply.interface_ipv4s);
-                if targets.is_empty() {
-                    tracing::debug!(
-                        %peer_id,
-                        listeners = reply.udp_listeners.len(),
-                        interface_ipv4s = reply.interface_ipv4s.len(),
-                        "in-band reflector returned no probe targets"
-                    );
-                    return None;
-                }
-                let packet = build_inband_probe_packet(&nonce);
-                for _ in 0..INBAND_REFLECT_PROBE_ROUNDS {
-                    for target in &targets {
-                        if let Err(error) = socket.send_to(&packet, *target).await {
-                            tracing::debug!(
-                                ?error,
-                                ?target,
-                                %peer_id,
-                                "failed to send in-band probe"
-                            );
-                        }
-                    }
-                    tokio::time::sleep(INBAND_REFLECT_POLL_INTERVAL).await;
-                    match signaling.reflect_probe(peer_id, request.clone()).await {
-                        Ok(next) => {
-                            if let Some(addr) = next.observed {
-                                tracing::debug!(
-                                    %peer_id,
-                                    mapped_addr = %addr,
-                                    "in-band reflect probe observed"
-                                );
-                                return Some(addr);
-                            }
-                        }
-                        Err(error) => {
-                            tracing::debug!(
-                                ?error,
-                                %peer_id,
-                                "in-band reflect probe poll failed"
-                            );
-                        }
-                    }
-                }
-                None
-            }
+            async move { reflect_observe_via(socket, signaling, peer_id).await }
         })
         .await
     }
@@ -690,6 +836,93 @@ where
             );
         }
         Ok(UdpPunchSocket::new(session, remote, layer))
+    }
+
+    async fn prepare_direct_check(
+        &self,
+        local: DirectAttemptId,
+    ) -> anyhow::Result<Option<DirectCheckSetup>> {
+        let Ok(permit) = self.direct_check_permits.clone().try_acquire_owned() else {
+            tracing::debug!("in-band direct: too many concurrent candidate checks");
+            return Ok(None);
+        };
+        let bind = UdpBindOptions::hole_punch_candidate()
+            .with_context(self.socket_context.clone().with_ip_version(IpVersion::V4));
+        let socket = self.host.bind_udp(bind).await?;
+        let local_port = socket.local_addr()?.port();
+        let local_listener: url::Url = format!("udp://0.0.0.0:{local_port}").parse()?;
+
+        // Best-effort UPnP/PCP/NAT-PMP mapping so a Mapped candidate can be
+        // advertised alongside Host/Reflected ones.
+        let lease = match self.platform.clone() {
+            Some(platform) if !self.peer_source.p2p_policy_flags().disable_upnp => {
+                match start_udp_port_mapping(platform, self.events.clone(), &local_listener).await {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        tracing::debug!(?error, "direct check udp port mapping failed");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        let signaling = PeerRpcUdpHolePunchSignaling::new(self.peer_source.clone());
+        let reflectors = self.peer_source.inband_reflect_candidates().await;
+        let observations = collect_inband_observations(&socket, &signaling, reflectors).await;
+
+        let mut candidates =
+            host_candidates(self.host.as_ref(), &self.socket_context, local_port).await;
+        let mapped_external_port = lease
+            .as_ref()
+            .and_then(|lease| lease.gateway_external_port());
+        if let (Some(external_port), Some((_, observed))) =
+            (mapped_external_port, observations.first())
+        {
+            candidates.push(DirectCandidate {
+                kind: DirectCandidateKind::Mapped,
+                addr: SocketAddr::new(observed.ip(), external_port),
+                priority: candidate_priority(DirectCandidateKind::Mapped, 0),
+                source_peer_id: None,
+            });
+        }
+        for (index, (peer_id, addr)) in observations.iter().enumerate() {
+            candidates.push(DirectCandidate {
+                kind: DirectCandidateKind::Reflected,
+                addr: *addr,
+                priority: candidate_priority(DirectCandidateKind::Reflected, index as u32),
+                source_peer_id: Some(*peer_id),
+            });
+        }
+        let candidates = sanitize_direct_candidates(candidates);
+        tracing::debug!(
+            ?local,
+            candidates = candidates.len(),
+            "in-band direct: prepared candidate check socket"
+        );
+
+        let registry = Arc::new(DirectCheckRegistry::new());
+        if registry.register(local, DIRECT_CHECK_ATTEMPT_TTL).is_none() {
+            anyhow::bail!("failed to register direct check attempt");
+        }
+        let layer = Arc::new(UdpSessionLayer::new_with_direct_checks(
+            socket,
+            self.host.clone(),
+            self.legacy_stun_responder,
+            Some(self.inband_reflect.clone()),
+            registry.clone(),
+        ));
+        let handle = Arc::new(CoreDirectCheckSocket {
+            layer,
+            registry,
+            local,
+            _lease: lease,
+            _permit: permit,
+        });
+        Ok(Some(DirectCheckSetup {
+            socket: handle,
+            candidates,
+        }))
     }
 }
 

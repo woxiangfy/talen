@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use crate::{
     config::PeerId,
     connectivity::hole_punch::udp::{
-        ReflectProbe, ReflectProbeResult, SelectPunchListener,
+        DirectCandidate, DirectCandidateKind, ExchangeDirectCandidates,
+        ExchangeDirectCandidatesResult, ReflectProbe, ReflectProbeResult, SelectPunchListener,
         SelectPunchListenerResponse as CoreSelectPunchListenerResponse, SendPunchPacketBothEasySym,
         SendPunchPacketBothEasySymResponse as CoreSendPunchPacketBothEasySymResponse,
         SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
@@ -23,21 +24,24 @@ use crate::{
     proto::{
         common::Void,
         peer_rpc::{
-            ReflectProbeRequest, ReflectProbeResponse, SelectPunchListenerRequest,
-            SelectPunchListenerResponse, SendPunchPacketBothEasySymRequest,
-            SendPunchPacketBothEasySymResponse, SendPunchPacketConeRequest,
-            SendPunchPacketEasySymRequest, SendPunchPacketHardSymRequest,
-            SendPunchPacketHardSymResponse, UdpHolePunchRpc,
+            DirectCandidate as RpcDirectCandidate, ExchangeDirectCandidatesRequest,
+            ExchangeDirectCandidatesResponse, ReflectProbeRequest, ReflectProbeResponse,
+            SelectPunchListenerRequest, SelectPunchListenerResponse,
+            SendPunchPacketBothEasySymRequest, SendPunchPacketBothEasySymResponse,
+            SendPunchPacketConeRequest, SendPunchPacketEasySymRequest,
+            SendPunchPacketHardSymRequest, SendPunchPacketHardSymResponse, UdpHolePunchRpc,
+            direct_candidate,
         },
         rpc_types::{self, controller::BaseController},
     },
-    socket::udp::parse_inband_probe_nonce,
+    socket::udp::{DirectAttemptId, parse_direct_attempt_token, parse_inband_probe_nonce},
 };
 
 const CONE_RPC_TIMEOUT_MS: i32 = 4000;
 const SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
 const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 2000;
 const REFLECT_RPC_TIMEOUT_MS: i32 = 1500;
+const DIRECT_EXCHANGE_RPC_TIMEOUT_MS: i32 = 3000;
 
 const RATE_LIMIT_BUCKET_CAPACITY: f64 = 32.0;
 const RATE_LIMIT_REFILL_PER_SECOND: f64 = 8.0;
@@ -118,6 +122,44 @@ fn reflect_controller() -> BaseController {
         timeout_ms: REFLECT_RPC_TIMEOUT_MS,
         ..Default::default()
     }
+}
+
+fn direct_controller() -> BaseController {
+    BaseController {
+        timeout_ms: DIRECT_EXCHANGE_RPC_TIMEOUT_MS,
+        ..Default::default()
+    }
+}
+
+fn direct_candidate_to_rpc(candidate: &DirectCandidate) -> RpcDirectCandidate {
+    RpcDirectCandidate {
+        kind: match candidate.kind {
+            DirectCandidateKind::Host => direct_candidate::Kind::Host as i32,
+            DirectCandidateKind::Mapped => direct_candidate::Kind::Mapped as i32,
+            DirectCandidateKind::Reflected => direct_candidate::Kind::Reflected as i32,
+        },
+        addr: Some(candidate.addr.into()),
+        priority: candidate.priority,
+        source_peer_id: candidate.source_peer_id,
+    }
+}
+
+fn direct_candidate_from_rpc(input: RpcDirectCandidate) -> Option<DirectCandidate> {
+    let kind = match direct_candidate::Kind::try_from(input.kind).ok()? {
+        direct_candidate::Kind::Host => DirectCandidateKind::Host,
+        direct_candidate::Kind::Mapped => DirectCandidateKind::Mapped,
+        direct_candidate::Kind::Reflected => DirectCandidateKind::Reflected,
+    };
+    Some(DirectCandidate {
+        kind,
+        addr: SocketAddr::from(input.addr?),
+        priority: input.priority,
+        source_peer_id: input.source_peer_id,
+    })
+}
+
+fn invalid_direct_token_error() -> UdpHolePunchSignalError {
+    UdpHolePunchSignalError::RemoteRejected("direct candidate token must be 16 bytes".into())
 }
 
 fn select_listener_request_to_rpc(request: SelectPunchListener) -> SelectPunchListenerRequest {
@@ -416,6 +458,42 @@ where
             observed: response.observed.map(SocketAddr::from),
         })
     }
+
+    async fn exchange_direct_candidates(
+        &self,
+        dst_peer_id: PeerId,
+        request: ExchangeDirectCandidates,
+    ) -> Result<ExchangeDirectCandidatesResult, UdpHolePunchSignalError> {
+        let response = self
+            .rpc_stub(dst_peer_id)
+            .exchange_direct_candidates(
+                direct_controller(),
+                ExchangeDirectCandidatesRequest {
+                    attempt_id: request.local.attempt_id,
+                    token: request.local.token.to_vec(),
+                    candidates: request
+                        .candidates
+                        .iter()
+                        .map(direct_candidate_to_rpc)
+                        .collect(),
+                },
+            )
+            .await
+            .map_err(map_rpc_error)?;
+        let token =
+            parse_direct_attempt_token(&response.token).ok_or_else(invalid_direct_token_error)?;
+        Ok(ExchangeDirectCandidatesResult {
+            remote: DirectAttemptId {
+                attempt_id: response.attempt_id,
+                token,
+            },
+            candidates: response
+                .candidates
+                .into_iter()
+                .filter_map(direct_candidate_from_rpc)
+                .collect(),
+        })
+    }
 }
 
 pub(super) struct UdpHolePunchRpcEndpoint<R, T>
@@ -700,6 +778,44 @@ where
             udp_listeners: result.udp_listeners.into_iter().map(Into::into).collect(),
             interface_ipv4s: result.interface_ipv4s.into_iter().map(Into::into).collect(),
             observed: result.observed.map(Into::into),
+        })
+    }
+
+    async fn exchange_direct_candidates(
+        &self,
+        controller: Self::Controller,
+        input: ExchangeDirectCandidatesRequest,
+    ) -> rpc_types::error::Result<ExchangeDirectCandidatesResponse> {
+        self.allow_rpc_request(&controller)?;
+        let owner = input_non_owner_error(&controller)?;
+        let token = parse_direct_attempt_token(&input.token)
+            .ok_or_else(|| anyhow::anyhow!("direct candidate token must be 16 bytes"))?;
+        let result = UdpHolePunchInbound::exchange_direct_candidates(
+            self,
+            owner,
+            ExchangeDirectCandidates {
+                local: DirectAttemptId {
+                    attempt_id: input.attempt_id,
+                    token,
+                },
+                candidates: input
+                    .candidates
+                    .into_iter()
+                    .filter_map(direct_candidate_from_rpc)
+                    .collect(),
+            },
+        )
+        .await
+        .map_err(signal_error_to_rpc_error)?;
+
+        Ok(ExchangeDirectCandidatesResponse {
+            attempt_id: result.remote.attempt_id,
+            token: result.remote.token.to_vec(),
+            candidates: result
+                .candidates
+                .iter()
+                .map(direct_candidate_to_rpc)
+                .collect(),
         })
     }
 }
@@ -1045,6 +1161,77 @@ mod tests {
         assert_eq!(
             map_rpc_error(rpc_types::error::Error::Timeout(elapsed)),
             UdpHolePunchSignalError::Timeout
+        );
+    }
+
+    #[test]
+    fn direct_candidate_dto_round_trip_preserves_all_fields() {
+        let candidates = [
+            DirectCandidate {
+                kind: DirectCandidateKind::Host,
+                addr: "192.168.1.10:40000".parse().unwrap(),
+                priority: 0,
+                source_peer_id: Some(42),
+            },
+            DirectCandidate {
+                kind: DirectCandidateKind::Mapped,
+                addr: "198.51.100.9:31009".parse().unwrap(),
+                priority: 100,
+                source_peer_id: None,
+            },
+            DirectCandidate {
+                kind: DirectCandidateKind::Reflected,
+                addr: "203.0.113.9:42000".parse().unwrap(),
+                priority: 201,
+                source_peer_id: Some(7),
+            },
+        ];
+
+        let rpc = candidates
+            .iter()
+            .map(direct_candidate_to_rpc)
+            .collect::<Vec<_>>();
+        assert_eq!(rpc[0].kind, direct_candidate::Kind::Host as i32);
+        assert_eq!(rpc[1].kind, direct_candidate::Kind::Mapped as i32);
+        assert_eq!(rpc[2].kind, direct_candidate::Kind::Reflected as i32);
+        assert_eq!(
+            rpc.iter()
+                .cloned()
+                .map(|candidate| direct_candidate_from_rpc(candidate).unwrap())
+                .collect::<Vec<_>>(),
+            candidates
+        );
+
+        let missing_addr = direct_candidate_to_rpc(&candidates[0]);
+        assert!(
+            direct_candidate_from_rpc(RpcDirectCandidate {
+                addr: None,
+                ..missing_addr
+            })
+            .is_none()
+        );
+        let unknown_kind = direct_candidate_to_rpc(&candidates[0]);
+        assert!(
+            direct_candidate_from_rpc(RpcDirectCandidate {
+                kind: 9,
+                ..unknown_kind
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn direct_exchange_controller_matches_timeout() {
+        assert_eq!(
+            direct_controller().timeout_ms,
+            DIRECT_EXCHANGE_RPC_TIMEOUT_MS
+        );
+        assert_eq!(direct_controller().timeout_ms, 3000);
+        assert_eq!(
+            invalid_direct_token_error(),
+            UdpHolePunchSignalError::RemoteRejected(
+                "direct candidate token must be 16 bytes".to_owned()
+            )
         );
     }
 

@@ -16,6 +16,13 @@ const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(240);
 
 pub(crate) trait UdpPortMappingLease: Send + Sync + fmt::Debug {
     fn public_addr_resolved(&self, _mapped_addr: SocketAddr) {}
+
+    /// External port the gateway allocated for this mapping, when known.
+    /// In-band direct uses it to derive a `Mapped` candidate from an observed
+    /// public IP.
+    fn gateway_external_port(&self) -> Option<u16> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +146,10 @@ impl Drop for ManagedUdpPortMappingLease {
 }
 
 impl UdpPortMappingLease for ManagedUdpPortMappingLease {
+    fn gateway_external_port(&self) -> Option<u16> {
+        Some(self.gateway_external_port)
+    }
+
     fn public_addr_resolved(&self, mapped_addr: SocketAddr) {
         self.events.emit(CoreEvent::UdpPortMappingEstablished {
             local_listener: self.local_listener.clone(),

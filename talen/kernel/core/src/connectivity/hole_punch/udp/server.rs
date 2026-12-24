@@ -20,19 +20,23 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::{
     connectivity::{hole_punch::port_mapping::UdpPortMappingLease, stun::StunInfoProvider},
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
-    socket::{ListenerConnectionCounter, udp::VirtualUdpSocket},
+    socket::{
+        ListenerConnectionCounter,
+        udp::{DirectAttemptId, VirtualUdpSocket},
+    },
 };
 
 use super::{
-    MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS, ReflectProbe, ReflectProbeResult,
-    ReusableUdpPunchListener, SelectPunchListener, SelectPunchListenerResponse,
-    SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse, SendPunchPacketCone,
-    SendPunchPacketEasySym, SendPunchPacketHardSym, SendPunchPacketHardSymResponse,
-    UdpHolePunchInbound, UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchTransportSink,
-    UdpPunchListener, UdpSocketArray, UdpSymPunchLock, can_reuse_port_mapping_listener,
-    can_reuse_public_listener, select_reusable_port_mapping_listener_idx,
-    select_reusable_public_listener_idx, should_create_public_listener,
-    should_retry_public_listener_selection,
+    ExchangeDirectCandidates, ExchangeDirectCandidatesResult, MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
+    ReflectProbe, ReflectProbeResult, ReusableUdpPunchListener, SelectPunchListener,
+    SelectPunchListenerResponse, SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse,
+    SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
+    SendPunchPacketHardSymResponse, UdpHolePunchInbound, UdpHolePunchRuntime,
+    UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpPunchListener, UdpSocketArray,
+    UdpSymPunchLock, can_reuse_port_mapping_listener, can_reuse_public_listener,
+    direct::{run_direct_attempt, sanitize_direct_candidates},
+    select_reusable_port_mapping_listener_idx, select_reusable_public_listener_idx,
+    should_create_public_listener, should_retry_public_listener_selection,
 };
 
 const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
@@ -383,6 +387,53 @@ where
             udp_listeners,
             interface_ipv4s,
             observed,
+        })
+    }
+
+    async fn exchange_direct_candidates(
+        &self,
+        owner: u32,
+        request: ExchangeDirectCandidates,
+    ) -> Result<ExchangeDirectCandidatesResult, UdpHolePunchSignalError> {
+        let _admission = self.admit().await?;
+        let remote_candidates = sanitize_direct_candidates(request.candidates);
+        let local = DirectAttemptId::random();
+        let Some(setup) = self
+            .common
+            .runtime
+            .prepare_direct_check(local)
+            .await
+            .map_err(Self::anyhow_to_signal_error)?
+        else {
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "in-band direct unavailable".into(),
+            ));
+        };
+        let socket = setup.socket;
+        let candidates = sanitize_direct_candidates(setup.candidates);
+        let transport_sink = self.common.transport_sink.clone();
+        let remote = request.local;
+        tokio::spawn(async move {
+            match run_direct_attempt(local, remote, socket, remote_candidates, transport_sink).await
+            {
+                Ok(true) => {
+                    tracing::debug!(peer_id = owner, "in-band direct responder check succeeded");
+                }
+                Ok(false) => {
+                    tracing::debug!(peer_id = owner, "in-band direct responder check timed out");
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        ?error,
+                        peer_id = owner,
+                        "in-band direct responder check failed"
+                    );
+                }
+            }
+        });
+        Ok(ExchangeDirectCandidatesResult {
+            remote: local,
+            candidates,
         })
     }
 }

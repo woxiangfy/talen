@@ -16,6 +16,7 @@ use crate::packet::{ZCPacket, new_hole_punch_packet};
 
 use super::{
     UDP_SESSION_CONNECT_TIMEOUT, UDP_SESSION_QUEUE_CAPACITY, UDP_SESSION_RESEND_INTERVAL,
+    direct::DirectCheckRegistry,
     inband::InbandReflectRegistry,
     packet::{
         EasyTierUdpPacketKind, UdpDatagramClassification, UdpSessionPacketKind,
@@ -49,6 +50,8 @@ pub struct UdpSessionLayer<S, R = NoopUdpSessionStunResponder> {
     _stun_responder: Arc<R>,
     #[allow(dead_code)]
     inband_probes: Option<Arc<InbandReflectRegistry>>,
+    #[allow(dead_code)]
+    direct_checks: Option<Arc<DirectCheckRegistry>>,
     pub(super) sessions: Arc<UdpSessionRegistry>,
     classified_sessions: Arc<ClassifiedUdpSessionRegistry>,
     pub(super) classified_accepts: Arc<ClassifiedUdpSessionAccepts>,
@@ -95,6 +98,7 @@ where
             Arc::new(NoopUdpSessionStunResponder),
             false,
             Some(inband_probes),
+            None,
         )
     }
 }
@@ -105,7 +109,7 @@ where
     R: UdpSessionStunResponder<S>,
 {
     pub fn new_with_stun_responder(socket: Arc<S>, stun_responder: Arc<R>) -> Self {
-        Self::build(socket, stun_responder, true, None)
+        Self::build(socket, stun_responder, true, None, None)
     }
 
     /// Explicit listener wiring: `stun_responder_enabled` gates the legacy
@@ -123,6 +127,27 @@ where
             stun_responder,
             stun_responder_enabled,
             inband_probes,
+            None,
+        )
+    }
+
+    /// Candidate check socket (in-band direct Phase 2): records reflection
+    /// probes into `inband_probes`, answers `TLD1` check probes for live local
+    /// attempts registered in `direct_checks`, and leaves the legacy STUN
+    /// responder gated by `stun_responder_enabled`.
+    pub fn new_with_direct_checks(
+        socket: Arc<S>,
+        stun_responder: Arc<R>,
+        stun_responder_enabled: bool,
+        inband_probes: Option<Arc<InbandReflectRegistry>>,
+        direct_checks: Arc<DirectCheckRegistry>,
+    ) -> Self {
+        Self::build(
+            socket,
+            stun_responder,
+            stun_responder_enabled,
+            inband_probes,
+            Some(direct_checks),
         )
     }
 
@@ -131,6 +156,7 @@ where
         stun_responder: Arc<R>,
         stun_responder_enabled: bool,
         inband_probes: Option<Arc<InbandReflectRegistry>>,
+        direct_checks: Option<Arc<DirectCheckRegistry>>,
     ) -> Self {
         let sessions = Arc::new(DashMap::new());
         let classified_sessions = Arc::new(DashMap::new());
@@ -153,12 +179,14 @@ where
             session_shutdown_tx.clone(),
             stun_responder_enabled,
             inband_probes.clone(),
+            direct_checks.clone(),
         ));
 
         Self {
             socket,
             _stun_responder: stun_responder,
             inband_probes,
+            direct_checks,
             sessions,
             classified_sessions,
             classified_accepts,
@@ -180,6 +208,12 @@ where
 
     pub fn hole_punch_observers(&self) -> UdpHolePunchObserverRegistry {
         self.hole_punch_observers.clone()
+    }
+
+    /// Send a raw datagram from this layer's socket (used by candidate check
+    /// probes that must leave from the same address being probed).
+    pub async fn send_raw(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        self.socket.send_to(data, addr).await
     }
 
     pub fn active_session_count(&self) -> usize {
@@ -512,6 +546,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
     session_shutdown_tx: watch::Sender<bool>,
     stun_responder_enabled: bool,
     inband_probes: Option<Arc<InbandReflectRegistry>>,
+    direct_checks: Option<Arc<DirectCheckRegistry>>,
 ) where
     S: VirtualUdpSocket,
     R: UdpSessionStunResponder<S>,
@@ -552,6 +587,23 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
             continue;
         }
         match classify_udp_datagram(payload) {
+            UdpDatagramClassification::DirectProbe { packet } => {
+                // Direct check probe/reply: only candidate check sockets carry
+                // a registry. The registry answers a probe only when it
+                // matches a live local attempt and the expected peer attempt;
+                // everything else is dropped without allocating state.
+                if let Some(registry) = &direct_checks {
+                    if let Some(reply) = registry.handle_packet(&packet, remote_addr) {
+                        if let Err(err) = socket.send_to(&reply, remote_addr).await {
+                            tracing::debug!(
+                                ?err,
+                                ?remote_addr,
+                                "failed to send direct check probe reply"
+                            );
+                        }
+                    }
+                }
+            }
             UdpDatagramClassification::InbandProbe { nonce } => {
                 // In-band reflection: only record the source address of a
                 // nonce registered by an authenticated peer RPC. Never answer

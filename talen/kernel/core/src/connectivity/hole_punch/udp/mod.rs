@@ -2,6 +2,7 @@ mod binding;
 mod client;
 mod common;
 mod connector;
+mod direct;
 mod punch_listener;
 mod rpc;
 mod runtime;
@@ -11,7 +12,8 @@ mod task;
 
 pub(crate) use binding::CoreUdpHolePunchService;
 pub(crate) use client::{
-    UdpBothEasySymPunchClient, UdpHolePunchClientError, UdpSymToConePunchClient, punch_cone_to_cone,
+    UdpBothEasySymPunchClient, UdpHolePunchClientError, UdpHolePunchClientResult,
+    UdpSymToConePunchClient, punch_cone_to_cone,
 };
 pub(crate) use common::{BLACKLIST_TIMEOUT_SEC, UdpNatType, UdpPunchClientMethod};
 pub(crate) use connector::{UdpHolePunchConnector, UdpSymPunchLock};
@@ -23,13 +25,14 @@ pub(crate) use punch_listener::{
 };
 pub(crate) use rpc::UdpHolePunchRpcSource;
 pub(crate) use runtime::{
-    ProtocolUdpHolePunchTransportSink, ReflectProbe, ReflectProbeResult, SelectPunchListener,
-    SelectPunchListenerResponse, SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse,
-    SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
-    SendPunchPacketHardSymResponse, UdpHolePunchInbound, UdpHolePunchPeerSource,
-    UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchSignaling, UdpHolePunchTransportSink,
-    UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr,
-    should_blacklist_signal_error,
+    DirectCandidate, DirectCandidateKind, DirectCheckSetup, DirectCheckSocket,
+    ExchangeDirectCandidates, ExchangeDirectCandidatesResult, ProtocolUdpHolePunchTransportSink,
+    ReflectProbe, ReflectProbeResult, SelectPunchListener, SelectPunchListenerResponse,
+    SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse, SendPunchPacketCone,
+    SendPunchPacketEasySym, SendPunchPacketHardSym, SendPunchPacketHardSymResponse,
+    UdpHolePunchInbound, UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignalError,
+    UdpHolePunchSignaling, UdpHolePunchTransportSink, UdpPunchAcceptor, UdpPunchListener,
+    UdpPunchSocket, UdpResolvedPublicAddr, should_blacklist_signal_error,
 };
 pub(crate) use server::UdpHolePunchServer;
 pub(crate) use socket_array::UdpSocketArray;

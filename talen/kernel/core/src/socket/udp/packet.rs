@@ -12,6 +12,7 @@ use crate::packet::{
 };
 
 use super::{
+    direct::{DirectProbePacket, parse_direct_probe_packet},
     inband::{InbandProbeNonce, parse_inband_probe_packet},
     session::UdpSessionProtocol,
     virtual_socket::PreferredIpv6Source,
@@ -161,6 +162,11 @@ pub fn is_stun_packet(data: &[u8]) -> bool {
 #[derive(Debug)]
 pub(super) enum UdpDatagramClassification {
     Stun(BytesMut),
+    /// Direct check probe/reply (Phase 2): only answered or accepted by a
+    /// candidate check socket with a live matching local attempt.
+    DirectProbe {
+        packet: DirectProbePacket,
+    },
     /// In-band reflection probe: recorded by listeners that carry a
     /// [`super::InbandReflectRegistry`] handle, never answered over UDP.
     InbandProbe {
@@ -339,6 +345,9 @@ pub(super) fn inspect_easytier_udp_datagram(
 }
 
 pub(super) fn classify_udp_datagram(datagram: BytesMut) -> UdpDatagramClassification {
+    if let Some(packet) = parse_direct_probe_packet(&datagram) {
+        return UdpDatagramClassification::DirectProbe { packet };
+    }
     if let Some(nonce) = parse_inband_probe_packet(&datagram) {
         return UdpDatagramClassification::InbandProbe { nonce };
     }

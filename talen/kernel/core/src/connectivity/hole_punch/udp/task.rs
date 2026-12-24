@@ -22,6 +22,9 @@ pub struct UdpPunchTaskInfo {
     pub dst_peer_id: PeerId,
     pub dst_nat_type: UdpNatType,
     pub my_nat_type: UdpNatType,
+    /// Both sides support in-band direct (Phase 2): exchange candidates and
+    /// run parallel connectivity checks instead of the NAT-type matrix.
+    pub direct: bool,
 }
 
 pub fn collect_udp_punch_tasks<I, F>(
@@ -65,12 +68,21 @@ where
             }
 
             let peer_nat_type = candidate.udp_nat_type.into();
-            if !my_nat_type.can_punch_hole_as_client(
-                peer_nat_type,
-                my_peer_id,
-                peer_id,
-                policy.disable_sym_hole_punching,
-            ) {
+            let direct = candidate
+                .feature_flag
+                .as_ref()
+                .is_some_and(|flag| flag.support_inband_direct);
+            // Phase 2: with mutual in-band direct support the connectivity
+            // check itself decides, so the NAT-type matrix no longer gates
+            // whether we try.
+            if !direct
+                && !my_nat_type.can_punch_hole_as_client(
+                    peer_nat_type,
+                    my_peer_id,
+                    peer_id,
+                    policy.disable_sym_hole_punching,
+                )
+            {
                 return None;
             }
 
@@ -78,6 +90,7 @@ where
                 dst_peer_id: peer_id,
                 dst_nat_type: peer_nat_type,
                 my_nat_type,
+                direct,
             })
         })
         .collect()
@@ -197,6 +210,42 @@ mod tests {
             vec![candidate(1, NatType::SymmetricEasyDec)],
         );
         assert!(tasks.is_empty());
+    }
+
+    #[test]
+    fn mutual_inband_direct_support_bypasses_nat_matrix() {
+        let mut cone = candidate(2, NatType::PortRestricted);
+        let mut sym = candidate(3, NatType::Symmetric);
+        cone.feature_flag = Some(PeerFeatureFlag {
+            support_inband_direct: true,
+            ..Default::default()
+        });
+        sym.feature_flag = Some(PeerFeatureFlag {
+            support_inband_direct: true,
+            ..Default::default()
+        });
+        // Legacy matrix would reject cone vs symmetric; direct support allows it.
+        let tasks = collect(
+            1,
+            NatType::PortRestricted,
+            P2pPolicyFlags::default(),
+            vec![cone.clone(), sym],
+        );
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|task| task.direct));
+        assert!(tasks.iter().any(|task| task.dst_peer_id == 3));
+
+        // Without the capability bit the legacy matrix still filters.
+        cone.feature_flag = Some(PeerFeatureFlag::default());
+        let tasks = collect(
+            1,
+            NatType::PortRestricted,
+            P2pPolicyFlags::default(),
+            vec![cone, candidate(4, NatType::Symmetric)],
+        );
+        assert_eq!(tasks.len(), 1);
+        assert!(!tasks[0].direct);
+        assert_eq!(tasks[0].dst_peer_id, 2);
     }
 
     #[test]

@@ -267,6 +267,39 @@ message ReflectProbeResponse {
   optional common.SocketAddr observed = 4;
 }
 
+// In-band direct (Phase 2): one candidate address for a direct check attempt.
+message DirectCandidate {
+  enum Kind {
+    HOST = 0;
+    MAPPED = 1;
+    REFLECTED = 2;
+  }
+  Kind kind = 1;
+  common.SocketAddr addr = 2;
+  // Lower value is preferred. Candidates are checked in parallel; priority
+  // only orders and caps the list (Host < Mapped < Reflected).
+  uint32 priority = 3;
+  // Reflector peer id for REFLECTED candidates (diagnostics only).
+  optional uint32 source_peer_id = 4;
+}
+
+// In-band direct (Phase 2): exchange direct candidate lists and per-attempt
+// check credentials. Both sides then probe each other's candidates from their
+// own candidate check socket (see docs/inband-direct-design.md §5.3).
+message ExchangeDirectCandidatesRequest {
+  uint32 attempt_id = 1;
+  // 16 caller-generated random bytes; only probes/replies carrying it (plus
+  // the matching attempt id) are answered.
+  bytes token = 2;
+  repeated DirectCandidate candidates = 3;
+}
+
+message ExchangeDirectCandidatesResponse {
+  uint32 attempt_id = 1;
+  bytes token = 2;
+  repeated DirectCandidate candidates = 3;
+}
+
 service UdpHolePunchRpc {
   rpc SelectPunchListener(SelectPunchListenerRequest)
       returns (SelectPunchListenerResponse);
@@ -288,6 +321,12 @@ service UdpHolePunchRpc {
   // read back the source address observed for it by this node's UDP
   // listeners. Only the peer that registered the nonce sees the observation.
   rpc ReflectProbe(ReflectProbeRequest) returns (ReflectProbeResponse);
+
+  // In-band direct candidate exchange (Phase 2): the responder binds its own
+  // candidate check socket, returns its candidates and attempt credentials,
+  // and starts probing the caller's candidates. Method index 7.
+  rpc ExchangeDirectCandidates(ExchangeDirectCandidatesRequest)
+      returns (ExchangeDirectCandidatesResponse);
 }
 
 message TcpHolePunchRequest { common.SocketAddr connector_mapped_addr = 1; }

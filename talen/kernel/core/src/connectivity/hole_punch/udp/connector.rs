@@ -24,7 +24,8 @@ use super::{
     BLACKLIST_TIMEOUT_SEC, UdpBothEasySymPunchClient, UdpHolePunchClientError,
     UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignaling, UdpHolePunchTransportSink,
     UdpNatType, UdpPunchClientMethod, UdpPunchSocket, UdpPunchTaskInfo, UdpSymToConePunchClient,
-    collect_udp_punch_tasks, punch_cone_to_cone, should_blacklist_signal_error,
+    collect_udp_punch_tasks, direct::run_direct_client_attempt, punch_cone_to_cone,
+    should_blacklist_signal_error,
 };
 
 #[derive(Clone, Default)]
@@ -223,6 +224,51 @@ where
                 false
             }
         }
+    }
+
+    /// Phase 2 driver: candidate exchange + parallel connectivity checks.
+    /// Each attempt either admits one transport (`Ok(true)`) or times out and
+    /// retries after an exponential backoff, mirroring the legacy loops.
+    #[tracing::instrument(skip(self))]
+    async fn direct_attempt(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
+        let dst_peer_id = task_info.dst_peer_id;
+        let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
+        loop {
+            backoff.sleep_for_next_backoff().await;
+            if self.should_skip_blacklisted(dst_peer_id) {
+                break;
+            }
+            match run_direct_client_attempt(
+                self.runtime.clone(),
+                self.signaling.clone(),
+                self.transport_sink.clone(),
+                dst_peer_id,
+            )
+            .await
+            {
+                Ok(true) => {
+                    tracing::info!(?dst_peer_id, "in-band direct check admitted a transport");
+                    break;
+                }
+                Ok(false) => {
+                    tracing::debug!(
+                        ?dst_peer_id,
+                        "in-band direct check did not connect; retrying after backoff"
+                    );
+                }
+                Err(UdpHolePunchClientError::Signaling(err)) => {
+                    if should_blacklist_signal_error(&err) {
+                        self.blacklist.insert(dst_peer_id);
+                        break;
+                    }
+                    tracing::debug!(?err, ?dst_peer_id, "in-band direct signaling failed");
+                }
+                Err(err) => {
+                    tracing::debug!(?err, ?dst_peer_id, "in-band direct check failed");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[tracing::instrument(skip(self))]
@@ -435,6 +481,9 @@ where
         item: Self::CollectPeerItem,
     ) -> JoinHandle<Result<Self::TaskRet, Error>> {
         let data = self.0.clone();
+        if item.direct {
+            return tokio::spawn(data.direct_attempt(item));
+        }
         let disable_sym_hole_punching = data
             .peer_source
             .p2p_policy_flags()

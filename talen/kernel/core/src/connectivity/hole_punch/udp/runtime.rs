@@ -4,6 +4,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use tokio::sync::watch;
 
 use super::super::{HolePunchTunnelSink, port_mapping::UdpPortMappingLease};
 
@@ -18,8 +19,8 @@ use crate::{
     socket::{
         ListenerConnectionCounter, SocketContext,
         udp::{
-            InbandProbeNonce, InbandReflectRegistry, UdpBindOptions, UdpHolePunchObserverRegistry,
-            UdpSession, VirtualUdpSocket, VirtualUdpSocketFactory,
+            DirectAttemptId, InbandProbeNonce, InbandReflectRegistry, UdpBindOptions,
+            UdpHolePunchObserverRegistry, UdpSession, VirtualUdpSocket, VirtualUdpSocketFactory,
         },
     },
     tunnel::Tunnel,
@@ -46,6 +47,10 @@ impl UdpPunchSocket {
             requested_remote_addr,
             lifetime_guard: Box::new(lifetime_guard),
         }
+    }
+
+    pub(crate) fn peer_addr(&self) -> SocketAddr {
+        self.requested_remote_addr
     }
 
     pub(crate) fn into_connected(self) -> (ConnectedUdpSession, url::Url) {
@@ -150,6 +155,75 @@ pub struct SendPunchPacketBothEasySymResponse {
     pub base_mapped_addr: Option<SocketAddr>,
 }
 
+/// Kind of one direct check candidate (Phase 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DirectCandidateKind {
+    Host,
+    Mapped,
+    Reflected,
+}
+
+/// One direct check candidate address. `priority` is a sort key where a
+/// lower value is preferred (Host < Mapped < Reflected); every candidate is
+/// probed in parallel regardless of order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectCandidate {
+    pub kind: DirectCandidateKind,
+    pub addr: SocketAddr,
+    pub priority: u32,
+    /// Reflector peer that observed a `Reflected` candidate (diagnostics).
+    pub source_peer_id: Option<u32>,
+}
+
+/// Caller side of `ExchangeDirectCandidates`: local attempt credentials and
+/// local candidate list.
+#[derive(Debug, Clone)]
+pub struct ExchangeDirectCandidates {
+    pub local: DirectAttemptId,
+    pub candidates: Vec<DirectCandidate>,
+}
+
+/// Responder reply of `ExchangeDirectCandidates`: remote attempt credentials
+/// and remote candidate list.
+#[derive(Debug, Clone)]
+pub struct ExchangeDirectCandidatesResult {
+    pub remote: DirectAttemptId,
+    pub candidates: Vec<DirectCandidate>,
+}
+
+/// A bound candidate check socket plus the local candidates to advertise.
+pub struct DirectCheckSetup {
+    pub socket: Arc<dyn DirectCheckSocket>,
+    pub candidates: Vec<DirectCandidate>,
+}
+
+/// Capability handle for one candidate check socket (Phase 2): probes leave
+/// from the same socket whose addresses are advertised; the socket's session
+/// layer handles `TLD1` probes/replies and regular SYN/SACK sessions.
+#[async_trait]
+pub trait DirectCheckSocket: Send + Sync + 'static {
+    fn local_addr(&self) -> std::io::Result<SocketAddr>;
+
+    async fn send_raw(&self, data: &[u8], target: SocketAddr) -> std::io::Result<usize>;
+
+    /// Initiate a session to a verified remote address; the returned socket
+    /// keeps this check socket's layer alive.
+    async fn connect(&self, remote: SocketAddr) -> anyhow::Result<UdpPunchSocket>;
+
+    /// Accept a session initiated by the peer after its probe succeeded.
+    async fn accept(&self) -> anyhow::Result<UdpPunchSocket>;
+
+    /// Bind the expected remote attempt credentials; probes/replies are only
+    /// trusted when they carry exactly these credentials.
+    fn set_remote_attempt(&self, remote: DirectAttemptId);
+
+    /// First source address whose check reply matched the local attempt.
+    fn verified_addr(&self) -> watch::Receiver<Option<SocketAddr>>;
+
+    /// Release the local attempt state once the check is over.
+    fn finish(&self);
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum UdpHolePunchSignalError {
     #[error("invalid service key")]
@@ -224,6 +298,17 @@ pub trait UdpHolePunchSignaling: Send + Sync {
             "in-band reflection not supported".into(),
         ))
     }
+
+    /// Exchange direct candidate lists and check credentials (Phase 2).
+    async fn exchange_direct_candidates(
+        &self,
+        _dst_peer_id: crate::config::PeerId,
+        _request: ExchangeDirectCandidates,
+    ) -> Result<ExchangeDirectCandidatesResult, UdpHolePunchSignalError> {
+        Err(UdpHolePunchSignalError::RemoteRejected(
+            "in-band direct not supported".into(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -262,6 +347,19 @@ pub trait UdpHolePunchInbound: Send + Sync {
     ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
         Err(UdpHolePunchSignalError::RemoteRejected(
             "in-band reflection not supported".into(),
+        ))
+    }
+
+    /// Handle a candidate exchange from `owner` (the authenticated peer RPC
+    /// caller): bind a local candidate check socket, start checking the
+    /// caller's candidates, and return local candidates plus credentials.
+    async fn exchange_direct_candidates(
+        &self,
+        _owner: u32,
+        _request: ExchangeDirectCandidates,
+    ) -> Result<ExchangeDirectCandidatesResult, UdpHolePunchSignalError> {
+        Err(UdpHolePunchSignalError::RemoteRejected(
+            "in-band direct not supported".into(),
         ))
     }
 }
@@ -373,6 +471,16 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
     /// reflecting for this node, so it can aim probes back here.
     async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<Ipv4Addr>) {
         (Vec::new(), Vec::new())
+    }
+
+    /// Bind a candidate check socket for `local` and derive the local
+    /// candidate list to advertise (Phase 2). `None` (the default) means this
+    /// runtime does not support in-band direct checks.
+    async fn prepare_direct_check(
+        &self,
+        _local: DirectAttemptId,
+    ) -> anyhow::Result<Option<DirectCheckSetup>> {
+        Ok(None)
     }
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>>;

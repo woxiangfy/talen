@@ -1561,6 +1561,7 @@ async fn udp_session_recv_loop_error_closes_registered_sessions() {
         session_shutdown_tx,
         true,
         None,
+        None,
     )
     .await;
 
@@ -1898,6 +1899,7 @@ async fn udp_session_recv_loop_does_not_wait_for_stun_responder() {
         stun_responder.clone(),
         session_shutdown_tx,
         true,
+        None,
         None,
     ));
 
