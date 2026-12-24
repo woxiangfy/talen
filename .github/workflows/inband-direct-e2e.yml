@@ -1,0 +1,111 @@
+name: inband-direct-e2e
+
+# Cross-NAT end-to-end check for in-band direct (Phase 2).
+#
+# A single ubuntu-24.04 runner hosts the whole topology with Linux netns +
+# iptables: nodes A/B behind simulated cone or symmetric NAT, node R on a
+# public bridge acting as relay + reflector. The job runs the same script
+# engineers use on a root shell (`docs/lab/inband-direct/e2e.sh`), so CI and
+# manual verification cannot drift apart.
+#
+# Cases (see the script header for the topology):
+#   cone-cone — direct expected, ping still works after R is killed
+#   cone-sym  — direct expected through the peer-reflexive path
+#   sym-sym   — direct must not establish; relay stays usable and retries are bounded
+#
+# Trigger it from the Actions tab or with:
+#   gh workflow run inband-direct-e2e.yml --ref <branch>
+on:
+  pull_request:
+    paths:
+      - "talen/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - "docs/lab/inband-direct/**"
+      - ".github/workflows/inband-direct-e2e.yml"
+  push:
+    branches: [main]
+    paths:
+      - "talen/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - "docs/lab/inband-direct/**"
+      - ".github/workflows/inband-direct-e2e.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: inband-direct-e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  netns-nat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      # mold is a hard environment requirement of this repo's Linux targets
+      # (see .cargo/config.toml); iproute2/iptables/ping drive the netns lab.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qqy build-essential pkg-config mold iproute2 iptables iputils-ping python3
+
+      # protoc, pinned to the same version as _gate.yml / the Windows build
+      # script's own fallback (talen/kernel/proto/build/main.rs PROTOC_VERSION).
+      - name: Install protoc
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=35.1
+          asset="protoc-$version-linux-x86_64.zip"
+          curl -fsSLo "$RUNNER_TEMP/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$asset"
+          mkdir -p "$RUNNER_TEMP/protoc"
+          unzip -oq "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The mini binary is enough for the lab: it serves the same config,
+      # tunnel and query IPC as the full product without compiling the UI.
+      - name: Build tlm
+        run: cargo build -p talen --no-default-features --locked
+
+      - name: Prepare TUN device
+        run: |
+          sudo modprobe tun || true
+          if [ ! -c /dev/net/tun ]; then
+            sudo mkdir -p /dev/net
+            sudo mknod /dev/net/tun c 10 200
+            sudo chmod 666 /dev/net/tun
+          fi
+          ls -l /dev/net/tun
+
+      - name: Run netns NAT end-to-end cases
+        run: |
+          sudo BIN="$PWD/target/debug/tlm" LOG_DIR="$RUNNER_TEMP/inband-direct-e2e" \
+            bash docs/lab/inband-direct/e2e.sh
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: inband-direct-e2e-logs
+          path: ${{ runner.temp }}/inband-direct-e2e
+          if-no-files-found: ignore
+          retention-days: 7

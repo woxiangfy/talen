@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | Phase 0 已评审（§10）；Phase 1 已实施（§12）；**Phase 2 已实施**（§13–§14），并在 Linux netns 模拟 NAT 完成端到端实测（§15）；Phase 3 待评审 |
-| 日期 | 2026-12-23（2026-12-24 补 §15 实测） |
+| 文档状态 | Phase 0 已评审（§10）；Phase 1 已实施（§12）；**Phase 2 已实施**（§13–§14），在 Linux netns 模拟 NAT 完成端到端实测（§15），并固化为自动化用例与 GitHub workflow（§16）；Phase 3 待评审 |
+| 日期 | 2026-12-23（2026-12-24 补 §15 实测、§16 自动化与三机复验） |
 | 涉及范围 | `kernel/core/src/connectivity/{stun,hole_punch,direct}`、`socket/udp/{listener,layer,packet}`、`peers/route`、`proto/peer_rpc.proto`、实例配置 |
 | 关联文档 | `docs/talen-design.md`、`docs/upstream-residue.md` §1.1、`docs/protocol.md` |
 
@@ -328,7 +328,7 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 5. **Mapped 候选条件**：仅在 UPnP/PCP/NAT-PMP 租约提供 gateway 外部端口且反射观测到公网 IP 时生成；无租约或无公网观测则跳过，不会用错误端口构造候选。
 6. **Open NAT 节点**：`collect_udp_punch_tasks` 仍在 `my_nat_type.is_open()` 时返回空，因此 open 节点不主动发起直连检查，但可作为 RPC 响应方执行 `ExchangeDirectCandidates` 并 accept 对端 SYN。
 7. **能力协商缺省**：对端 `feature_flag` 缺失或 `support_inband_direct=false` 视为不支持，继续走旧 NAT 矩阵与 `SendPunchPacket*` 路径。
-8. **模拟 NAT 端到端已验收（2026-12-24）**：Linux 单机 netns 三节点拓扑（cone↔cone、cone↔sym 直连成功且停中继仍通；sym↔sym 超时保持中继且无日志风暴）见 §15。剩余事项：真实三机（家宽/热点/云主机）手工复验、把 netns 拓扑做成 `cargo test` 内的自动化用例（当前为 `docs/lab/inband-direct/lab.sh` 脚本）、§5.4 的 `nat` 展示降级与诊断字段、以及 Phase 3 清理（移除常驻分类器、旧 RPC 与 `SendPunchPacket*`）；现有旧路径保持可用。
+8. **模拟 NAT 端到端已验收（2026-12-24）**：Linux 单机 netns 三节点拓扑（cone↔cone、cone↔sym 直连成功且停中继仍通；sym↔sym 超时保持中继且无日志风暴）见 §15。已固化为自动化用例 `docs/lab/inband-direct/e2e.sh` 并接入 `.github/workflows/inband-direct-e2e.yml`（§16），三机手工复验步骤见 `docs/lab/inband-direct/README.md`。剩余事项：真实三机（家宽/热点/云主机）手工复验、§5.4 的 `nat` 展示降级与诊断字段、以及 Phase 3 清理（移除常驻分类器、旧 RPC 与 `SendPunchPacket*`）；现有旧路径保持可用。
 
 ## 15. Linux 单机 netns 模拟 NAT 端到端实测（2026-12-24）
 
@@ -378,4 +378,34 @@ ip netns exec labnode_a ping -c 3 10.144.144.2              # 仍应 3/3，确�
 
 - `cargo test -p talen-core --lib`：1076 passed / 0 failed / 1 ignored（含新增回归测试）。
 - 改动文件 `cargo clippy -p talen-core --lib --tests` 无告警；已用 `rustfmt --edition 2024` 格式化。
-- 未做：真实三台机器（家宽/热点/云主机）手工复验；netns 拓扑尚未做成 `cargo test` 自动化用例（脚本需 root 与 netns）；§5.4 `nat` 展示降级；Phase 3 清理。
+- 未做：真实三台机器（家宽/热点/云主机）手工复验（步骤见 §16.2 与 `docs/lab/inband-direct/README.md`）；§5.4 `nat` 展示降级；Phase 3 清理。
+
+## 16. 自动化回归与三机复验（2026-12-24）
+
+### 16.1 自动化用例与 GitHub workflow
+
+- **脚本**：`docs/lab/inband-direct/e2e.sh` 在单机上用 netns + iptables 复现 §15 拓扑（命名 `ad_*`，与手工 `lab.sh` 隔离），依次执行：
+  - `cone-cone`、`cone-sym`：双方 `peers --json` 中 `hostname=lab-b/lab-a` 的 `direct=true`；双向 ping 3/3；`in-band direct check connected/accepted/admitted` 日志存在；杀掉 R 后双向 ping 仍 3/3 且仍 `direct=true`；
+  - `sym-sym`：20 s 后双方仍 `direct=false`；经 R 中继双向 ping 3/3；每端 `in-band direct` 日志 1..60 行。
+  - 运行需 root、`iproute2`/`iptables`/`python3`/ping 和 `/dev/net/tun`（`ALLOW_NO_TUN=1` 可跳过 ping，仅测控制面）；日志默认在 `/tmp/inband-direct-e2e`，失败时自动 dump。2026-12-24 在 Debian 13 测试机全量三场景通过（约 64 s）。
+- **workflow**：`.github/workflows/inband-direct-e2e.yml`（job `netns-nat`，`ubuntu-24.04`，timeout 30 min）。PR/push 命中路径过滤时自动运行，也可 `gh workflow run inband-direct-e2e.yml` 手动触发。流程：安装 `mold`/`iproute2`/`iptables`/`python3` + 固定 `protoc 35.1` → `cargo build -p talen --no-default-features --locked`（只编 `tlm`）→ 准备 `/dev/net/tun` → `sudo ... bash e2e.sh`；失败时上传 `inband-direct-e2e-logs` artifact（7 天）。CI 与手工使用同一脚本，拓扑和断言不会漂移。
+- 说明：用独立 workflow 而非并入 `_gate.yml`，避免需要 root/netns 的用例拖慢每个 PR 的门禁；若希望纳入发版门禁，可把该 job 作为 `release.yml` 的前置依赖。
+
+### 16.2 真实三机手工复验（摘要，完整步骤见 `docs/lab/inband-direct/README.md`）
+
+1. 三台机器使用同一版本构建（`cargo build --release -p talen --features ui --locked`；Linux 取 `tlm`，Windows 取 `tlm.exe` + 同目录 `wintun.dll`，需管理员；Linux 需 root）。
+2. R 为公网 IPv4 节点，安全组/防火墙放行 **TCP 11010 与 UDP 11010**；A、B 分别位于两个不同 NAT 后（家宽/办公网/手机热点/另一云环境）。三份配置同 `network_name/network_secret`，`listeners=["tcp://0.0.0.0:11010","udp://0.0.0.0:11010"]`，A/B 的 `[[peer]] uri = "tcp://<R_PUBLIC_IP>:11010"`；**不配 `stun_servers`**。
+3. 先启动 R，确认 `status --pipe r` 就绪；再启动 A、B，命令加 `--log-level debug` 并将输出写日志。
+4. 验证：
+   - `tlm peers --pipe a` 等待 `lab-b` 行 `tunnel=udp`、`direct=yes`（两侧都看）；`routes` 中下一跳为对端自身。
+   - A↔B 虚拟 IP 双向 ping 3/3。
+   - **停掉 R（或封禁其 11010）后双向 ping 仍 3/3、`direct=yes`**，确认不依赖中继；之后恢复 R。
+   - 抓包/日志确认 `TLP1`（R 侧 20B，`udp[0:4]=0x544c5031`）与 `TLD1`（A/B 侧 45B，`udp[0:4]=0x544c4431`），日志出现 `in-band reflect probe observed`、`in-band direct check connected/accepted`、`admitted a transport`。
+   - 可选组合：cone↔cone、cone↔对称 NAT 期望 `direct=yes`；双对称 NAT 期望保持 `direct=relay`、中继 ping 正常、日志有 timeout + backoff 且无日志风暴。
+5. 排错主线：`peers` 无对端 → 查 R 的 TCP 11010 与 `uri`；仅 relay 且无直连日志 → 查 UDP 11010/出站 UDP/能力位；无 Reflected 候选 → 查 R 的 UDP 11010 是否被安全组拦截；有候选不 connected → 查入向 UDP 与双对称 NAT（预期失败）。
+
+### 16.3 后续事项
+
+- 真实三机手工复验（家宽/热点/云主机）执行并记录结果；
+- §5.4 `nat` 展示降级与诊断字段；
+- Phase 3 清理（移除常驻分类器、旧 `SendPunchPacket*` 与 `get_punch_hole_method`）；旧路径保持可用。
