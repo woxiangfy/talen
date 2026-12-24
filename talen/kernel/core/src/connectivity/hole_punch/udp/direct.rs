@@ -217,7 +217,9 @@ async fn run_direct_attempt_inner<T>(
 where
     T: UdpHolePunchTransportSink + 'static,
 {
-    let probe = build_direct_probe_packet(&DirectProbePacket::probe(local, remote));
+    // `DirectProbePacket::probe(target, source)`: the peer's attempt is the
+    // target, ours is the source that the peer's reply must carry back.
+    let probe = build_direct_probe_packet(&DirectProbePacket::probe(remote, local));
     let mut verified = socket.verified_addr();
 
     let accept_task: JoinHandle<anyhow::Result<bool>> = {
@@ -314,7 +316,10 @@ mod tests {
             },
             transport::ConnectedUdpSession,
         },
-        socket::udp::{DIRECT_PROBE_PACKET_LEN, UdpSession, UdpSessionKind, VirtualUdpSocket},
+        socket::udp::{
+            DIRECT_PROBE_PACKET_LEN, DirectProbeKind, DirectProbePacket, UdpSession,
+            UdpSessionKind, VirtualUdpSocket, parse_direct_probe_packet,
+        },
     };
 
     use super::*;
@@ -416,7 +421,7 @@ mod tests {
 
     struct FakeCheckSocket {
         verified_tx: watch::Sender<Option<SocketAddr>>,
-        probes: Mutex<Vec<SocketAddr>>,
+        probes: Mutex<Vec<(SocketAddr, DirectProbePacket)>>,
         connect_to: Mutex<Option<SocketAddr>>,
         accepted: AtomicUsize,
         finished: AtomicUsize,
@@ -445,7 +450,8 @@ mod tests {
 
         async fn send_raw(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
             assert_eq!(data.len(), DIRECT_PROBE_PACKET_LEN);
-            self.probes.lock().unwrap().push(target);
+            let packet = parse_direct_probe_packet(data).expect("valid TLD1 probe");
+            self.probes.lock().unwrap().push((target, packet));
             Ok(data.len())
         }
 
@@ -528,10 +534,16 @@ mod tests {
         assert_eq!(sink.clients.load(Ordering::SeqCst), 1);
         assert_eq!(sink.servers.load(Ordering::SeqCst), 0);
         assert_eq!(socket.finished.load(Ordering::SeqCst), 1);
-        // Every remote candidate was probed at least once from the socket.
+        // Every remote candidate was probed at least once from the socket, and
+        // the probe targets the peer attempt while carrying ours as the source.
         let probes = socket.probes.lock().unwrap();
         for candidate in candidates {
-            assert!(probes.contains(&candidate.addr));
+            assert!(probes.iter().any(|(addr, packet)| {
+                *addr == candidate.addr
+                    && packet.kind == DirectProbeKind::Probe
+                    && packet.target == remote_creds
+                    && packet.source == local
+            }));
         }
     }
 

@@ -666,6 +666,22 @@ where
     ) -> Result<CoreSendPunchPacketBothEasySymResponse, UdpHolePunchSignalError> {
         self.inner.send_punch_packet_both_easy_sym(request).await
     }
+
+    async fn reflect_probe(
+        &self,
+        owner: u32,
+        request: ReflectProbe,
+    ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
+        self.inner.reflect_probe(owner, request).await
+    }
+
+    async fn exchange_direct_candidates(
+        &self,
+        owner: u32,
+        request: ExchangeDirectCandidates,
+    ) -> Result<ExchangeDirectCandidatesResult, UdpHolePunchSignalError> {
+        self.inner.exchange_direct_candidates(owner, request).await
+    }
 }
 
 #[async_trait]

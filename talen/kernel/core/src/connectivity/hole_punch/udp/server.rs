@@ -2005,4 +2005,52 @@ mod tests {
             Err(UdpHolePunchSignalError::RemoteRejected(_))
         ));
     }
+
+    #[tokio::test]
+    async fn rpc_endpoint_delegates_inband_inbound_to_server() {
+        use super::super::rpc::UdpHolePunchRpcEndpoint;
+
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let runtime = Arc::new(MockRuntime::with_reflect(Vec::new(), registry.clone()));
+        let sink = Arc::new(MockSink::default());
+        let endpoint =
+            UdpHolePunchRpcEndpoint::new(mock_stun(), sink, UdpSymPunchLock::default(), runtime);
+        endpoint.start().await;
+
+        // Reflection must reach the inner server, not the trait default that
+        // reports in-band support as missing.
+        let nonce = [6u8; 16];
+        let request = ReflectProbe {
+            nonce,
+            timeout_ms: 800,
+        };
+        let reply = UdpHolePunchInbound::reflect_probe(endpoint.as_ref(), 7, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply.interface_ipv4s, vec![Ipv4Addr::new(198, 51, 100, 2)]);
+        let observed: SocketAddr = "203.0.113.9:6666".parse().unwrap();
+        assert!(registry.record_probe(&nonce, observed));
+        let polled = UdpHolePunchInbound::reflect_probe(endpoint.as_ref(), 7, request)
+            .await
+            .unwrap();
+        assert_eq!(polled.observed, Some(observed));
+
+        // Candidate exchange must reach the inner server too; a runtime
+        // without direct check preparation then answers with the server's
+        // "unavailable" rejection rather than the trait's "not supported".
+        let direct = UdpHolePunchInbound::exchange_direct_candidates(
+            endpoint.as_ref(),
+            7,
+            ExchangeDirectCandidates {
+                local: DirectAttemptId::random(),
+                candidates: Vec::new(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            direct,
+            Err(UdpHolePunchSignalError::RemoteRejected(message))
+                if message == "in-band direct unavailable"
+        ));
+    }
 }
