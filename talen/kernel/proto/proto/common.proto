@@ -98,6 +98,16 @@ message Flags {
   // server. Off by default; the in-band direct design removes the open
   // responder from default listeners.
   bool legacy_stun_responder = 48 [(easytier.flag) = { default: "false" }];
+
+  // Explicit opt-in for UDP hole punching / in-band direct on this node. Off
+  // by default: the node neither initiates punch attempts nor accepts
+  // in-band direct candidate checks from peers.
+  bool inband_direct = 49 [(easytier.flag) = { default: "false" }];
+
+  // Explicit opt-in for serving in-band UDP reflection (address observation)
+  // to authenticated members of the same network. Requires at least one
+  // udp:// listener; without one the node does not advertise the service.
+  bool inband_reflector = 50 [(easytier.flag) = { default: "false" }];
 }
 
 
@@ -272,9 +282,18 @@ message PeerFeatureFlag {
   // never a security authority; stripped flags may at most cause drops).
   bool require_e2e = 13;
 
-  // Peer can act as an in-band reflector for hole-punch address observation
-  // (docs/inband-direct-design.md). Foreign-network contexts never set it.
+  // Peer speaks the in-band direct protocol (candidate exchange and
+  // connectivity checks, docs/inband-direct-design.md). Foreign-network
+  // contexts never set it.
   bool support_inband_direct = 14;
+
+  // Peer explicitly opted into UDP hole punching (flags.inband_direct).
+  bool inband_direct = 15;
+
+  // Peer explicitly provides the in-band UDP reflect service to same-network
+  // members (flags.inband_reflector with a UDP listener). Foreign contexts
+  // never set it.
+  bool inband_reflector = 16;
 
   // 8 (is_credential_peer) / 12 (secure_mode) removed with the secure_mode
   // credential ecosystem; numbers kept reserved, never reused.

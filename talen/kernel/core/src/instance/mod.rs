@@ -666,6 +666,8 @@ where
             !transports.is_empty() || !external_factories.is_empty() || !failures.is_empty();
         let inband_reflect = Arc::new(InbandReflectRegistry::new());
         let legacy_stun_responder = runtime_config.snapshot().peer.flags.legacy_stun_responder;
+        let inband_direct = runtime_config.snapshot().peer.flags.inband_direct;
+        let inband_reflector = runtime_config.snapshot().peer.flags.inband_reflector;
         let listener = has_listener_work.then(|| {
             Arc::new(CoreListenerRuntime::new_with_events(
                 host.clone(),
@@ -677,7 +679,7 @@ where
                 accepted_transport_handler,
                 events.clone(),
                 running_listeners.clone(),
-                Some(inband_reflect.clone()),
+                inband_reflector.then(|| inband_reflect.clone()),
                 legacy_stun_responder,
             ))
         });
@@ -725,6 +727,8 @@ where
                     direct_options.udp_bind.context.clone(),
                     protocol.clone(),
                     inband_reflect.clone(),
+                    inband_direct,
+                    inband_reflector,
                     legacy_stun_responder,
                     running_listeners.clone(),
                 )

@@ -154,6 +154,16 @@ where
         UdpHolePunchSignalError::RemoteRejected(error.to_string())
     }
 
+    fn require_inband_direct(&self) -> Result<(), UdpHolePunchSignalError> {
+        if self.common.runtime.inband_direct_enabled() {
+            Ok(())
+        } else {
+            Err(UdpHolePunchSignalError::RemoteRejected(
+                "in-band direct disabled".into(),
+            ))
+        }
+    }
+
     async fn send_punch_packet_easy_sym_inner(
         &self,
         request: SendPunchPacketEasySym,
@@ -280,6 +290,7 @@ where
         request: SelectPunchListener,
     ) -> Result<SelectPunchListenerResponse, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        self.require_inband_direct()?;
         let selected = self
             .common
             .select_listener(request.force_new, request.prefer_port_mapping)
@@ -306,6 +317,7 @@ where
         request: SendPunchPacketCone,
     ) -> Result<(), UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        self.require_inband_direct()?;
         let (listener, observer) = self
             .common
             .observe_hole_punch(&request.listener_mapped_addr, request.transaction_id)
@@ -321,6 +333,7 @@ where
         request: SendPunchPacketHardSym,
     ) -> Result<SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        self.require_inband_direct()?;
         let _locked = self
             .sym_punch_lock
             .try_lock()
@@ -335,6 +348,7 @@ where
         request: SendPunchPacketEasySym,
     ) -> Result<(), UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        self.require_inband_direct()?;
         let _locked = self
             .sym_punch_lock
             .try_lock()
@@ -349,6 +363,7 @@ where
         request: SendPunchPacketBothEasySym,
     ) -> Result<SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        self.require_inband_direct()?;
         let _locked = self
             .sym_punch_lock
             .try_lock()
@@ -396,6 +411,7 @@ where
         request: ExchangeDirectCandidates,
     ) -> Result<ExchangeDirectCandidatesResult, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        self.require_inband_direct()?;
         let remote_candidates = sanitize_direct_candidates(request.candidates);
         let local = DirectAttemptId::random();
         let Some(setup) = self

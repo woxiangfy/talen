@@ -77,16 +77,18 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
 
     async fn inband_reflect_candidates(&self) -> Vec<PeerId> {
         let my_peer_id = PeerManagerCore::my_peer_id(self);
-        let peer_map = self.get_peer_map();
         let mut public_servers = Vec::new();
         let mut members = Vec::new();
         for route in self.list_route_snapshots().await {
             let Some(feature_flag) = route.feature_flag else {
                 continue;
             };
+            // Any same-network member that explicitly advertises the reflect
+            // service is eligible, not just direct tunnel peers: RPC can be
+            // relayed and the UDP probe is sent straight to its listener.
             if route.peer_id == my_peer_id
                 || !feature_flag.support_inband_direct
-                || !peer_map.has_peer(route.peer_id)
+                || !feature_flag.inband_reflector
             {
                 continue;
             }

@@ -1586,6 +1586,8 @@ impl PeerManagerCore {
             lazy_p2p: flags.lazy_p2p,
             disable_p2p: flags.disable_p2p,
             need_p2p: flags.need_p2p,
+            inband_direct: flags.inband_direct,
+            inband_reflector: flags.inband_reflector,
         }
     }
 

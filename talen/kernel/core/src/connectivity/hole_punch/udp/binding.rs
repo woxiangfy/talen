@@ -368,6 +368,8 @@ where
         socket_context: SocketContext,
         protocol: Arc<dyn ClientProtocolUpgrader<HostTcpSocket<H>>>,
         inband_reflect: Arc<InbandReflectRegistry>,
+        inband_direct: bool,
+        inband_reflector: bool,
         legacy_stun_responder: bool,
         local_listeners: Arc<dyn LocalListenerUrls>,
     ) -> Self {
@@ -385,6 +387,8 @@ where
             events,
             socket_context,
             inband_reflect,
+            inband_direct,
+            inband_reflector,
             legacy_stun_responder,
             local_listeners,
         ));
@@ -412,18 +416,23 @@ where
     }
 
     pub(crate) async fn start(&self) -> anyhow::Result<()> {
-        if self
-            .peer_source
-            .p2p_policy_flags()
-            .disable_udp_hole_punching
-        {
+        let policy = self.peer_source.p2p_policy_flags();
+        if policy.disable_udp_hole_punching {
             return Ok(());
         }
-
+        // Hole punching is strictly opt-in: only a node with flags.inband_direct
+        // starts punch attempts. A reflector-only node still registers the RPC
+        // service so it can answer ReflectProbe without joining punch tasks.
+        let serves_rpc = policy.inband_direct || policy.inband_reflector;
+        if !serves_rpc {
+            return Ok(());
+        }
         self.server.start().await;
         self.peer_source
             .register_rpc_service(UdpHolePunchRpcServer::new(Arc::downgrade(&self.server)));
-        self.client.run_as_client();
+        if policy.inband_direct {
+            self.client.run_as_client();
+        }
         Ok(())
     }
 
@@ -580,6 +589,8 @@ where
     events: Arc<dyn crate::events::CoreEventSink>,
     socket_context: SocketContext,
     inband_reflect: Arc<InbandReflectRegistry>,
+    inband_direct: bool,
+    inband_reflector: bool,
     legacy_stun_responder: bool,
     local_listeners: Arc<dyn LocalListenerUrls>,
     direct_check_permits: Arc<Semaphore>,
@@ -600,6 +611,8 @@ where
         events: Arc<dyn crate::events::CoreEventSink>,
         socket_context: SocketContext,
         inband_reflect: Arc<InbandReflectRegistry>,
+        inband_direct: bool,
+        inband_reflector: bool,
         legacy_stun_responder: bool,
         local_listeners: Arc<dyn LocalListenerUrls>,
     ) -> Self {
@@ -611,6 +624,8 @@ where
             events,
             socket_context,
             inband_reflect,
+            inband_direct,
+            inband_reflector,
             legacy_stun_responder,
             local_listeners,
             direct_check_permits: Arc::new(Semaphore::new(DIRECT_CHECK_MAX_CONCURRENT)),
@@ -693,6 +708,12 @@ where
         &self,
         socket: &Arc<HostUdpSocket<H>>,
     ) -> Option<SocketAddr> {
+        // In-band reflection only runs for nodes that explicitly opted into
+        // punching; otherwise the node stays passive and keeps legacy STUN
+        // behaviour unchanged.
+        if !self.inband_direct {
+            return None;
+        }
         let reflectors = self.peer_source.inband_reflect_candidates().await;
         if reflectors.is_empty() {
             return None;
@@ -745,7 +766,15 @@ where
     }
 
     fn inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
-        Some(self.inband_reflect.clone())
+        // Only advertise and serve reflection when the service was explicitly
+        // enabled; otherwise ReflectProbe fails with "in-band reflection
+        // disabled" and no claim is recorded.
+        self.inband_reflector
+            .then(|| self.inband_reflect.clone())
+    }
+
+    fn inband_direct_enabled(&self) -> bool {
+        self.inband_direct
     }
 
     async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<Ipv4Addr>) {
@@ -842,6 +871,12 @@ where
         &self,
         local: DirectAttemptId,
     ) -> anyhow::Result<Option<DirectCheckSetup>> {
+        if !self.inband_direct {
+            tracing::debug!(
+                "in-band direct: punching is not enabled (flags.inband_direct); skipping check"
+            );
+            return Ok(None);
+        }
         let Ok(permit) = self.direct_check_permits.clone().try_acquire_owned() else {
             tracing::debug!("in-band direct: too many concurrent candidate checks");
             return Ok(None);

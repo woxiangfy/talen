@@ -182,7 +182,20 @@ impl CoreInstanceConfig {
         config: &TomlConfig,
         host: &CoreInstanceHostConfig,
     ) -> anyhow::Result<Self> {
-        let flags = host.runtime_flags(config.get_flags());
+        let mut flags = host.runtime_flags(config.get_flags());
+        if flags.inband_reflector
+            && !config
+                .get_listeners()
+                .unwrap_or_default()
+                .iter()
+                .any(|url| url.scheme().eq_ignore_ascii_case("udp"))
+        {
+            tracing::warn!(
+                "flags.inband_reflector requires at least one udp:// listener; \
+                 disabling the in-band reflection service"
+            );
+            flags.inband_reflector = false;
+        }
         if flags.enable_udp_fec {
             let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
                 + if flags.enable_encryption {
@@ -657,6 +670,51 @@ disable_p2p = true
             1
         );
         assert!(normalized.peer.snapshot.flags.disable_p2p);
+    }
+
+    #[test]
+    fn inband_opt_in_flags_require_udp_listener_for_reflector() {
+        let tcp_only = TomlConfig::new_from_str(
+            r#"
+listeners = ["tcp://0.0.0.0:11010"]
+
+[network_identity]
+network_name = "inband"
+network_secret = "secret"
+
+[flags]
+inband_direct = true
+inband_reflector = true
+"#,
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&tcp_only).unwrap();
+        assert!(normalized.peer.snapshot.flags.inband_direct);
+        assert!(!normalized.peer.snapshot.flags.inband_reflector);
+        let feature_flags = normalized.peer.snapshot.runtime.feature_flags;
+        assert!(feature_flags.support_inband_direct);
+        assert!(feature_flags.inband_direct);
+        assert!(!feature_flags.inband_reflector);
+
+        let with_udp = TomlConfig::new_from_str(
+            r#"
+listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
+
+[network_identity]
+network_name = "inband"
+network_secret = "secret"
+
+[flags]
+inband_reflector = true
+"#,
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&with_udp).unwrap();
+        assert!(!normalized.peer.snapshot.flags.inband_direct);
+        assert!(normalized.peer.snapshot.flags.inband_reflector);
+        let feature_flags = normalized.peer.snapshot.runtime.feature_flags;
+        assert!(!feature_flags.inband_direct);
+        assert!(feature_flags.inband_reflector);
     }
 
     #[test]

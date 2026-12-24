@@ -467,6 +467,12 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         None
     }
 
+    /// Whether this node explicitly opted into UDP hole punching / in-band
+    /// direct (`flags.inband_direct`). Servers reject punch requests when off.
+    fn inband_direct_enabled(&self) -> bool {
+        true
+    }
+
     /// Local UDP listener URLs and interface IPv4s handed to a peer that is
     /// reflecting for this node, so it can aim probes back here.
     async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<Ipv4Addr>) {

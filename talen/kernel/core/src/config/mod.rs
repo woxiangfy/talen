@@ -281,6 +281,8 @@ pub struct P2pPolicyFlags {
     pub lazy_p2p: bool,
     pub disable_p2p: bool,
     pub need_p2p: bool,
+    pub inband_direct: bool,
+    pub inband_reflector: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

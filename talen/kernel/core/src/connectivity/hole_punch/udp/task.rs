@@ -38,13 +38,22 @@ where
     I: IntoIterator<Item = UdpPunchCandidate>,
     F: Fn(PeerId) -> bool,
 {
-    if my_nat_type.is_open() {
+    if my_nat_type.is_open() || !policy.inband_direct {
         return Vec::new();
     }
 
     candidates
         .into_iter()
         .filter_map(|candidate| {
+            // Peers that speak the in-band direct protocol must have opted in
+            // (flags.inband_direct); opted-out peers are never probed.
+            if candidate
+                .feature_flag
+                .as_ref()
+                .is_some_and(|flag| flag.support_inband_direct && !flag.inband_direct)
+            {
+                return None;
+            }
             let static_allowed = should_background_p2p_with_peer(
                 candidate.feature_flag.as_ref(),
                 false,
@@ -71,7 +80,7 @@ where
             let direct = candidate
                 .feature_flag
                 .as_ref()
-                .is_some_and(|flag| flag.support_inband_direct);
+                .is_some_and(|flag| flag.support_inband_direct && flag.inband_direct);
             // Phase 2: with mutual in-band direct support the connectivity
             // check itself decides, so the NAT-type matrix no longer gates
             // whether we try.
@@ -114,9 +123,10 @@ mod tests {
     fn collect(
         my_peer_id: PeerId,
         my_nat_type: NatType,
-        policy: P2pPolicyFlags,
+        mut policy: P2pPolicyFlags,
         candidates: Vec<UdpPunchCandidate>,
     ) -> Vec<UdpPunchTaskInfo> {
+        policy.inband_direct = true;
         collect_udp_punch_tasks(my_peer_id, my_nat_type.into(), policy, candidates, |_| {
             false
         })
@@ -168,7 +178,10 @@ mod tests {
         let tasks = collect_udp_punch_tasks(
             1,
             NatType::PortRestricted.into(),
-            P2pPolicyFlags::default(),
+            P2pPolicyFlags {
+                inband_direct: true,
+                ..Default::default()
+            },
             vec![direct, candidate(3, NatType::PortRestricted)],
             |peer_id| peer_id == 3,
         );
@@ -218,10 +231,12 @@ mod tests {
         let mut sym = candidate(3, NatType::Symmetric);
         cone.feature_flag = Some(PeerFeatureFlag {
             support_inband_direct: true,
+            inband_direct: true,
             ..Default::default()
         });
         sym.feature_flag = Some(PeerFeatureFlag {
             support_inband_direct: true,
+            inband_direct: true,
             ..Default::default()
         });
         // Legacy matrix would reject cone vs symmetric; direct support allows it.
@@ -246,6 +261,41 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert!(!tasks[0].direct);
         assert_eq!(tasks[0].dst_peer_id, 2);
+    }
+
+    #[test]
+    fn punching_requires_explicit_local_opt_in() {
+        let mut peer = candidate(2, NatType::PortRestricted);
+        peer.feature_flag = Some(PeerFeatureFlag {
+            support_inband_direct: true,
+            inband_direct: true,
+            ..Default::default()
+        });
+        let tasks = collect_udp_punch_tasks(
+            1,
+            NatType::PortRestricted.into(),
+            P2pPolicyFlags::default(),
+            vec![peer],
+            |_| false,
+        );
+        assert!(tasks.is_empty());
+    }
+
+    #[test]
+    fn peer_that_opted_out_of_inband_direct_is_skipped() {
+        let mut opted_out = candidate(2, NatType::PortRestricted);
+        opted_out.feature_flag = Some(PeerFeatureFlag {
+            support_inband_direct: true,
+            inband_direct: false,
+            ..Default::default()
+        });
+        let tasks = collect(
+            1,
+            NatType::PortRestricted,
+            P2pPolicyFlags::default(),
+            vec![opted_out],
+        );
+        assert!(tasks.is_empty());
     }
 
     #[test]

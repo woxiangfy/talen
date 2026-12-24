@@ -140,6 +140,8 @@ impl PeerRuntimeSnapshot {
             avoid_relay_data: flags.disable_relay_data,
             require_e2e: e2e.require,
             support_inband_direct: true,
+            inband_direct: flags.inband_direct,
+            inband_reflector: flags.inband_reflector,
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
