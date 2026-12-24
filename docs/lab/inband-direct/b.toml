@@ -16,6 +16,7 @@ dev_name = "tun0"
 
 [p2p]
 mode = "direct"
+preconnect = true
 
 [console_logger]
 level = "debug"

@@ -213,7 +213,7 @@ impl CoreInstanceConfig {
         if p2p_resolution.legacy_mapped {
             tracing::info!(
                 target: "p2p",
-                "p2p: legacy flags mapped: mode={} (udp_method={}, tcp_method={}); remove deprecated flags in the next release",
+                "legacy flags mapped: mode={} (udp_method={}, tcp_method={}); remove deprecated flags in the next release",
                 p2p.mode,
                 p2p.allows_udp(),
                 p2p.allows_tcp()
@@ -223,7 +223,7 @@ impl CoreInstanceConfig {
         if p2p_resolution.defaulted_off {
             tracing::info!(
                 target: "p2p",
-                "p2p: direct is disabled by default (mode=off); add [p2p] mode = \"direct\"/\"reflector\" if you need direct connections"
+                "direct is disabled by default (mode=off); add [p2p] mode = \"direct\"/\"reflector\" if you need direct connections"
             );
         }
         // Apply the resolved policy to the effective flags so downstream

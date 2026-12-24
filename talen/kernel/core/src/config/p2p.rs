@@ -224,7 +224,7 @@ impl P2pPolicy {
             "inactive".to_owned()
         };
         let mut summary = format!(
-            "p2p: mode={} udp_method={} tcp_method={} preconnect={} fallback={} udp_port_mapping={} udp_listeners={}",
+            "mode={} udp_method={} tcp_method={} preconnect={} fallback={} udp_port_mapping={} udp_listeners={}",
             self.mode,
             method_or_inactive(self.allows_udp()),
             method_or_inactive(self.allows_tcp()),
@@ -817,22 +817,22 @@ udp_port_mapping = false
     fn startup_summary_reports_effective_values() {
         assert_eq!(
             P2pPolicy::default().startup_summary(0),
-            "p2p: mode=off udp_method=inactive tcp_method=inactive preconnect=false fallback=true udp_port_mapping=inactive udp_listeners=0"
+            "mode=off udp_method=inactive tcp_method=inactive preconnect=false fallback=true udp_port_mapping=inactive udp_listeners=0"
         );
         assert_eq!(
             direct_policy(true, false).startup_summary(1),
-            "p2p: mode=direct udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=true udp_listeners=1"
+            "mode=direct udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=true udp_listeners=1"
         );
         let mut no_mapping = direct_policy(true, false);
         no_mapping.udp_port_mapping = false;
         assert_eq!(
             no_mapping.startup_summary(2),
-            "p2p: mode=direct udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=false udp_listeners=2"
+            "mode=direct udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=false udp_listeners=2"
         );
         let tcp_only = direct_policy(false, true);
         assert_eq!(
             tcp_only.startup_summary(0),
-            "p2p: mode=direct udp_method=false tcp_method=true preconnect=false fallback=true udp_port_mapping=inactive udp_listeners=0 tcp_observe=reflector"
+            "mode=direct udp_method=false tcp_method=true preconnect=false fallback=true udp_port_mapping=inactive udp_listeners=0 tcp_observe=reflector"
         );
     }
 
