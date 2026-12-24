@@ -82,7 +82,7 @@ sudo BIN="$PWD/target/release/tlm" LOG_DIR=/tmp/inband-direct-e2e \
      [[peer]]
      uri = "tcp://<R_PUBLIC_IP>:11010"
      ```
-     改成 R 的**公网 IP**；A 虚拟 IP `10.144.144.1/24`，B 为 `10.144.144.2/24`。**不要配置 `stun_servers`，不要开 `legacy_stun_responder`**。
+     改成 R 的**公网 IP**；A 虚拟 IP `10.144.144.1/24`，B 为 `10.144.144.2/24`。**不要配置 `stun_servers`，不要开 `legacy_stun_responder`**。`[flags]` 中保留 `inband_direct = true`（打洞客户端 opt-in）；R 的 `[flags]` 保留 `inband_reflector = true`（反射服务 opt-in），否则新版本不会响应 `ReflectProbe`、也不会打洞。
    - 权限：Linux 需要 root（创建 TUN）；Windows 需要管理员 + 同目录 `wintun.dll`。只想先测控制面可在 `[flags]` 加 `no_tun = true`（此时不能 ping 虚拟 IP，只能看 `peers`）。
    - 若 A/B 本机防火墙默认拒绝出站 UDP，需要放行到 R 的 UDP 11010，否则反射观测和直连检查都会失败。
 4. 日志：手工复验建议保留 debug 日志，例如 Linux：

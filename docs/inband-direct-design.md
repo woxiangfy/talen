@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | Phase 0 已评审（§10）；Phase 1 已实施（§12）；**Phase 2 已实施**（§13–§14），在 Linux netns 模拟 NAT 完成端到端实测（§15），并固化为自动化用例与 GitHub workflow（§16）；Phase 3 待评审 |
-| 日期 | 2026-12-23（2026-12-24 补 §15 实测、§16 自动化与三机复验） |
+| 文档状态 | Phase 0 已评审（§10）；Phase 1 已实施（§12）；**Phase 2 已实施**（§13–§14），在 Linux netns 模拟 NAT 完成端到端实测（§15），并固化为自动化用例与 GitHub workflow（§16）；**打洞与反射服务改为显式 opt-in（§17）**；Phase 3 待评审 |
+| 日期 | 2026-12-23（2026-12-24 补 §15 实测、§16 自动化与三机复验、§17 显式开关） |
 | 涉及范围 | `kernel/core/src/connectivity/{stun,hole_punch,direct}`、`socket/udp/{listener,layer,packet}`、`peers/route`、`proto/peer_rpc.proto`、实例配置 |
 | 关联文档 | `docs/talen-design.md`、`docs/upstream-residue.md` §1.1、`docs/protocol.md` |
 
-> 一句话：把“公网地址观测 + 直连建立”从**独立的 STUN 服务器列表 + NAT 类型分类**，改成**已认证成员之间互相反射 + 候选地址并行连通性探测**。配置面只剩 `[[peer]]` 与 `listeners`。
+> 一句话：把“公网地址观测 + 直连建立”从**独立的 STUN 服务器列表 + NAT 类型分类**，改成**已认证成员之间互相反射 + 候选地址并行连通性探测**。配置面只剩 `[[peer]]`、`listeners`，以及两个显式 opt-in 开关 `flags.inband_direct` / `flags.inband_reflector`（见 §17）。
 
 ---
 
@@ -232,8 +232,8 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 
 ## 10. Phase 0 评审结论（2026-12-23）
 
-1. **反射点资格**：默认优先 `is_public_server=true` 的已认证直连成员；没有公网成员时再轮换其他声明了 `support_inband_direct` 的已连成员（实测不可达则自动换下一个，不报错）。不新增配置项。
-2. **`direct_mode` 开关**：第一版不暴露，靠能力位自动选择；`legacy_stun_responder`（默认 `false`）是唯一新增开关，用于过渡期兼容旧节点把本节点当 STUN 服务器。
+1. **反射点资格**：默认优先 `is_public_server=true` 的已认证成员；没有公网成员时再轮换其他提供反射服务的成员（实测不可达则自动换下一个，不报错）。**（2026-12-24 调整：反射服务改为显式声明 `flags.inband_reflector`，且候选放宽到所有同网络成员、不再要求直连，见 §17。）**
+2. **`direct_mode` 开关**：第一版不暴露，靠能力位自动选择；`legacy_stun_responder`（默认 `false`）用于过渡期兼容旧节点把本节点当 STUN 服务器。**（2026-12-24 调整：新增打洞接入选入开关 `flags.inband_direct` 与反射服务开关 `flags.inband_reflector`，见 §17。）**
 3. **反射点地址获取**：随 `ReflectProbeResponse` 返回 `udp_listeners` + `interface_ipv4s`，不额外调用 `GetIpList`。
 4. **`nat` 列展示**：Phase 1 不改展示与序列化；Phase 2 再降级为观测展示。
 5. **过渡期长度**：`stun_servers` 旧路径行为不变、继续可用；`legacy_stun_responder` 默认关闭并标注弃用；具体移除版本在 Phase 3 单独评审。
@@ -409,3 +409,57 @@ ip netns exec labnode_a ping -c 3 10.144.144.2              # 仍应 3/3，确�
 - 真实三机手工复验（家宽/热点/云主机）执行并记录结果；
 - §5.4 `nat` 展示降级与诊断字段；
 - Phase 3 清理（移除常驻分类器、旧 `SendPunchPacket*` 与 `get_punch_hole_method`）；旧路径保持可用。
+
+## 17. 显式开关：打洞客户端与 UDP 反射服务（2026-12-24 调整）
+
+### 17.1 规则
+
+- **想打洞的节点必须显式开启 `flags.inband_direct = true`**（默认 `false`）。未开启时：不收集/不派发打洞任务、不启动打洞客户端、`prepare_direct_check` 直接跳过、旧的 `SelectPunchListener` / `SendPunchPacket*` / `ExchangeDirectCandidates` 入站请求一律 `RemoteRejected("in-band direct disabled")`；本机继续只做中继/普通成员。旧 `stun_servers` 配置的解析路径不受影响。对端若声明 `support_inband_direct=true` 但未声明 `inband_direct=true`，生成打洞任务时直接跳过该对端（避免向未 opt-in 的节点发探测）。
+- **想提供 UDP 检测（反射）服务的节点必须显式开启 `flags.inband_reflector = true`，并至少配置一个 `udp://` listener**（默认 `false`）。配置规范化时若没有 UDP listener 会自动把该开关清为 `false` 并打印 warn；只有开关生效时才对外声明 `PeerFeatureFlag.inband_reflector=true`、共享观测表并回应 `ReflectProbe`（否则返回 `RemoteRejected("in-band reflection disabled")`，listener 也不记录探测包）。
+- **服务范围仅限本网络成员**：路由同步只包含同网络成员，反射点候选从路由快照里选；`ReflectProbe` RPC 仍要求已认证的 `src_peer_id` 且按 network name 做 RPC 作用域校验。非网络成员既无法调用 RPC，也不会出现在候选里。
+- **反射点不再要求“直连对端”**：任何同网络成员只要声明 `support_inband_direct && inband_reflector`，都可以作为反射点（RPC 可经中继送达，`TLP1` 探测包由本机检查 socket 直接发往对端 UDP listener）；`is_public_server=true` 的成员优先，其余成员排后；每次最多取 4 个按顺序尝试。NAT 后成员的 UDP listener 通常不可达，实测不可达会自动换下一个。
+
+### 17.2 接口契约
+
+| 项 | 契约 |
+|---|---|
+| `common.Flags.inband_direct` | 字段号 **49**，默认 `false`；打洞客户端 opt-in |
+| `common.Flags.inband_reflector` | 字段号 **50**，默认 `false`；UDP 反射服务 opt-in（需至少一个 `udp://` listener，否则规范化时自动置 false） |
+| `common.PeerFeatureFlag.support_inband_direct` | 字段号 **14**（既有）：协议能力位；普通成员恒 `true`，foreign-network 上下文 `false` |
+| `common.PeerFeatureFlag.inband_direct` | 字段号 **15**：对端已开启打洞（`flags.inband_direct`）；foreign 强制 `false` |
+| `common.PeerFeatureFlag.inband_reflector` | 字段号 **16**：对端已开启反射服务且有 UDP listener；foreign 强制 `false` |
+
+### 17.3 落地位置
+
+- `proto/common.proto`：`Flags` 49/50、`PeerFeatureFlag` 15/16。
+- `config/mod.rs` / `peers/peer_manager.rs`：`P2pPolicyFlags` 新增 `inband_direct`、`inband_reflector`（取自实例 flags）。
+- `peers/context.rs` / `peers/foreign_network/mod.rs`：特性位声明；foreign 上下文三项（14/15/16）全部置 `false`。
+- `instance/config.rs`：`inband_reflector` 必须有 `udp://` listener，否则 warn 并清除。
+- `instance/mod.rs`：把 `inband_direct` / `inband_reflector` 传入 `CoreUdpHolePunchService`；只有 `inband_reflector` 生效时才把 `InbandReflectRegistry` 共享给 UDP listener（否则 listener 不记录探测）。
+- `connectivity/hole_punch/udp/{binding,runtime,server,task}.rs`：`start()` 按开关决定是否注册 RPC 服务（仅 reflector 也注册以回应 `ReflectProbe`）与是否启动客户端；`UdpHolePunchRuntime::inband_direct_enabled()` 默认方法（Core 实现返回本地开关，mock 默认 `true`）；服务端 punch/direct inbound 加 `require_inband_direct()` 门控；`collect_udp_punch_tasks` 本地未 opt-in 直接返回空，并跳过声明协议但未 opt-in 的对端；`prepare_direct_check` / `resolve_inband_public_addr` / `inband_reflect_registry` 分别受开关门控。
+- `connectivity/hole_punch/peer_adapters.rs`：`inband_reflect_candidates()` 改为从路由快照选 `support_inband_direct && inband_reflector` 的成员（移除 `peer_map.has_peer` 直连限制），公网服务器优先。
+- `docs/lab/inband-direct/{r,a,b}.toml`：`r.toml` 增加 `inband_reflector = true`；`a.toml` / `b.toml` 增加 `inband_direct = true`（e2e.sh / lab.sh 无需改动）。
+
+### 17.4 典型配置
+
+```toml
+# 公网节点 R（只做中继 + 反射点，不主动打洞）
+listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
+[flags]
+inband_reflector = true
+
+# NAT 后节点 A / B（主动打洞，不需要当反射点，不配 stun_servers）
+[flags]
+inband_direct = true
+
+# 既打洞又提供反射服务：两个开关都开，并保留 udp:// listener
+[flags]
+inband_direct = true
+inband_reflector = true
+```
+
+### 17.5 兼容与验证
+
+- v0.1.15 及更早的节点不识别这两个开关：它们仍按旧默认尝试打洞，但新节点未 opt-in 时会在服务端拒绝其请求；所有节点升级到包含 §17 的版本后，需显式配置 `inband_direct`（客户端）/ `inband_reflector`（反射点）才会继续打洞。
+- 单测：`task.rs` 新增“本地未 opt-in 不生成任务”“对端声明协议但 opt-out 被跳过”；`instance/config.rs` 新增开关映射与反射点需 UDP listener 的规范化测试；`inband_reflect_candidates` 的直连限制移除由既有 hole-punch 测试与 e2e 覆盖。
+- 端到端：`docs/lab/inband-direct/e2e.sh` + GitHub workflow `inband-direct-e2e.yml`（需更新配置后重跑确认三场景仍通过）。

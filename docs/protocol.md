@@ -423,7 +423,7 @@ method_index u8 范围的方法序号
 - `SendPunchPacketHardSym`：生日攻击式端口扫描，响应返回 `next_port_index` 供下轮续扫。
 - `SendPunchPacketEasySym`：按 `base_port_num/max_port_num/is_incremental` 指定端口区间。
 - `SendPunchPacketBothEasySym`：双方可预测 NAT；`is_busy` 表示对端正在与别的节点打洞。
-- `ReflectProbe`：请求携带 16 字节随机 nonce 与 `timeout_ms`（服务端夹取 200–5000ms），服务端按认证调用方 `src_peer_id` 登记有界观测表（上限 256 条）并返回本机 `udp_listeners`/`interface_ipv4s` 与已观测到的源地址（仅本人可读）。对应 UDP 探测包为 `TLP1` + nonce（20 字节），listener 只记录源地址、绝不回包；无认证 STUN responder 默认关闭，仅 `flags.legacy_stun_responder` 开启时恢复。
+- `ReflectProbe`：请求携带 16 字节随机 nonce 与 `timeout_ms`（服务端夹取 200–5000ms），服务端按认证调用方 `src_peer_id` 登记有界观测表（上限 256 条）并返回本机 `udp_listeners`/`interface_ipv4s` 与已观测到的源地址（仅本人可读）。对应 UDP 探测包为 `TLP1` + nonce（20 字节），listener 只记录源地址、绝不回包；无认证 STUN responder 默认关闭，仅 `flags.legacy_stun_responder` 开启时恢复。服务端只在 `flags.inband_reflector=true` 且有 `udp://` listener 时响应（否则 `RemoteRejected`），候选来自同网络内声明 `PeerFeatureFlag.inband_reflector` 的成员（不要求直连，公网成员优先）。`SendPunchPacket*`/`ExchangeDirectCandidates` 等打洞入站方法在 `flags.inband_direct=false` 时一律拒绝。
 - `ExchangeDirectCandidates`（method index 7）：请求/响应均为 `{ uint32 attempt_id; bytes token(16); repeated DirectCandidate candidates }`；`DirectCandidate { Kind kind(0=HOST,1=MAPPED,2=REFLECTED); common.SocketAddr addr; uint32 priority; optional uint32 source_peer_id }`。服务端校验 `token` 必须 16 字节且调用方有认证 `src_peer_id`，绑定候选检查 socket 后返回本端候选与凭证，同时并行向请求方候选发 `TLD1` 探测；候选经过滤（端口非 0、非未指定/回环/组播/链路本地）按 `priority` 排序、按地址去重并截断至 8 条。超时 3000 ms。
 
 ### 6.4 路由同步（SyncRouteInfo）
@@ -629,7 +629,7 @@ method_index u8 范围的方法序号
 ### 10.3 能力协商
 
 - 连接级：`HandshakeRequest.features`（`talen-e2e-v1`、`access-card-v1`、`liveness-echo-v1` 等）。
-- 拓扑级：`common.PeerFeatureFlag`（是否公网服务器、是否接受 KCP/QUIC、是否可中继、是否要求 E2E `require_e2e`、是否支持带内直连 `support_inband_direct` 等）。
+- 拓扑级：`common.PeerFeatureFlag`（是否公网服务器、是否接受 KCP/QUIC、是否可中继、是否要求 E2E `require_e2e`、是否支持带内直连 `support_inband_direct`、是否开启打洞 `inband_direct`、是否提供 UDP 反射服务 `inband_reflector` 等；`flags.inband_direct` / `flags.inband_reflector` 为显式 opt-in 开关，默认 `false`）。
 - 控制级：`HeartbeatRequest` 的 `support_*` 位。
 - 新增能力必须“未声明即按最保守行为处理”，不允许“未声明却默认启用”。
 
