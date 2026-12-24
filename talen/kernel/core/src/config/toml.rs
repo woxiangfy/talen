@@ -561,7 +561,8 @@ impl TomlConfig {
     ) -> Result<Self, anyhow::Error> {
         let mut config = toml::de::from_str::<Config>(config_str).map_err(|err| {
             let mut message = format_toml_parse_error(source_name, config_str, &err);
-            if err.to_string().contains("tcp_stun_servers") {
+            let detail = err.to_string();
+            if detail.contains("unknown field") && detail.contains("tcp_stun_servers") {
                 message.push_str(
                     "\nnote: [p2p] does not accept tcp_stun_servers; public address observation is provided by the same-network member with mode = \"reflector\"",
                 );
@@ -1369,6 +1370,27 @@ socket_mark = 66
                 .get_flags()
                 .socket_mark,
             None
+        );
+    }
+
+    #[test]
+    fn tcp_stun_servers_hint_only_applies_to_unknown_field_errors() {
+        let unknown = TomlConfig::new_from_str(
+            "[p2p]\nmode = \"direct\"\ntcp_stun_servers = [\"stun.example.com:3478\"]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unknown.contains("[p2p] does not accept tcp_stun_servers"),
+            "{unknown}"
+        );
+
+        let wrong_type = TomlConfig::new_from_str("tcp_stun_servers = 123\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !wrong_type.contains("[p2p] does not accept tcp_stun_servers"),
+            "misleading [p2p] hint on a top-level type error: {wrong_type}"
         );
     }
 

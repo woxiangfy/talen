@@ -199,6 +199,7 @@ impl CoreInstanceConfig {
             &raw_patch,
             has_udp_listener,
             tcp_build_supported,
+            host.upnp_enabled,
         )?;
         let p2p = p2p_resolution.policy;
         for warning in &p2p_resolution.warnings {
@@ -1320,6 +1321,52 @@ mode = "off"
                 .snapshot
                 .p2p,
             P2pPolicy::default()
+        );
+    }
+
+    #[test]
+    fn p2p_udp_port_mapping_respects_host_capability() {
+        let config = TomlConfig::new_from_str(
+            r#"
+[network_identity]
+network_name = "p2p"
+network_secret = "secret"
+
+[p2p]
+mode = "direct"
+udp_port_mapping = true
+"#,
+        )
+        .unwrap();
+
+        let supported = CoreInstanceConfig::from_toml_with_host(
+            &config,
+            &CoreInstanceHostConfig {
+                upnp_enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(supported.peer.snapshot.p2p.udp_port_mapping_active());
+        assert!(!supported.peer.snapshot.flags.disable_upnp);
+
+        let unsupported = CoreInstanceConfig::from_toml_with_host(
+            &config,
+            &CoreInstanceHostConfig {
+                upnp_enabled: false,
+                ignore_unsupported_config: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let policy = unsupported.peer.snapshot.p2p;
+        assert!(!policy.udp_port_mapping);
+        assert!(!policy.udp_port_mapping_active());
+        assert!(unsupported.peer.snapshot.flags.disable_upnp);
+        assert!(
+            policy.startup_summary(0).contains("udp_port_mapping=false"),
+            "{}",
+            policy.startup_summary(0)
         );
     }
 }

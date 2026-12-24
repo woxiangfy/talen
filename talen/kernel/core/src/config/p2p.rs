@@ -187,9 +187,11 @@ impl P2pPolicy {
     /// considered direct-capable when `inband_direct` is set, so all-default
     /// protobuf flags yield `mode = off`.
     pub fn from_flags(flags: &Flags) -> Self {
-        let direct = flags.inband_direct && !flags.disable_p2p;
-        let udp = direct && !flags.disable_udp_hole_punching;
-        let tcp = direct && !flags.disable_tcp_hole_punching;
+        // Keep the same gates as the legacy branch of `resolve_p2p_policy`:
+        // `disable_udp_hole_punching` turns direct off entirely, and `tcp_method`
+        // is never derived when the binary lacks `tcp-hole-punch`.
+        let udp = flags.inband_direct && !flags.disable_p2p && !flags.disable_udp_hole_punching;
+        let tcp = udp && !flags.disable_tcp_hole_punching && cfg!(feature = "tcp-hole-punch");
         let reflector = flags.inband_reflector && !flags.disable_udp_hole_punching;
         let mode = match (udp || tcp, reflector) {
             (true, true) => P2pMode::Both,
@@ -275,18 +277,20 @@ pub fn legacy_p2p_flags_present(patch: &FlagsPatch) -> bool {
 /// `raw_flags` are the resolved `Flags` (host capability overrides already
 /// applied); `raw_patch` is the user-supplied flag patch used to tell whether
 /// any legacy p2p flag was written. `tcp_build_supported` reports whether this
-/// build can do TCP hole punching at all.
+/// build can do TCP hole punching at all, and `upnp_supported` reports whether
+/// the host supports UDP port mapping.
 pub fn resolve_p2p_policy(
     p2p: Option<&P2pConfig>,
     raw_flags: &Flags,
     raw_patch: &FlagsPatch,
     has_udp_listener: bool,
     tcp_build_supported: bool,
+    upnp_supported: bool,
 ) -> anyhow::Result<P2pResolution> {
     let legacy_present = legacy_p2p_flags_present(raw_patch);
 
     if let Some(cfg) = p2p {
-        let policy = resolve_explicit(cfg, has_udp_listener, tcp_build_supported)?;
+        let policy = resolve_explicit(cfg, has_udp_listener, tcp_build_supported, upnp_supported)?;
         return Ok(P2pResolution {
             policy,
             warnings: Vec::new(),
@@ -365,6 +369,7 @@ fn resolve_explicit(
     cfg: &P2pConfig,
     has_udp_listener: bool,
     tcp_build_supported: bool,
+    upnp_supported: bool,
 ) -> anyhow::Result<P2pPolicy> {
     let mode = cfg.mode.unwrap_or(P2pMode::Off);
     let allows_direct = mode.allows_direct();
@@ -427,7 +432,8 @@ fn resolve_explicit(
         tcp_method,
         preconnect,
         fallback,
-        udp_port_mapping: cfg.udp_port_mapping.unwrap_or(true),
+        // Host capability is an upper bound; legacy `disable_upnp` stays ignored.
+        udp_port_mapping: upnp_supported && cfg.udp_port_mapping.unwrap_or(true),
     })
 }
 
@@ -449,7 +455,14 @@ mod tests {
         has_udp_listener: bool,
         tcp_build_supported: bool,
     ) -> anyhow::Result<P2pResolution> {
-        resolve_p2p_policy(p2p, flags, patch, has_udp_listener, tcp_build_supported)
+        resolve_p2p_policy(
+            p2p,
+            flags,
+            patch,
+            has_udp_listener,
+            tcp_build_supported,
+            true,
+        )
     }
 
     fn direct_policy(udp_method: bool, tcp_method: bool) -> P2pPolicy {
@@ -1027,5 +1040,75 @@ udp_port_mapping = false
         let policy = P2pPolicy::from_flags(&flags);
         assert_eq!(policy.mode, P2pMode::Off);
         assert!(!policy.serves_reflector());
+    }
+
+    #[test]
+    fn explicit_udp_port_mapping_respects_host_capability_only() {
+        let mut cfg = config(P2pMode::Direct);
+        cfg.udp_port_mapping = Some(true);
+        let mut legacy_flags = Flags::default();
+        legacy_flags.disable_upnp = true;
+        let legacy_patch = FlagsPatch {
+            disable_upnp: Some(true),
+            ..Default::default()
+        };
+
+        // Host supports UPnP: user legacy `disable_upnp` is still ignored by `[p2p]`.
+        let capable =
+            resolve_p2p_policy(Some(&cfg), &legacy_flags, &legacy_patch, false, true, true)
+                .unwrap();
+        assert!(capable.policy.udp_port_mapping_active());
+        assert!(capable.legacy_ignored);
+
+        // Host lacks UPnP: capability bounds the effective value even with explicit `true`.
+        let unsupported = resolve_p2p_policy(
+            Some(&cfg),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!unsupported.policy.udp_port_mapping);
+        assert!(!unsupported.policy.udp_port_mapping_active());
+    }
+
+    #[test]
+    fn from_flags_matches_canonical_legacy_mapping_matrix() {
+        let tcp_build_supported = cfg!(feature = "tcp-hole-punch");
+        for bits in 0u32..256 {
+            let flag = |bit: u32| bits & (1 << bit) != 0;
+            let flags = Flags {
+                inband_direct: flag(0),
+                inband_reflector: flag(1),
+                disable_p2p: flag(2),
+                disable_udp_hole_punching: flag(3),
+                disable_tcp_hole_punching: flag(4),
+                lazy_p2p: flag(5),
+                p2p_only: flag(6),
+                disable_upnp: flag(7),
+                ..Default::default()
+            };
+            let patch = FlagsPatch {
+                inband_direct: Some(flags.inband_direct),
+                inband_reflector: Some(flags.inband_reflector),
+                disable_p2p: Some(flags.disable_p2p),
+                disable_udp_hole_punching: Some(flags.disable_udp_hole_punching),
+                disable_tcp_hole_punching: Some(flags.disable_tcp_hole_punching),
+                lazy_p2p: Some(flags.lazy_p2p),
+                p2p_only: Some(flags.p2p_only),
+                disable_upnp: Some(flags.disable_upnp),
+                ..Default::default()
+            };
+            let canonical = resolve(None, &flags, &patch, true, tcp_build_supported)
+                .unwrap()
+                .policy;
+            assert_eq!(
+                P2pPolicy::from_flags(&flags),
+                canonical,
+                "from_flags diverged from resolve_p2p_policy for flags: {flags:?}"
+            );
+        }
     }
 }
