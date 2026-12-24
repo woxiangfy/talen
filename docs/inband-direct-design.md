@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | Phase 0 已评审（结论见 §10）；**Phase 1 已实施**（记录见 §12）；Phase 2/3 待实施 |
+| 文档状态 | Phase 0 已评审（§10）；Phase 1 已实施（§12）；**Phase 2 核心链路已实施**（§13，复审发现与剩余项见 §14）；Phase 3 待评审 |
 | 日期 | 2026-12-23 |
 | 涉及范围 | `kernel/core/src/connectivity/{stun,hole_punch,direct}`、`socket/udp/{listener,layer,packet}`、`peers/route`、`proto/peer_rpc.proto`、实例配置 |
 | 关联文档 | `docs/talen-design.md`、`docs/upstream-residue.md` §1.1、`docs/protocol.md` |
@@ -104,7 +104,8 @@ message ReflectProbeResponse {
 流程与约束：
 
 - **不必先知道 R 的公网地址**：`ReflectProbeResponse` 带 R 自己的 `udp_listeners` 与 `interface_ipv4s`（数据源与现有 `DirectConnectorRpc::GetIpList` 一致）；R 是公网服务器时其接口地址即公网可达目标。若 A 发到所有 `interface_ipv4s × udp端口` 都没有回音，说明 R 不可达，换下一个 R（不视为错误）。
-- **UDP 探测包只记录、不回包**：`socket/udp/packet.rs` 的 `classify_udp_datagram` 新增探测包分支（复用现有 hole-punch 控制包格式或新增一个固定字节头，带 nonce = `transaction_id` + 随机位）。UDP listener 收到后只在有界表里记 `nonce -> (源 IP:port, 时间)`，**不在 UDP 上回复**。陌生人发来的包只会占用一条很快过期的记录，无法触发任何回包放大。
+- **反射流程的顺序**：A 先发 `ReflectProbe` 登记 `nonce`（同时拿到 R 的 `udp_listeners`/`interface_ipv4s`），再向这些地址发 `TLP1` 探测包，然后轮询 `ReflectProbe` 读 `observed`（若首次登记时 R 已观测到则直接返回）。登记必须先于探测，否则包到达时 R 无法归属。
+- **反射探测包只记录、不回包**：`socket/udp/packet.rs` 的 `classify_udp_datagram` 新增探测包分支（固定 `TLP1` + 16 字节 nonce，共 20 字节）。UDP listener 收到后只在有界表里记 `nonce -> 源 IP:port`，**不在 UDP 上回复**。陌生人发来的包只会在表满/未登记时被静默丢弃或占用一条很快过期的记录，无法触发任何回包放大。直连检查包的应答规则见 §5.3（仅限已认证交换过凭证的 `TLD1` Probe）。
 - **观测结果只经控制面返回**：R 在 `ReflectProbeResponse` 里按调用方 `peer_id` + `transaction_id` 查表，返回其看到的源地址。非本机发起、已过期的 nonce 一律 `None`。
 - **边界**：观测表 `TTL ≤ 5s`、容量按 peer 限流（沿用 `UdpSessionLayer` 现有信号量思路）；`timeout_ms` 有上限。R 不向调用方以外的任何对象返回数据。
 - 原 `stun/responder.rs` 的自动应答从 UDP listener 摘除。若过渡期仍需兼容把本节点当 STUN 用的旧节点，用一个默认关闭的配置项（如 `flags.legacy_stun_responder`）显式开启，文档标注弃用；默认行为符合 G3。
@@ -127,16 +128,27 @@ message DirectCandidate {
   Kind kind = 1;
   common.SocketAddr addr = 2;
   uint32 priority = 3;
-  uint32 source_peer_id = 4;   // REFLECTED 时为反射点 peer_id，仅作诊断
+  optional uint32 source_peer_id = 4;   // REFLECTED 时为反射点 peer_id，仅作诊断
 }
-message ExchangeDirectCandidatesRequest { repeated DirectCandidate candidates = 1; uint32 attempt_id = 2; }
-message ExchangeDirectCandidatesResponse { repeated DirectCandidate candidates = 1; }
+message ExchangeDirectCandidatesRequest {
+  uint32 attempt_id = 1;
+  bytes token = 2;                     // 16 字节随机检查凭证
+  repeated DirectCandidate candidates = 3;
+}
+message ExchangeDirectCandidatesResponse {
+  uint32 attempt_id = 1;
+  bytes token = 2;
+  repeated DirectCandidate candidates = 3;
+}
 ```
+（最终线格式与字段号以 §13.1 与 `peer_rpc.proto` 为准。）
+
+- 检查凭证：每次 attempt 由发起方生成 `(attempt_id: u32, token: [u8; 16])`；请求/响应经已认证 RPC 互相交换，之后 UDP 探测/回包均携带 `TLD1` 固定 41 字节头（`magic | kind(1=Probe,2=Reply) | target attempt_id+token | source attempt_id+token`）。只有携带本端存活 attempt 凭证、且 `source` 等于已绑定对端凭证的包才会被响应；其余静默丢弃。
 
 - 列表长度上限（如 8 条）防止放大；优先顺序 `Host > Mapped > Reflected`，但检查阶段对全部候选并行打（数量小，串行反而慢）。
 - **检查行为**：
   - A/B 各自为每个本地候选 socket 绑定一次（复用 `UdpHolePunchRuntime::bind_udp` 的 `hole_punch_candidate` 语义），向对方每个候选周期发包（节奏与现有 punch 包一致：小批量、数百毫秒间隔），持续到 `attempt` 超时（建议沿用现有 5s 量级）。
-  - **对称 NAT 的兜底**：收到携带本次 `attempt_id`/nonce 的探测包时，即使源地址不在对方候选列表里（典型是 symmetric NAT 给本次目的地临时分配的新映射），也直接回包并把该源地址作为**新发现的候选**交回控制面（peer-reflexive 候选），双方继续用这个地址对检查。两个对称 NAT 往往仍打不通，超时后保留中继。
+  - **对称 NAT 的兜底**：收到携带本次 `attempt_id`/nonce 的探测包时，即使源地址不在对方候选列表里（典型是 symmetric NAT 给本次目的地临时分配的新映射），也直接回包；回包（Reply）的**源地址**即被验证地址，也就是 peer-reflexive 候选，双方各自以本地观察到的 Reply 源地址继续检查（无需额外控制面回传）。两个对称 NAT 往往仍打不通，超时后保留中继。
   - 任一地址对收到匹配回包 → 用该 socket 走 `connect_with_socket` 建立 `UdpSession`、走既有 `upgrade_client`/`admit` 入网；其余地址对取消。
   - 失败记入黑名单（复用现有 `BLACKLIST_TIMEOUT_SEC` 语义），退避后再试。
 - **被移除的决策**：`get_punch_hole_method`、`UdpNatType` 策略分支、`collect_udp_punch_tasks` 里按 `dst_nat_type` 筛选的逻辑不再参与“是否打、怎么打”。现有 `SendPunchPacket*` 系列 RPC 在过渡期保留给旧节点，新路径稳定后删除。
@@ -266,3 +278,54 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 - 仍未做候选交换与并行连通性检查；`get_punch_hole_method` / NAT 类型仍参与任务筛选与派发（无 STUN 配置时双方 `Unknown`，按 `ConeToCone` 旧流程执行）。
 - 无观测结果缓存（每次 `resolve_public_addr` 按需探测）；无显式“对端必须有 UDP listener”预检（响应为空则换下一个反射点）。
 - 仅 IPv4 反射；`nat` 列展示未改；反射点负载/每对限流沿用现有 RPC 令牌桶。
+- 上述 Phase 2 事项除展示字段与集成用例外已由 §13 完成，当前剩余见 §14。
+
+## 13. Phase 2 实施记录（2026-12-23）
+
+### 13.1 接口契约
+
+| 项 | 契约 |
+|---|---|
+| `peer_rpc.UdpHolePunchRpc.ExchangeDirectCandidates` | method index **7**；客户端超时 `3000 ms`；请求/响应字段号见 §5.3（`attempt_id=1`, `token=2`, `candidates=3`）；`token` 必须 16 字节，否则 `RemoteRejected`；缺认证 `src_peer_id` 拒绝；无 runtime 能力时返回 `RemoteRejected("in-band direct unavailable")` |
+| `peer_rpc.DirectCandidate` | `kind=1`（`HOST=0 / MAPPED=1 / REFLECTED=2`）、`addr=2`、`priority=3`、`optional source_peer_id=4`；`priority = kind_rank*100 + index`（`HOST < MAPPED < REFLECTED`） |
+| 探测/回包线格式 | `TLD1` 固定 **41 字节**：`magic(4) | kind(1) | target attempt_id(4)+token(16) | source attempt_id(4)+token(16)`；`kind=1 Probe / 2 Reply`；长度、magic 或 kind 不符即不识别（`socket/udp/direct.rs`） |
+| 检查凭证 | `DirectAttemptId { attempt_id: u32, token: [u8; 16] }`；每 attempt 随机生成，仅在已认证 RPC 中交换 |
+| attempt 表 | `DirectCheckRegistry`（每个候选检查 socket 一张）：上限 `8` 条（`DIRECT_CHECK_MAX_ATTEMPTS`），TTL `10 s`（`DIRECT_CHECK_ATTEMPT_TTL`）；`set_remote` 只能绑定一次且须匹配本地 token；仅对携带存活本地 attempt 凭证且 `source` 匹配已绑定对端凭证的 Probe 回 Reply；Reply 携带合法凭证时记录**首个**源地址为已验证地址并通知驱动；`finish` 释放条目 |
+| 候选清洗 | `sanitize_direct_candidates`：过滤端口 0、未指定/回环/组播/广播/链路本地地址；按 `(priority, kind_rank, addr)` 排序；按地址去重（低优先级值先者胜）；截断至 `8` 条（`DIRECT_MAX_CANDIDATES`）；本地发送前与收到对端列表后各执行一次 |
+| 检查驱动 | 每 attempt 绑定一个 `hole_punch_candidate` UDP socket；周期 `200 ms` 向全部对端候选重发 Probe；`5 s` 超时；同时 spawn `accept` 任务等待对端发起的 SYN（`AbortOnDropHandle` 管理）；任一路径（本端 connect 验证地址成功 / accept 成功）即转 transport 并结束 |
+| 并发与释放 | 节点级并发检查上限 `32`（`DIRECT_CHECK_MAX_CONCURRENT`，`Semaphore` + `OwnedSemaphorePermit`）；permit、UPnP 租约、attempt 注册随 `DirectCheckSocket` 一起释放（`finish()`） |
+| 任务筛选 | `UdpPunchTaskInfo.direct`：对端 `feature_flag.support_inband_direct == true` 且本端支持（本端普通成员恒为 true，foreign-network 强制 false）；`direct=true` 跳过 `can_punch_hole_as_client` NAT 矩阵；`my_nat_type.is_open()` 仍不生成任务、黑名单/已有直连/最近流量等原有过滤保留 |
+| 重试策略 | `direct_attempt` 退避 `[1000,1000,2000,4000,4000,8000,8000,16000] ms`；`Ok(true)` 退出；Signaling 错误按 `should_blacklist_signal_error` 入黑名单；超时/未连通/普通错误按退避重试 |
+
+### 13.2 落地路径
+
+- `socket/udp/direct.rs`（新增）：`TLD1` 探测包构造/解析、`DirectAttemptId`、`DirectCheckRegistry` 与单测。
+- `socket/udp/mod.rs` / `packet.rs` / `layer.rs`：导出与 `DirectProbe { packet }` 分类（先于 InbandProbe/STUN）；`UdpSessionLayer::new_with_direct_checks(...)` 接入 `DirectCheckRegistry`，recv task 对 `DirectProbe` 调 `handle_packet`，有 Reply 则 `send_to` 原路回包；新增 `send_raw`。
+- `proto/peer_rpc.proto`：新增 `DirectCandidate`、`ExchangeDirectCandidatesRequest/Response` 与 `ExchangeDirectCandidates` RPC（index 7）。
+- `connectivity/hole_punch/udp/runtime.rs`：`DirectCandidateKind/DirectCandidate/ExchangeDirectCandidates(Result)`、`DirectCheckSetup`、`DirectCheckSocket` trait；`UdpHolePunchSignaling/Inbound` 的 `exchange_direct_candidates` 默认实现；`UdpHolePunchRuntime::prepare_direct_check` 默认返回 `None`。
+- `connectivity/hole_punch/udp/rpc.rs`：`PeerRpcUdpHolePunchSignaling` 与 endpoint 的 `exchange_direct_candidates` 实现（DTO 转换、token 校验、RPC 超时与限速沿用 `UdpHolePunchRpcEndpoint`）。
+- `connectivity/hole_punch/udp/binding.rs`（`CoreUdpHolePunchRuntime`）：`prepare_direct_check` 绑定候选 socket、尽力 UPnP/PCP/NAT-PMP 映射、并行经 `ReflectProbe` 观测（最多 4 个反射点，公网服务器优先），组装 Host/Mapped/Reflected 候选；`CoreDirectCheckSocket` 封装 `UdpSessionLayer` + registry + 租约 + 并发许可。
+- `connectivity/hole_punch/port_mapping.rs`：`UdpPortMappingLease::gateway_external_port()` 默认 `None`，`ManagedUdpPortMappingLease` 返回真实外部端口（用于生成 Mapped 候选）。
+- `connectivity/hole_punch/udp/direct.rs`（新增）：候选清洗、客户端 `run_direct_client_attempt`（先 `prepare_direct_check` → `exchange_direct_candidates` → `run_direct_attempt`）、服务端 `run_direct_attempt` 双向检查驱动与单测。
+- `connectivity/hole_punch/udp/server.rs`：`UdpHolePunchInbound::exchange_direct_candidates` 接 `admit()` 并发许可，绑定检查 socket 并 spawn 响应方检查，立即返回本地候选与凭证。
+- `connectivity/hole_punch/udp/task.rs` / `connector.rs`：`UdpPunchTaskInfo.direct` 判定与绕过 NAT 矩阵；`launch_task` 对 `direct` 任务派发 `direct_attempt`。
+- `socket/udp/tests.rs`：recv task 调用补 `direct_checks = None`。
+
+### 13.3 测试
+
+- `socket::udp::direct`：探测包往返/非法包忽略、分类、仅 owner 凭证可获回包、首地址胜出且按 owner 隔离、上限/过期/`finish` 释放（5 个）。
+- `connectivity::hole_punch::udp::direct`：候选清洗/排序/截断、优先级、验证后连接并 `add_client_transport`、连接失败不 admit、超时释放、客户端交换与空回复/无 runtime 分支（5 个）。
+- `connectivity::hole_punch::udp::task`：双方能力位绕过 NAT 矩阵、无能力位仍按旧矩阵过滤。
+- `connectivity::hole_punch::udp::rpc`：`DirectCandidate` DTO 往返/缺字段/未知 kind、`direct_controller` 超时、token 错误文案。
+- `cargo test -p talen-core --lib`：1075 passed / 0 failed（1 ignored）。
+
+## 14. 复审结论与剩余事项（2026-12-23）
+
+1. **因果顺序已修正**：设计稿 §5.1 原文“发探测包再查询”与实现不符，实现必须先在 R 侧登记 nonce 才能归属到达的 `TLP1` 包；文档已改为“登记 → 发探测 → 轮询读回”。
+2. **“不回包”适用范围**：G3 约束的是无认证回包。反射 `TLP1` 依然绝不回包；直连检查 `TLD1` 仅对“携带本机存活 attempt 凭证且 `source` 与已认证 RPC 绑定的对端凭证一致”的 Probe 回 Reply，其余一律静默，未扩大开放面。
+3. **peer-reflexive 处理**：未实现控制面回传候选，改为双方各自以 Reply 源地址作为已验证地址直接 connect/accept；少一轮 RPC，对称 NAT 兜底语义不变。
+4. **黑名单范围**：检查超时/连接失败只退避重试，不入黑名单；只有 Signaling 错误按既有 `should_blacklist_signal_error` 规则入黑名单并终止该任务。与设计稿“失败记入黑名单”相比收窄，沿用旧打洞循环语义。
+5. **Mapped 候选条件**：仅在 UPnP/PCP/NAT-PMP 租约提供 gateway 外部端口且反射观测到公网 IP 时生成；无租约或无公网观测则跳过，不会用错误端口构造候选。
+6. **Open NAT 节点**：`collect_udp_punch_tasks` 仍在 `my_nat_type.is_open()` 时返回空，因此 open 节点不主动发起直连检查，但可作为 RPC 响应方执行 `ExchangeDirectCandidates` 并 accept 对端 SYN。
+7. **能力协商缺省**：对端 `feature_flag` 缺失或 `support_inband_direct=false` 视为不支持，继续走旧 NAT 矩阵与 `SendPunchPacket*` 路径。
+8. **未完成项（留待后续）**：Phase 2 §8 验收 1 的真实/模拟 NAT 端到端集成用例、§5.4 的 `nat` 展示降级与诊断字段、以及 Phase 3 清理（移除常驻分类器与旧 RPC）尚未实施；现有旧路径与 `SendPunchPacket*` 保持可用。

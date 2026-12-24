@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | 现行规范 |
-| 日期 | 2026-12-23（同步接入卡、`require_e2e`、带内反射与 `events` 查询） |
+| 日期 | 2026-12-23（同步接入卡、`require_e2e`、带内反射、带内直连候选交换与 `events` 查询） |
 | 适用代码 | `talen/`（产品层）与 `talen/kernel/`（内核，EasyTier 2.7.1 基线） |
 | 文档定位 | 线协议与接口契约的速查手册，回答“字节长什么样、字段什么含义、谁负责处理” |
 
@@ -37,7 +37,7 @@
 
 | 层 | 主要文件 |
 |---|---|
-| 隧道帧 / UDP 会话 | [framed.rs](../talen/kernel/core/src/tunnel/framed.rs)、[udp.rs](../talen/kernel/core/src/socket/udp/session.rs)、[packet.rs](../talen/kernel/core/src/socket/udp/packet.rs)、[inband.rs](../talen/kernel/core/src/socket/udp/inband.rs) |
+| 隧道帧 / UDP 会话 | [framed.rs](../talen/kernel/core/src/tunnel/framed.rs)、[udp.rs](../talen/kernel/core/src/socket/udp/session.rs)、[packet.rs](../talen/kernel/core/src/socket/udp/packet.rs)、[inband.rs](../talen/kernel/core/src/socket/udp/inband.rs)、[direct.rs](../talen/kernel/core/src/socket/udp/direct.rs) |
 | 对等包头 / 包类型 | [packet/mod.rs](../talen/kernel/core/src/packet/mod.rs) |
 | 握手 / 心跳 | [peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs)、[peer_conn_ping.rs](../talen/kernel/core/src/peers/conn/peer_conn_ping.rs) |
 | 接入卡 | [access_card_manager.rs](../talen/kernel/core/src/peers/access_card_manager.rs)、[peer_conn.rs](../talen/kernel/core/src/peers/conn/peer_conn.rs) |
@@ -113,6 +113,10 @@ UDP 上先有会话层（Syn/Sack/Data/Fin），再有隧道负载：
 - V4/V6 重定向包只从回环接口接受，避免被远端当作“打洞放大器”。
 - 无隧道头的裸 UDP 报文若为 `TLP1` + 16 字节 nonce（共 20 字节），按带内反射探测处理：
   listener 只记录已登记 nonce 的来源地址、绝不回包；未登记或格式不符直接丢弃（§6.3 `ReflectProbe`）。
+- 无隧道头的裸 UDP 报文若以 `TLD1` 开头且总长为 41 字节，按带内直连检查包处理：
+  `magic(4) | kind(1: 1=Probe, 2=Reply) | target attempt_id(4) + target token(16) | source attempt_id(4) + source token(16)`。
+  候选检查 socket 仅对携带本机存活 attempt 凭证且 `source` 与已绑定对端凭证一致的包回 Reply；
+  Reply 携带的源地址即对端验证地址（可为 peer-reflexive）。其余一律静默丢弃，不分配状态（§6.3 `ExchangeDirectCandidates`）。
 
 ### 3.3 WebSocket / WireGuard / Ring / Host 隧道
 
@@ -403,7 +407,7 @@ method_index u8 范围的方法序号
 |---|---|---|
 | `peer_rpc.OspfRouteRpc` | `SyncRouteInfo` | 路由/拓扑同步（§6.4） |
 | `peer_rpc.DirectConnectorRpc` | `GetIpList`、`SendUdpHolePunchPacket` | 查询对端地址列表、请求对端向我方地址发打洞包 |
-| `peer_rpc.UdpHolePunchRpc` | `SelectPunchListener`、`SendPunchPacketCone`、`SendPunchPacketHardSym`、`SendPunchPacketEasySym`、`SendPunchPacketBothEasySym`、`ReflectProbe` | UDP 打洞（对称/锥形 NAT 组合）；`ReflectProbe` 为带内直连的成员反射地址观测（§3.2、[inband-direct-design.md](inband-direct-design.md)） |
+| `peer_rpc.UdpHolePunchRpc` | `SelectPunchListener`、`SendPunchPacketCone`、`SendPunchPacketHardSym`、`SendPunchPacketEasySym`、`SendPunchPacketBothEasySym`、`ReflectProbe`、`ExchangeDirectCandidates` | UDP 打洞（对称/锥形 NAT 组合）；`ReflectProbe` 为带内直连的成员反射地址观测；`ExchangeDirectCandidates` 为带内直连候选交换与检查凭证下发（§3.2、[inband-direct-design.md](inband-direct-design.md)） |
 | `peer_rpc.TcpHolePunchRpc` | `ExchangeMappedAddr` | TCP 打洞地址交换 |
 | `peer_rpc.PeerCenterRpc` | `ReportPeers`、`GetGlobalPeerMap` | 上报直连邻居与延迟、拉取全局邻居图（带 digest 增量） |
 | `peer_rpc.PublicIpv6AddrRpc` | `AcquireLease`、`RenewLease`、`ReleaseLease`、`GetLease` | 公网 IPv6 前缀租约 |
@@ -420,6 +424,7 @@ method_index u8 范围的方法序号
 - `SendPunchPacketEasySym`：按 `base_port_num/max_port_num/is_incremental` 指定端口区间。
 - `SendPunchPacketBothEasySym`：双方可预测 NAT；`is_busy` 表示对端正在与别的节点打洞。
 - `ReflectProbe`：请求携带 16 字节随机 nonce 与 `timeout_ms`（服务端夹取 200–5000ms），服务端按认证调用方 `src_peer_id` 登记有界观测表（上限 256 条）并返回本机 `udp_listeners`/`interface_ipv4s` 与已观测到的源地址（仅本人可读）。对应 UDP 探测包为 `TLP1` + nonce（20 字节），listener 只记录源地址、绝不回包；无认证 STUN responder 默认关闭，仅 `flags.legacy_stun_responder` 开启时恢复。
+- `ExchangeDirectCandidates`（method index 7）：请求/响应均为 `{ uint32 attempt_id; bytes token(16); repeated DirectCandidate candidates }`；`DirectCandidate { Kind kind(0=HOST,1=MAPPED,2=REFLECTED); common.SocketAddr addr; uint32 priority; optional uint32 source_peer_id }`。服务端校验 `token` 必须 16 字节且调用方有认证 `src_peer_id`，绑定候选检查 socket 后返回本端候选与凭证，同时并行向请求方候选发 `TLD1` 探测；候选经过滤（端口非 0、非未指定/回环/组播/链路本地）按 `priority` 排序、按地址去重并截断至 8 条。超时 3000 ms。
 
 ### 6.4 路由同步（SyncRouteInfo）
 
@@ -592,6 +597,11 @@ method_index u8 范围的方法序号
 | 接收槽位空闲回收 | 30 s | secure_datagram |
 | 解密失败阈值 | 10 次（E2E 会话不因此失效） | secure_datagram |
 | 带内反射 claim TTL / 上限 | 200–5000 ms（夹取）/ 256 条 | socket/udp/inband |
+| 带内直连检查超时 / 探测间隔 | 5 s / 200 ms | connectivity/hole_punch/udp/direct |
+| 带内直连 attempt 表 TTL / 上限 | 10 s / 8 条（每检查 socket） | socket/udp/direct |
+| 带内直连候选上限 | 8 条/方向 | connectivity/hole_punch/udp/direct |
+| 带内直连并发检查 socket | 32 | connectivity/hole_punch/udp/binding |
+| `ExchangeDirectCandidates` RPC 超时 | 3000 ms | connectivity/hole_punch/udp/rpc |
 | E2E 会话生命周期 | 1 h（默认）；旧会话宽限 30 s；首包队列 16 包 / 64 KiB / 2 s | config/e2e |
 | E2E 协商限速 | 全局 100 次/s；每 peer 应答缓存 8 条 | e2e/manager |
 | 打洞注册未认领过期 | 30 s | connectivity/hole_punch/udp/server |
