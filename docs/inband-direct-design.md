@@ -116,8 +116,9 @@ message ReflectProbeResponse {
   7. **地址提示 TTL**：`LearnedReflectEndpointIpv4s` 条目 10 分钟过期，公网 IP 定期更换时由新的拨通上报 / URL hint 覆盖；R 的刷新逻辑仍为无缓存 3s 重试、有缓存 60s 刷新。
   8. **故障回传与降级声明（2026-12-25）**：
      - 调用方区分三类失败：RPC 超时/失败（`ReflectObserveOutcome::Failed`）、R 声明降级或无可用目标（`Unavailable`）、登记成功但多轮未观测到 UDP 包（`NoObservation`）。
-     - `NoObservation` 时调用方发 `ReportReflectProbeFailure` 回报反射点（含 nonce、reason、尝试过的目标地址），并打 `warn` 日志（持续失败限频）；本地 `ReflectorProbeBreaker` 连续 3 次失败后熔断该反射点 120s，半开状态再失败一次立即重新熔断；RPC 超时也会尽力回报一次。
-     - 反射点 `ReflectorProbeHealthState` 在 60s 窗口内累计 3 次失败上报后进入 60s 降级：`PeerFeatureFlag.inband_reflector_degraded=true`（经路由同步下发，其他节点 `inband_reflect_candidates()` 跳过它），`ReflectProbeResponse.udp_probe_degraded=true` 且不再返回探测目标；降级期间收到新的探测成功观测即恢复，否则 60s 后允许重试探。
+     - `NoObservation` 时调用方发 `ReportReflectProbeFailure` 回报反射点（含 nonce、reason、尝试过的目标地址），并打 `warn` 日志（持续失败限频）；本地 `ReflectorProbeBreaker` 连续 3 次失败后熔断该反射点 120s，半开状态再失败一次立即重新熔断；RPC 超时也会尽力回报一次（但若对应 claim 已过期则服务端不计入）。
+     - 服务端对失败上报做 claim 归属与一次性核销校验：只有匹配「该 `src_peer_id` 注册、未过期且尚未观测到 UDP 包」的 nonce 才计 1 次失败并移除该 claim；伪造/未知 nonce、他人 claim、已观测成功的 claim 和重复重放均忽略（直接返回当前健康视图）。`reason` 与 `probed_targets` 在收发与日志侧均限长（reason ≤160 字符，targets ≤16 条）。
+     - 反射点 `ReflectorProbeHealthState` 在 60s 窗口内累计 3 次有效失败上报后进入 60s 降级：`PeerFeatureFlag.inband_reflector_degraded=true`（经路由同步下发，其他节点 `inband_reflect_candidates()` 跳过它），`ReflectProbeResponse.udp_probe_degraded=true` 且不再返回探测目标；降级期间收到新的探测成功观测即恢复。反射点同时每 5s 本地周期刷新健康视图并同步 `inband_reflector_degraded`，因此 60s 冷却到期后即使全网因降级不再发来 RPC，也会自动清除降级 flag 并经路由恢复对外声明、允许重试探。
      - 最终地址解析失败时错误信息会附带 `in-band reflector probe failed before STUN fallback: <peer/reason>`，不再只显示 STUN 的 `no UDP STUN mapping found`。
 - **反射流程的顺序**：A 先发 `ReflectProbe` 登记 `nonce`（同时拿到 R 的 `udp_listeners`/`interface_ipv4s`），再向这些地址发 `TLP1` 探测包，然后轮询 `ReflectProbe` 读 `observed`（若首次登记时 R 已观测到则直接返回）。登记必须先于探测，否则包到达时 R 无法归属。
 - **反射探测包只记录、不回包**：`socket/udp/packet.rs` 的 `classify_udp_datagram` 新增探测包分支（固定 `TLP1` + 16 字节 nonce，共 20 字节）。UDP listener 收到后只在有界表里记 `nonce -> 源 IP:port`，**不在 UDP 上回复**。陌生人发来的包只会在表满/未登记时被静默丢弃或占用一条很快过期的记录，无法触发任何回包放大。直连检查包的应答规则见 §5.3（仅限已认证交换过凭证的 `TLD1` Probe）。

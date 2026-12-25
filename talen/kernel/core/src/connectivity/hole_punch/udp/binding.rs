@@ -63,6 +63,9 @@ const DIRECT_CHECK_MAX_CONCURRENT: usize = 32;
 /// How often a reflector refreshes its public IPv4 using configured
 /// public-IP probe URLs.
 const REFLECTOR_PUBLIC_IP_URL_REFRESH: std::time::Duration = std::time::Duration::from_secs(300);
+/// How often a reflector re-evaluates its local probe health so cooldown
+/// expiry clears the advertised degraded flag even with zero inbound probes.
+const REFLECTOR_HEALTH_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Minimum delay between self-endpoint discovery attempts when no reachable
 /// reflector endpoint is known yet.
 const REFLECT_PEER_DISCOVERY_RETRY_INTERVAL: std::time::Duration =
@@ -410,6 +413,20 @@ type CoreUdpHolePunchConnector<H, P> = UdpHolePunchConnector<
 type CoreUdpHolePunchEndpoint<H, P> =
     UdpHolePunchRpcEndpoint<CoreUdpHolePunchRuntime<H, P>, CoreUdpHolePunchTransportSink<H, P>>;
 
+/// Periodically refresh the reflector's health view and project its degraded
+/// flag into peer feature flags. Without this, once callers filter out a
+/// degraded reflector nobody calls `reflect_probe` anymore, so lazy cooldown
+/// expiry would never run and `inband_reflector_degraded` would stick forever.
+async fn run_reflector_health_sync<R>(runtime: Arc<R>, interval: std::time::Duration)
+where
+    R: UdpHolePunchRuntime,
+{
+    loop {
+        runtime.reflector_probe_health();
+        sleep(interval).await;
+    }
+}
+
 pub(crate) struct CoreUdpHolePunchService<H, P>
 where
     H: DirectConnectorHost,
@@ -424,6 +441,7 @@ where
     peer_source: Arc<P>,
     reflector_public_ip_fetcher: Option<Arc<dyn ReflectorPublicIpFetcher>>,
     reflector_url_probe_task: parking_lot::Mutex<Option<tokio_util::task::AbortOnDropHandle<()>>>,
+    reflector_health_task: parking_lot::Mutex<Option<tokio_util::task::AbortOnDropHandle<()>>>,
 }
 
 impl<H, P> CoreUdpHolePunchService<H, P>
@@ -487,6 +505,7 @@ where
             peer_source,
             reflector_public_ip_fetcher,
             reflector_url_probe_task: parking_lot::Mutex::new(None),
+            reflector_health_task: parking_lot::Mutex::new(None),
         }
     }
 
@@ -506,7 +525,20 @@ where
             self.client.run_as_client();
         }
         self.start_reflector_public_ip_probe_task();
+        self.start_reflector_health_sync_task();
         Ok(())
+    }
+
+    fn start_reflector_health_sync_task(&self) {
+        if !self.peer_source.p2p_policy().serves_reflector() {
+            return;
+        }
+        let runtime = self.server.runtime().clone();
+        let handle = tokio::spawn(run_reflector_health_sync(
+            runtime,
+            REFLECTOR_HEALTH_SYNC_INTERVAL,
+        ));
+        *self.reflector_health_task.lock() = Some(tokio_util::task::AbortOnDropHandle::new(handle));
     }
 
     fn start_reflector_public_ip_probe_task(&self) {
@@ -565,6 +597,7 @@ where
 
     pub(crate) async fn stop(&self) {
         self.reflector_url_probe_task.lock().take();
+        self.reflector_health_task.lock().take();
         self.client.stop().await;
         self.server.begin_stop();
         self.peer_source
@@ -1857,6 +1890,93 @@ mod tests {
         .await;
         assert_eq!(result, None);
         assert_eq!(attempts, vec![1, 2, 3, 4]);
+    }
+
+    struct HealthSyncMockRuntime {
+        health: Arc<ReflectorProbeHealthState>,
+        degraded_flag: std::sync::atomic::AtomicBool,
+        checks: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl UdpHolePunchRuntime for HealthSyncMockRuntime {
+        type Socket = MockSocket;
+
+        fn reflector_probe_health(&self) -> ReflectorHealthView {
+            let view = self.health.view(Instant::now());
+            self.degraded_flag.store(view.degraded, Ordering::SeqCst);
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            view
+        }
+
+        async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            unimplemented!("health sync only queries reflector_probe_health")
+        }
+
+        async fn resolve_udp_public_addr(
+            &self,
+            _socket: Arc<Self::Socket>,
+        ) -> anyhow::Result<UdpResolvedPublicAddr> {
+            unimplemented!("health sync only queries reflector_probe_health")
+        }
+
+        async fn create_listener(
+            &self,
+            _prefer_port_mapping: bool,
+        ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+            unimplemented!("health sync only queries reflector_probe_health")
+        }
+
+        async fn create_port_bound_listener(
+            &self,
+            _port: u16,
+        ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+            unimplemented!("health sync only queries reflector_probe_health")
+        }
+
+        async fn connect_with_socket(
+            &self,
+            _socket: Arc<Self::Socket>,
+            _remote: SocketAddr,
+        ) -> anyhow::Result<UdpPunchSocket> {
+            unimplemented!("health sync only queries reflector_probe_health")
+        }
+    }
+
+    #[tokio::test]
+    async fn reflector_health_sync_clears_degraded_flag_after_cooldown_without_rpcs() {
+        let health = Arc::new(ReflectorProbeHealthState::new());
+        for _ in 0..3 {
+            health.record_failure(Instant::now(), "udp_probe_no_observation");
+        }
+        assert!(health.view(Instant::now()).degraded);
+        health
+            .set_degraded_deadline_for_test(Instant::now() + std::time::Duration::from_millis(80));
+
+        let runtime = Arc::new(HealthSyncMockRuntime {
+            health,
+            degraded_flag: std::sync::atomic::AtomicBool::new(true),
+            checks: AtomicUsize::new(0),
+        });
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            run_reflector_health_sync(runtime.clone(), std::time::Duration::from_millis(10)),
+        ));
+
+        // While still inside cooldown, the projected flag remains degraded.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(runtime.degraded_flag.load(Ordering::SeqCst));
+
+        // Once cooldown elapses, the periodic sync alone (no inbound RPCs)
+        // clears the degraded flag so OSPF can re-advertise recovery.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while runtime.degraded_flag.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("degraded flag must auto-clear after cooldown");
+        assert!(runtime.checks.load(Ordering::SeqCst) >= 2);
+        drop(task);
     }
 
     #[test]

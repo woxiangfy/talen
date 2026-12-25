@@ -254,9 +254,15 @@ pub struct ReflectProbe {
 pub const MAX_LEARNED_REFLECT_ENDPOINT_IPV4S: usize = 4;
 
 /// Whether `ip` can be handed out / probed as a reflector endpoint: rejects
-/// unspecified, loopback, multicast and broadcast addresses.
+/// unspecified / `0.0.0.0/8`, loopback, link-local, multicast and broadcast
+/// addresses.
 pub fn usable_reflect_endpoint_ipv4(ip: Ipv4Addr) -> bool {
-    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast()
+    !ip.is_unspecified()
+        && ip.octets()[0] != 0
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
 }
 
 /// How long a learned reflector endpoint hint stays usable before it is
@@ -850,6 +856,20 @@ mod tests {
         assert!(!guard_dropped.load(Ordering::Relaxed));
         drop(tunnel);
         assert!(guard_dropped.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn usable_reflect_endpoint_ipv4_rejects_non_routable_sources() {
+        assert!(usable_reflect_endpoint_ipv4(Ipv4Addr::new(203, 0, 113, 10)));
+        assert!(usable_reflect_endpoint_ipv4(Ipv4Addr::new(192, 168, 1, 5)));
+        assert!(!usable_reflect_endpoint_ipv4(Ipv4Addr::new(0, 0, 0, 0)));
+        assert!(!usable_reflect_endpoint_ipv4(Ipv4Addr::new(0, 1, 2, 3)));
+        assert!(!usable_reflect_endpoint_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!usable_reflect_endpoint_ipv4(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(!usable_reflect_endpoint_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!usable_reflect_endpoint_ipv4(Ipv4Addr::new(
+            255, 255, 255, 255
+        )));
     }
 
     #[test]

@@ -525,8 +525,13 @@ where
                 controller,
                 ReportReflectProbeFailureRequest {
                     nonce: report.nonce.to_vec(),
-                    reason: report.reason,
-                    probed_targets: report.probed_targets.into_iter().map(Into::into).collect(),
+                    reason: super::reflector_health::truncate_reason(&report.reason),
+                    probed_targets: report
+                        .probed_targets
+                        .into_iter()
+                        .take(super::reflector_health::MAX_REPORTED_PROBE_TARGETS)
+                        .map(Into::into)
+                        .collect(),
                 },
             )
             .await
@@ -905,10 +910,11 @@ where
             owner,
             ReflectProbeFailureReport {
                 nonce,
-                reason: input.reason,
+                reason: super::reflector_health::truncate_reason(&input.reason),
                 probed_targets: input
                     .probed_targets
                     .into_iter()
+                    .take(super::reflector_health::MAX_REPORTED_PROBE_TARGETS)
                     .map(SocketAddr::from)
                     .collect(),
             },

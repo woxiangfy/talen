@@ -81,7 +81,7 @@ p2p: mode=direct udp_method=true tcp_method=false preconnect=false fallback=true
 - 没直连：两端 `mode` 是否都含 `direct`、同一手段是否都启用、网内是否有公网 `mode` 含 `reflector` 的节点且有可达的 `udp://` listener。
 - 反射点在 NAT / EIP 后自己不知道公网 IP 时，会从能直连到它的成员上报的拨通端点学习（`ReflectProbe` 请求携带端点提示，缓存 10 分钟过期，公网 IP 变更会自动收敛），也会主动向自己直连的 peer 查询对方观测到的本机连接源地址（`PeerEndpointObservationRpc`）；因此只需反射点与网内任意 peer 有一条直连隧道（包括反射点主动拨出连到公网服务器），纯中继访问反射点的成员也能拿到可达公网目标。也可配置 `reflector_public_ip_urls` 让反射点周期性请求 HTTP(S) 探测网址获取自身出口 IPv4 作为低优先级兜底。
 - 如果 `udp://` listener 直接监听的是具体公网 IPv4（如 `udp://203.0.113.5:41990`），反射点直接以该地址为准，不再向 peer 查询或使用任何缓存/URL 提示；调用方仍会发 UDP 探测包，因为那是测调用方自己的 NAT 映射。
-- 探测故障闭环：调用方登记成功但多轮内未收到 UDP 探测（超时）时，会向反射点上报 `ReportReflectProbeFailure`，并在本地记 warning、连续失败 3 次后熔断跳过该反射点 120s；反射点 60s 内累计 3 次失败上报后临时声明 `inband_reflector_degraded=true` / `ReflectProbeResponse.udp_probe_degraded=true` 且不再被其他节点选中，60s 后允许重试探，收到成功观测即恢复。RPC 本身不可达时无法回报，由调用方本地熔断兜底。日志关键字：调用方 `in-band reflector probe timed out` / `in-band reflector probe failed at RPC layer`，反射点 `caller reported UDP probe timeout`。
+- 探测故障闭环：调用方登记成功但多轮内未收到 UDP 探测（超时）时，会向反射点上报 `ReportReflectProbeFailure`，并在本地记 warning、连续失败 3 次后熔断跳过该反射点 120s；反射点只对匹配本调用方已注册、未观测 claim 的上报计 1 次失败（防伪造与重放），60s 内累计 3 次有效上报后临时声明 `inband_reflector_degraded=true` / `ReflectProbeResponse.udp_probe_degraded=true` 且不再被其他节点选中；反射点每 5s 本地刷新健康状态，60s 冷却到期即使无人再发 RPC 也会自动清除降级声明并允许重试探，收到成功观测也会立即恢复。RPC 本身不可达时无法回报，由调用方本地熔断兜底。日志关键字：调用方 `in-band reflector probe timed out` / `in-band reflector probe failed at RPC layer`，反射点 `caller reported UDP probe timeout`。
 - `mode` 含 `reflector` 但没有 `udp://` listener、`mode` 不含 `direct` 却写手段字段、两种手段都关、`fallback = false`/`preconnect = true` 与 `mode` 冲突等都会**启动失败**并给出修复提示。
 - 网内没有反射点不阻断启动，但运行期无法测得公网地址，直连会回落到中继。
 

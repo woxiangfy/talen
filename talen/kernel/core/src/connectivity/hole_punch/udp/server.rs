@@ -448,25 +448,38 @@ where
         report: ReflectProbeFailureReport,
     ) -> Result<super::ReflectorHealthView, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
-        // Only report against a reflector that actually serves the role.
-        if self.common.runtime.inband_reflect_registry().is_none() {
-            return Err(UdpHolePunchSignalError::RemoteRejected(
-                "in-band reflection disabled".into(),
-            ));
-        }
-        let view = self
+        let registry = self
             .common
             .runtime
-            .note_reflector_probe_failure(&report.reason);
+            .inband_reflect_registry()
+            .ok_or_else(|| {
+                UdpHolePunchSignalError::RemoteRejected("in-band reflection disabled".into())
+            })?;
+        // A failure report only counts once against a live claim registered by
+        // this caller that never observed any UDP probe. Forged/unknown nonces,
+        // other peers' claims, observed claims and replays are ignored.
+        if !registry.consume_unobserved_claim(&report.nonce, owner) {
+            tracing::debug!(
+                %owner,
+                "in-band reflector: ignoring failure report without a matching unobserved claim"
+            );
+            return Ok(self.common.runtime.reflector_probe_health());
+        }
+        let reason = super::reflector_health::truncate_reason(&report.reason);
+        let probed_targets = &report.probed_targets[..report
+            .probed_targets
+            .len()
+            .min(super::reflector_health::MAX_REPORTED_PROBE_TARGETS)];
+        let view = self.common.runtime.note_reflector_probe_failure(&reason);
         if view.warn_now {
             tracing::warn!(
                 %owner,
                 nonce = ?report.nonce,
-                reason = %report.reason,
-                targets = ?report.probed_targets,
+                %reason,
+                targets = ?probed_targets,
                 failures_in_window = view.failures_in_window,
                 degraded = view.degraded,
-                "in-band reflector: caller reported UDP probe timeout (probe registered but never observed);                  reflector UDP listener may be unreachable"
+                "in-band reflector: caller reported UDP probe timeout (probe registered but never observed); reflector UDP listener may be unreachable"
             );
         }
         Ok(view)
@@ -2159,23 +2172,33 @@ mod tests {
             UdpSymPunchLock::default(),
         );
         server.start().await;
-        let report = ReflectProbeFailureReport {
-            nonce: [5u8; 16],
-            reason: "udp_probe_no_observation".to_owned(),
-            probed_targets: vec![SocketAddr::from(([203, 0, 113, 1], 41990))],
-        };
 
-        for _ in 0..2 {
-            let view =
-                UdpHolePunchInbound::report_reflect_probe_failure(&server, 7, report.clone())
-                    .await
-                    .unwrap();
-            assert!(!view.degraded);
-        }
-        let view = UdpHolePunchInbound::report_reflect_probe_failure(&server, 7, report)
+        for byte in 1u8..=3 {
+            let nonce = [byte; 16];
+            UdpHolePunchInbound::reflect_probe(
+                &server,
+                7,
+                ReflectProbe {
+                    nonce,
+                    timeout_ms: 800,
+                    reflector_endpoint_ipv4s: Vec::new(),
+                },
+            )
             .await
             .unwrap();
-        assert!(view.degraded);
+            let view = UdpHolePunchInbound::report_reflect_probe_failure(
+                &server,
+                7,
+                ReflectProbeFailureReport {
+                    nonce,
+                    reason: "udp_probe_no_observation".to_owned(),
+                    probed_targets: vec![SocketAddr::from(([203, 0, 113, 1], 41990))],
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(view.degraded, byte == 3);
+        }
 
         // Subsequent probe requests declare degraded without exposing targets.
         let reply = UdpHolePunchInbound::reflect_probe(
@@ -2192,6 +2215,110 @@ mod tests {
         assert!(reply.udp_probe_degraded);
         assert!(reply.udp_listeners.is_empty());
         assert!(reply.interface_ipv4s.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failure_reports_require_matching_unobserved_claim_and_count_once() {
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let runtime = Arc::new(MockRuntime::with_reflect_health(
+            Vec::new(),
+            registry.clone(),
+        ));
+        let server = UdpHolePunchServer::new(
+            runtime,
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        server.start().await;
+
+        async fn register_claim(server: &UdpHolePunchServer<MockRuntime, MockSink>, byte: u8) {
+            UdpHolePunchInbound::reflect_probe(
+                server,
+                7,
+                ReflectProbe {
+                    nonce: [byte; 16],
+                    timeout_ms: 5_000,
+                    reflector_endpoint_ipv4s: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let make_report = |byte: u8, reason: &str| ReflectProbeFailureReport {
+            nonce: [byte; 16],
+            reason: reason.to_owned(),
+            probed_targets: vec![SocketAddr::from(([203, 0, 113, 1], 41990))],
+        };
+
+        // Unregistered / forged nonces never touch health counters.
+        let view = UdpHolePunchInbound::report_reflect_probe_failure(
+            &server,
+            7,
+            make_report(0x11, "forged_nonce"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.failures_in_window, 0);
+        assert!(!view.degraded);
+
+        // Another authenticated peer cannot report against owner 7's claim, and
+        // replaying one failure report never counts more than once.
+        register_claim(&server, 0x22).await;
+        let view = UdpHolePunchInbound::report_reflect_probe_failure(
+            &server,
+            8,
+            make_report(0x22, "foreign_owner"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.failures_in_window, 0);
+        for _ in 0..4 {
+            let view = UdpHolePunchInbound::report_reflect_probe_failure(
+                &server,
+                7,
+                make_report(0x22, "replayed_report"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(view.failures_in_window, 1);
+        }
+
+        // A claim whose UDP probe WAS observed cannot be reported as failed.
+        register_claim(&server, 0x33).await;
+        assert!(registry.record_probe(&[0x33; 16], "203.0.113.55:4444".parse().unwrap()));
+        let view = UdpHolePunchInbound::report_reflect_probe_failure(
+            &server,
+            7,
+            make_report(0x33, "observed_but_reported_failed"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.failures_in_window, 1);
+
+        // Two more distinct, genuinely unobserved claims reach the threshold.
+        register_claim(&server, 0x44).await;
+        register_claim(&server, 0x55).await;
+        let view = UdpHolePunchInbound::report_reflect_probe_failure(
+            &server,
+            7,
+            make_report(0x44, "udp_probe_no_observation"),
+        )
+        .await
+        .unwrap();
+        assert!(!view.degraded);
+        assert_eq!(view.failures_in_window, 2);
+        let view = UdpHolePunchInbound::report_reflect_probe_failure(
+            &server,
+            7,
+            make_report(0x55, "udp_probe_no_observation"),
+        )
+        .await
+        .unwrap();
+        assert!(view.degraded);
+        assert_eq!(view.failures_in_window, 3);
+        server.stop().await;
     }
 
     #[tokio::test]

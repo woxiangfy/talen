@@ -37,6 +37,8 @@ pub(crate) const BREAKER_COOLDOWN: Duration = Duration::from_secs(120);
 const BREAKER_MAX_ENTRIES: usize = 256;
 /// Maximum stored reason length (diagnostics only, kept bounded).
 const MAX_REASON_LEN: usize = 160;
+/// Upper bound on caller-supplied probed targets kept for failure-report logs.
+pub(crate) const MAX_REPORTED_PROBE_TARGETS: usize = 16;
 
 /// Snapshot of a reflector's health, returned after state transitions so the
 /// RPC layer can log with the reported peer id and build responses.
@@ -63,7 +65,7 @@ pub struct ReflectorProbeHealthState {
     inner: Mutex<ReflectorHealthInner>,
 }
 
-fn truncate_reason(reason: &str) -> String {
+pub(crate) fn truncate_reason(reason: &str) -> String {
     let trimmed = reason.trim();
     if trimmed.is_empty() {
         return "unknown".to_owned();
@@ -138,6 +140,13 @@ impl ReflectorProbeHealthState {
             state_changed,
             warn_now,
         }
+    }
+
+    /// Test hook: move the end of the current cooldown to a near-term instant
+    /// without sleeping for the full production duration.
+    #[cfg(test)]
+    pub(crate) fn set_degraded_deadline_for_test(&self, deadline: Instant) {
+        self.inner.lock().degraded_until = Some(deadline);
     }
 
     /// Record a successful UDP observation; clears failures/degradation.

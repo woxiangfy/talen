@@ -157,6 +157,34 @@ impl InbandReflectRegistry {
         (claim.owner == owner).then_some(claim.observed).flatten()
     }
 
+    /// Consume a live claim owned by `owner` that has NOT observed any UDP
+    /// probe. Returns `true` at most once per registration, and only when the
+    /// report genuinely belongs to an unobserved probe of that caller.
+    pub fn consume_unobserved_claim(&self, nonce: &InbandProbeNonce, owner: u32) -> bool {
+        self.consume_unobserved_claim_at(Instant::now(), nonce, owner)
+    }
+
+    pub fn consume_unobserved_claim_at(
+        &self,
+        now: Instant,
+        nonce: &InbandProbeNonce,
+        owner: u32,
+    ) -> bool {
+        let mut claims = self.claims.lock().unwrap();
+        let Some(claim) = claims.get(nonce) else {
+            return false;
+        };
+        if claim.expires_at <= now {
+            claims.remove(nonce);
+            return false;
+        }
+        if claim.owner != owner || claim.observed.is_some() {
+            return false;
+        }
+        claims.remove(nonce);
+        true
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.claims.lock().unwrap().len()
@@ -245,6 +273,30 @@ mod tests {
         assert_eq!(registry.len(), 0);
         // The nonce is free for another owner once expired.
         assert!(registry.register_at(after_min, nonce, 2, 0));
+    }
+
+    #[test]
+    fn unobserved_claim_consumption_is_owner_scoped_and_single_use() {
+        let now = Instant::now();
+        let registry = InbandReflectRegistry::new();
+        let nonce = [3u8; INBAND_PROBE_NONCE_LEN];
+        assert!(registry.register_at(now, nonce, 10, 500));
+
+        assert!(!registry.consume_unobserved_claim_at(now, &nonce, 11));
+        assert!(registry.consume_unobserved_claim_at(now, &nonce, 10));
+        assert!(!registry.consume_unobserved_claim_at(now, &nonce, 10));
+
+        // Observed claims keep their observation and never count as failure.
+        assert!(registry.register_at(now, nonce, 10, 500));
+        assert!(registry.record_probe_at(now, &nonce, addr(4000)));
+        assert!(!registry.consume_unobserved_claim_at(now, &nonce, 10));
+        assert_eq!(registry.lookup_at(now, &nonce, 10), Some(addr(4000)));
+
+        // Expired claims are rejected and reclaimed.
+        assert!(registry.register_at(now, nonce, 10, 500));
+        let expired_at = now + Duration::from_millis(500);
+        assert!(!registry.consume_unobserved_claim_at(expired_at, &nonce, 10));
+        assert_eq!(registry.len(), 0);
     }
 
     #[test]
