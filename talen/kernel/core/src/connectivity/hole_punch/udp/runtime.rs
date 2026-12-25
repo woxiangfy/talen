@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 
 use super::super::{HolePunchTunnelSink, port_mapping::UdpPortMappingLease};
+use super::direct::DirectCheckCoordinator;
 use super::reflector_health::ReflectorHealthView;
 
 use crate::{
@@ -568,6 +569,17 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
 
     fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool;
 
+    /// Whether `ip` is inside the local TUN network or local proxy CIDRs (or
+    /// is the TUN address itself). Default delegates to the exact TUN address.
+    fn is_virtual_network_ipv4(&self, ip: &Ipv4Addr) -> bool {
+        self.is_local_virtual_ip(&IpAddr::V4(*ip))
+    }
+
+    /// Whether a direct peer connection already exists in the peer map.
+    fn has_direct_peer_connection(&self, _peer_id: crate::config::PeerId) -> bool {
+        false
+    }
+
     async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool;
 
     /// Peers that can reflect in-band probes for this node (see
@@ -645,6 +657,23 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         _local: DirectAttemptId,
     ) -> anyhow::Result<Option<DirectCheckSetup>> {
         Ok(None)
+    }
+
+    /// Shared per-peer direct check coordinator so client attempts and RPC
+    /// responder tasks cancel sibling checks once a transport is admitted.
+    fn direct_check_coordinator(&self) -> Option<Arc<DirectCheckCoordinator>> {
+        None
+    }
+
+    /// Whether this node already holds a direct connection to `peer_id`.
+    fn has_direct_peer_connection(&self, _peer_id: crate::config::PeerId) -> bool {
+        false
+    }
+
+    /// Whether `ip` belongs to our own overlay/virtual network rather than a
+    /// physical interface (probing it would loop through the overlay).
+    fn is_virtual_network_ipv4(&self, _ip: &Ipv4Addr) -> bool {
+        false
     }
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>>;

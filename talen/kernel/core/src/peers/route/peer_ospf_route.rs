@@ -285,6 +285,13 @@ impl OspfRouteTable {
         self.ipv4_peer_id_map.get(ipv4_addr).map(|p| p.peer_id)
     }
 
+    /// Synchronous check for whether `ipv4` belongs to any peer's overlay
+    /// virtual IPv4 or a learned proxy CIDR (not a physical LAN address).
+    pub fn lookup_overlay_ipv4(&self, ipv4: &Ipv4Addr) -> Option<PeerId> {
+        self.get_peer_id_by_ipv4(ipv4)
+            .or_else(|| self.get_peer_id_for_proxy(&IpAddr::V4(*ipv4)))
+    }
+
     pub fn get_peer_id_by_ipv6(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
         self.ipv6_peer_id_map.get(ipv6_addr).map(|p| p.peer_id)
     }
@@ -3721,6 +3728,10 @@ impl Debug for PeerRoute {
 }
 
 impl PeerRoute {
+    pub(crate) fn lookup_overlay_ipv4(&self, ipv4: &Ipv4Addr) -> Option<PeerId> {
+        self.service_impl.route_table.lookup_overlay_ipv4(ipv4)
+    }
+
     pub(crate) async fn withdraw_self_conn_info(&self) -> bool {
         if self.service_impl.stopped.load(Ordering::Acquire) {
             return true;
@@ -5430,6 +5441,14 @@ mod tests {
         assert_eq!(
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
+        );
+        assert_eq!(
+            table.lookup_overlay_ipv4(&"10.10.1.1".parse().unwrap()),
+            Some(3)
+        );
+        assert_eq!(
+            table.lookup_overlay_ipv4(&"198.51.100.200".parse().unwrap()),
+            None
         );
     }
 }

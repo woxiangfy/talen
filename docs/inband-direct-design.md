@@ -163,6 +163,15 @@ message ExchangeDirectCandidatesResponse {
 - 检查凭证：每次 attempt 由发起方生成 `(attempt_id: u32, token: [u8; 16])`；请求/响应经已认证 RPC 互相交换，之后 UDP 探测/回包均携带 `TLD1` 固定 45 字节头（`magic | kind(1=Probe,2=Reply) | target attempt_id+token | source attempt_id+token`）。只有携带本端存活 attempt 凭证、且 `source` 等于已绑定对端凭证的包才会被响应；其余静默丢弃。
 
 - 列表长度上限（如 8 条）防止放大；优先顺序 `Host > Mapped > Reflected`，但检查阶段对全部候选并行打（数量小，串行反而慢）。
+- **候选地址准入与超时预算（2026-12-25 第二轮修复，v0.1.19）**：
+  - `Host` 只取本机物理接口 IPv4：排除 TUN 自身地址、TUN 子网、本机静态 proxy CIDR，以及全网已学习的 overlay 虚拟 IPv4 / 代理 CIDR 地址（`is_virtual_network_ipv4`），不再用 `public_ipv4 + local_port` 拼伪 `Host`（NAT 外部端口常不等于本地端口）。`Mapped`/`Reflected` 只接受全局单播公网地址。收对端候选时同样丢弃落在本机虚拟/overlay 网段里的 `Host` 候选，避免裸 UDP 探测经 TUN 绕回自身形成“隧道套隧道”的假直连（`tests/002` 中 `10.10.16.1:49237`）。
+  - 反射观测时间收敛：单个反射点观测（登记 RPC + 3 轮探测/轮询）总墙钟上限 **2s**（原理论最坏 ~6.2s）；Phase 2 `collect_inband_observations` 并行观测整体预算 **1.8s**，到期返回已完成的子集而非空等全部；UPnP 映射上限 **800ms** 且与反射观测并行执行，本地候选 `host_candidates` 亦并行收集。Phase 1 公网观测额外按本地端口缓存 **20s**（NAT 映射按本地 socket/端口隔离，绝不跨端口复用）。
+  - RPC 超时匹配：客户端 `ExchangeDirectCandidates` 超时从 `3000 ms` 调整为 **`5000 ms`**；服务端 handler 用 `DIRECT_PREPARE_RPC_BUDGET = 3s` 包裹 `prepare_direct_check`，超时回 `Timeout`（不触发对端黑名单，仅 `InvalidServiceKey` 会拉黑），保证响应远在客户端超时前返回。
+  - 直连检查协调（`DirectCheckCoordinator`，挂在 `UdpHolePunchRuntime` 上，client 与 server 共享）：
+    - 每个远端 `owner` 只保留一个 responder check：新 `ExchangeDirectCandidates` 到达会中止并替换旧 responder 任务；按 `attempt_id` 校验归属，旧任务收尾不会误删新登记；每个 owner 若已有直连 peer 连接则直接拒绝新 responder 准备（`peer already connected`）。
+    - 客户端 loop 与 `run_direct_client_attempt`、responder 任务都通过 `begin_check(peer_id)` 注册取消令牌：任一 check 在发起隧道握手准入前原子认领 `try_claim_admission()`（认领失败直接退出，不进入 `add_client_transport`/`add_server_transport`；握手失败 `release_admission()` 释放），认领成功即取消同 peer 其它在途 check；取消信号同时贯穿 `accept()`、`connect()`、admission 和主循环 `select!`，被取消的 check 不会再发起第二次握手或添加第二条隧道。
+    - `run_direct_attempt_with_guard` 内部用 RAII `FinishSocketOnDrop` 保证无论正常结束还是被取消/abort，都会调用 `socket.finish()` 释放 `DirectCheckRegistry` 登记。
+  - 日志收敛与可见性：打洞包批次日志改为循环外每请求 1 条 `info`（`sending hole punching packets`）；`PeerTaskManager` 对主动 `abort` 产生的 `JoinError::is_cancelled()` 记 `debug` 而非 `error`；`PunchFailureLog` 只在 `reason` 不变时按 60s 窗口折叠，`reason` 变化立即输出（reason 限长 160 字符防噪声绕过去重），成功后 `reset()`。
 - **检查行为**：
   - A/B 各自为每个本地候选 socket 绑定一次（复用 `UdpHolePunchRuntime::bind_udp` 的 `hole_punch_candidate` 语义），向对方每个候选周期发包（节奏与现有 punch 包一致：小批量、数百毫秒间隔），持续到 `attempt` 超时（建议沿用现有 5s 量级）。
   - **对称 NAT 的兜底**：收到携带本次 `attempt_id`/nonce 的探测包时，即使源地址不在对方候选列表里（典型是 symmetric NAT 给本次目的地临时分配的新映射），也直接回包；回包（Reply）的**源地址**即被验证地址，也就是 peer-reflexive 候选，双方各自以本地观察到的 Reply 源地址继续检查（无需额外控制面回传）。两个对称 NAT 往往仍打不通，超时后保留中继。
@@ -303,7 +312,7 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 
 | 项 | 契约 |
 |---|---|
-| `peer_rpc.UdpHolePunchRpc.ExchangeDirectCandidates` | method index **7**；客户端超时 `3000 ms`；请求/响应字段号见 §5.3（`attempt_id=1`, `token=2`, `candidates=3`）；`token` 必须 16 字节，否则 `RemoteRejected`；缺认证 `src_peer_id` 拒绝；无 runtime 能力时返回 `RemoteRejected("in-band direct unavailable")` |
+| `peer_rpc.UdpHolePunchRpc.ExchangeDirectCandidates` | method index **7**；客户端超时 `5000 ms`（服务端 prepare 预算 `3000 ms`）；请求/响应字段号见 §5.3（`attempt_id=1`, `token=2`, `candidates=3`）；`token` 必须 16 字节，否则 `RemoteRejected`；缺认证 `src_peer_id` 拒绝；无 runtime 能力时返回 `RemoteRejected("in-band direct unavailable")` |
 | `peer_rpc.DirectCandidate` | `kind=1`（`HOST=0 / MAPPED=1 / REFLECTED=2`）、`addr=2`、`priority=3`、`optional source_peer_id=4`；`priority = kind_rank*100 + index`（`HOST < MAPPED < REFLECTED`） |
 | 探测/回包线格式 | `TLD1` 固定 **45 字节**：`magic(4) | kind(1) | target attempt_id(4)+token(16) | source attempt_id(4)+token(16)`；`kind=1 Probe / 2 Reply`；长度、magic 或 kind 不符即不识别（`socket/udp/direct.rs`） |
 | 检查凭证 | `DirectAttemptId { attempt_id: u32, token: [u8; 16] }`；每 attempt 随机生成，仅在已认证 RPC 中交换 |

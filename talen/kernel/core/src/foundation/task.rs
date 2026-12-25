@@ -177,6 +177,15 @@ where
                                 "hole punching task failed"
                             );
                         }
+                        Err(e) if e.is_cancelled() => {
+                            // Expected path: we just called `task.abort()` above
+                            // (e.g. the peer connected and no longer needs a punch).
+                            tracing::debug!(
+                                target: "talen_core::peers::peer_task",
+                                ?e,
+                                "hole punching task cancelled"
+                            );
+                        }
                         Err(e) => {
                             tracing::error!(
                                 target: "talen_core::peers::peer_task",

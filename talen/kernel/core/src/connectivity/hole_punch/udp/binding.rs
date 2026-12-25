@@ -1,6 +1,7 @@
 //! Core-owned UDP hole-punch socket/session runtime.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{Arc, Weak},
     time::Instant,
@@ -44,7 +45,7 @@ use super::{
     ReflectorPublicIpFetcher, UdpHolePunchConnector, UdpHolePunchPeerSource, UdpHolePunchRuntime,
     UdpHolePunchSignalError, UdpHolePunchSignaling, UdpPunchAcceptor, UdpPunchListener,
     UdpPunchSocket, UdpResolvedPublicAddr, UdpSymPunchLock,
-    direct::{candidate_priority, sanitize_direct_candidates},
+    direct::{DirectCheckCoordinator, candidate_priority, sanitize_direct_candidates},
     rpc::{PeerRpcUdpHolePunchSignaling, UdpHolePunchRpcEndpoint, UdpHolePunchRpcSource},
     usable_reflect_endpoint_ipv4,
 };
@@ -62,6 +63,16 @@ const INBAND_REFLECT_PROBE_ROUNDS: usize = 3;
 const INBAND_REFLECT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
 /// Upper bound on probe targets derived from one reflector's reply.
 const INBAND_REFLECT_MAX_TARGETS: usize = 16;
+/// Overall wall-clock budget per reflector observation (register RPC + probe
+/// rounds/polls), so one slow reflector cannot stretch retries to 6+ seconds.
+const INBAND_REFLECT_OBSERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Overall budget for Phase 2 candidate observations inside `prepare_direct_check`.
+const INBAND_PHASE2_OBSERVE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1800);
+/// UPnP/NAT-PMP port mapping budget during Phase 2 candidate preparation.
+const DIRECT_UPNP_MAP_BUDGET: std::time::Duration = std::time::Duration::from_millis(800);
+/// Short-lived cache for Phase 1 public observations keyed by the local UDP
+/// port they were observed from (NAT mappings are per local socket/port).
+const INBAND_PUBLIC_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 /// Upper bound on concurrent candidate check sockets per node.
 const DIRECT_CHECK_MAX_CONCURRENT: usize = 32;
 /// How often a reflector refreshes its public IPv4 using configured
@@ -324,28 +335,11 @@ fn concrete_public_listener_ipv4(listeners: &[url::Url]) -> Option<Ipv4Addr> {
         .find(|ip| is_public_unicast_reflector_ipv4(*ip))
 }
 
-async fn host_candidates<H>(
-    host: &H,
-    context: &SocketContext,
-    local_port: u16,
-) -> Vec<DirectCandidate>
-where
-    H: DirectConnectorHost,
-{
-    let ip_list = host
-        .collect_ip_addrs(&context.clone().with_ip_version(IpVersion::V4))
-        .await;
-    let mut addrs: Vec<Ipv4Addr> = ip_list
-        .interface_ipv4s
-        .into_iter()
-        .map(Ipv4Addr::from)
-        .collect();
-    if let Some(public_ipv4) = ip_list.public_ipv4 {
-        let public_ipv4 = Ipv4Addr::from(public_ipv4);
-        if !public_ipv4.is_unspecified() {
-            addrs.push(public_ipv4);
-        }
-    }
+fn host_candidate_ipv4s(
+    interface_ipv4s: Vec<Ipv4Addr>,
+    is_virtual_ipv4: impl Fn(&Ipv4Addr) -> bool,
+) -> Vec<Ipv4Addr> {
+    let mut addrs: Vec<Ipv4Addr> = interface_ipv4s;
     addrs.sort_unstable();
     addrs.dedup();
     addrs
@@ -356,15 +350,46 @@ where
                 || ip.is_multicast()
                 || ip.is_broadcast()
                 || ip.is_link_local())
-        })
-        .enumerate()
-        .map(|(index, ip)| DirectCandidate {
-            kind: DirectCandidateKind::Host,
-            addr: SocketAddr::V4(SocketAddrV4::new(ip, local_port)),
-            priority: candidate_priority(DirectCandidateKind::Host, index as u32),
-            source_peer_id: None,
+                && !is_virtual_ipv4(ip)
         })
         .collect()
+}
+
+async fn host_candidates<H, P>(
+    host: &H,
+    context: &SocketContext,
+    local_port: u16,
+    peer_source: &P,
+) -> Vec<DirectCandidate>
+where
+    H: DirectConnectorHost,
+    P: UdpHolePunchPeerSource,
+{
+    let ip_list = host
+        .collect_ip_addrs(&context.clone().with_ip_version(IpVersion::V4))
+        .await;
+    // Only physical interface addresses qualify as Host candidates. Do NOT
+    // synthesize Host candidates from STUN's public_ipv4 + local_port (NAT
+    // external ports differ from local ports), and exclude the node's TUN /
+    // virtual subnet / proxy CIDR addresses so probes never loop through our
+    // own overlay tunnel.
+    host_candidate_ipv4s(
+        ip_list
+            .interface_ipv4s
+            .into_iter()
+            .map(Ipv4Addr::from)
+            .collect(),
+        |ip| peer_source.is_virtual_network_ipv4(ip),
+    )
+    .into_iter()
+    .enumerate()
+    .map(|(index, ip)| DirectCandidate {
+        kind: DirectCandidateKind::Host,
+        addr: SocketAddr::V4(SocketAddrV4::new(ip, local_port)),
+        priority: candidate_priority(DirectCandidateKind::Host, index as u32),
+        source_peer_id: None,
+    })
+    .collect()
 }
 
 async fn resolve_public_addr_with_policy<S>(
@@ -812,6 +837,37 @@ where
     last_inband_fallback_log: parking_lot::Mutex<Option<std::time::Instant>>,
     last_reflect_peer_discovery: parking_lot::Mutex<Option<std::time::Instant>>,
     direct_check_permits: Arc<Semaphore>,
+    direct_check_coordinator: Arc<DirectCheckCoordinator>,
+    inband_public_cache: parking_lot::Mutex<HashMap<u16, (std::time::Instant, SocketAddr)>>,
+}
+
+fn get_cached_public_observation(
+    cache: &parking_lot::Mutex<HashMap<u16, (std::time::Instant, SocketAddr)>>,
+    port: u16,
+    now: std::time::Instant,
+) -> Option<SocketAddr> {
+    if port == 0 {
+        return None;
+    }
+    let mut entries = cache.lock();
+    entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < INBAND_PUBLIC_CACHE_TTL);
+    entries.get(&port).map(|(_, addr)| *addr)
+}
+
+fn put_cached_public_observation(
+    cache: &parking_lot::Mutex<HashMap<u16, (std::time::Instant, SocketAddr)>>,
+    port: u16,
+    addr: SocketAddr,
+    now: std::time::Instant,
+) {
+    if port == 0 || addr.port() == 0 || !is_public_unicast_observed_addr(addr) {
+        return;
+    }
+    let mut entries = cache.lock();
+    if entries.len() > 32 {
+        entries.clear();
+    }
+    entries.insert(port, (now, addr));
 }
 
 impl<H, P> CoreUdpHolePunchRuntime<H, P>
@@ -849,6 +905,8 @@ where
             last_inband_fallback_log: parking_lot::Mutex::new(None),
             last_reflect_peer_discovery: parking_lot::Mutex::new(None),
             direct_check_permits: Arc::new(Semaphore::new(DIRECT_CHECK_MAX_CONCURRENT)),
+            direct_check_coordinator: Arc::new(DirectCheckCoordinator::new()),
+            inband_public_cache: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -965,7 +1023,31 @@ where
             ));
             return None;
         }
-        match reflect_observe_via(socket, signaling, peer_id).await {
+        let outcome = match tokio::time::timeout(
+            INBAND_REFLECT_OBSERVE_TIMEOUT,
+            reflect_observe_via(socket, signaling, peer_id),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let view = self
+                    .reflector_breaker
+                    .record_failure(peer_id, Instant::now());
+                *self.last_reflect_failure.lock() = Some(format!(
+                    "reflector peer {peer_id} observation exceeded {}ms deadline",
+                    INBAND_REFLECT_OBSERVE_TIMEOUT.as_millis()
+                ));
+                tracing::debug!(
+                    %peer_id,
+                    failures = view.failures,
+                    breaker_opened = view.opened,
+                    "in-band reflector observation exceeded time budget; trying next option"
+                );
+                return None;
+            }
+        };
+        match outcome {
             ReflectObserveOutcome::Observed(addr) => {
                 self.nonpublic_reflect_cooldown.clear(peer_id);
                 self.reflector_breaker.record_success(peer_id);
@@ -1101,11 +1183,20 @@ where
                 let observed = self.observe_via_reflector(socket, signaling, peer_id).await;
                 (peer_id, observed)
             });
-        futures::future::join_all(probes)
-            .await
-            .into_iter()
-            .filter_map(|(peer_id, observed)| observed.map(|addr| (peer_id, addr)))
-            .collect()
+        // Collect all probes that finish within the Phase 2 budget and keep
+        // the partial (already completed) results on deadline instead of
+        // blocking an RPC handler past its client timeout.
+        let mut pending: futures::stream::FuturesUnordered<_> = probes.into_iter().collect();
+        let mut observations = Vec::new();
+        let collect = async {
+            while let Some((peer_id, observed)) = futures::StreamExt::next(&mut pending).await {
+                if let Some(addr) = observed {
+                    observations.push((peer_id, addr));
+                }
+            }
+        };
+        let _ = tokio::time::timeout(INBAND_PHASE2_OBSERVE_BUDGET, collect).await;
+        observations
     }
 
     /// Ask an authenticated member to observe the public source address of
@@ -1126,11 +1217,28 @@ where
         if reflectors.is_empty() {
             return None;
         }
+        let local_port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
+        if let Some(cached) = get_cached_public_observation(
+            &self.inband_public_cache,
+            local_port,
+            std::time::Instant::now(),
+        ) {
+            tracing::debug!(%cached, local_port, "reusing cached in-band public mapping");
+            return Some(cached);
+        }
         let signaling = PeerRpcUdpHolePunchSignaling::new(self.peer_source.clone());
         let resolved = try_inband_reflectors(reflectors.clone(), |peer_id| {
             self.observe_via_reflector(socket, &signaling, peer_id)
         })
         .await;
+        if let Some(addr) = resolved {
+            put_cached_public_observation(
+                &self.inband_public_cache,
+                local_port,
+                addr,
+                std::time::Instant::now(),
+            );
+        }
         if resolved.is_none() {
             // Surface why no in-band public mapping is used at the default info
             // log level (rate-limited so recurring listener retries stay quiet).
@@ -1438,6 +1546,18 @@ where
         Ok(UdpPunchSocket::new(session, remote, layer))
     }
 
+    fn direct_check_coordinator(&self) -> Option<Arc<DirectCheckCoordinator>> {
+        Some(self.direct_check_coordinator.clone())
+    }
+
+    fn has_direct_peer_connection(&self, peer_id: PeerId) -> bool {
+        self.peer_source.has_direct_peer_connection(peer_id)
+    }
+
+    fn is_virtual_network_ipv4(&self, ip: &Ipv4Addr) -> bool {
+        self.peer_source.is_virtual_network_ipv4(ip)
+    }
+
     async fn prepare_direct_check(
         &self,
         local: DirectAttemptId,
@@ -1458,29 +1578,43 @@ where
         let local_port = socket.local_addr()?.port();
         let local_listener: url::Url = format!("udp://0.0.0.0:{local_port}").parse()?;
 
-        // Best-effort UPnP-IGD / NAT-PMP mapping so a Mapped candidate can be
-        // advertised alongside Host/Reflected ones.
-        let lease = match self.platform.clone() {
-            Some(platform) if self.peer_source.p2p_policy().udp_port_mapping_active() => {
-                match start_udp_port_mapping(platform, self.events.clone(), &local_listener).await {
-                    Ok(lease) => lease,
-                    Err(error) => {
-                        tracing::debug!(?error, "direct check udp port mapping failed");
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-
         let signaling = PeerRpcUdpHolePunchSignaling::new(self.peer_source.clone());
         let reflectors = self.peer_source.inband_reflect_candidates().await;
-        let observations = self
-            .collect_inband_observations(&socket, &signaling, reflectors)
-            .await;
-
-        let mut candidates =
-            host_candidates(self.host.as_ref(), &self.socket_context, local_port).await;
+        // Run best-effort UPnP mapping and reflector observations concurrently
+        // with explicit budgets so candidate preparation finishes in ~1.8s.
+        let map_future = async {
+            let platform = self.platform.clone()?;
+            if !self.peer_source.p2p_policy().udp_port_mapping_active() {
+                return None;
+            }
+            match tokio::time::timeout(
+                DIRECT_UPNP_MAP_BUDGET,
+                start_udp_port_mapping(platform, self.events.clone(), &local_listener),
+            )
+            .await
+            {
+                Ok(Ok(lease)) => lease,
+                Ok(Err(error)) => {
+                    tracing::debug!(?error, "direct check udp port mapping failed");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!("direct check udp port mapping timed out");
+                    None
+                }
+            }
+        };
+        let (lease, observations, host_candidates) = tokio::join!(
+            map_future,
+            self.collect_inband_observations(&socket, &signaling, reflectors),
+            host_candidates(
+                self.host.as_ref(),
+                &self.socket_context,
+                local_port,
+                self.peer_source.as_ref(),
+            ),
+        );
+        let mut candidates = host_candidates;
         let mapped_external_port = lease
             .as_ref()
             .and_then(|lease| lease.gateway_external_port());
@@ -1922,6 +2056,49 @@ mod tests {
         let targets = inband_probe_targets(&listeners, &interfaces);
         assert_eq!(targets.len(), INBAND_REFLECT_MAX_TARGETS);
         assert_eq!(targets[0], "203.0.113.10:41990".parse().unwrap());
+    }
+
+    #[test]
+    fn host_candidate_ipv4s_exclude_virtual_and_special_ips() {
+        let filtered = host_candidate_ipv4s(
+            vec![
+                Ipv4Addr::new(10, 10, 16, 1),  // TUN / proxy CIDR IP
+                Ipv4Addr::new(192, 168, 1, 5), // LAN physical interface
+                Ipv4Addr::new(192, 168, 1, 5), // duplicate
+                Ipv4Addr::new(10, 10, 16, 2),  // inside virtual subnet
+                Ipv4Addr::new(127, 0, 0, 1),   // loopback
+                Ipv4Addr::new(169, 254, 1, 1), // link-local
+                Ipv4Addr::new(0, 0, 0, 0),     // unspecified
+                Ipv4Addr::new(224, 0, 0, 1),   // multicast
+                Ipv4Addr::new(255, 255, 255, 255),
+            ],
+            |ip| *ip == Ipv4Addr::new(10, 10, 16, 1) || *ip == Ipv4Addr::new(10, 10, 16, 2),
+        );
+        assert_eq!(filtered, vec![Ipv4Addr::new(192, 168, 1, 5)]);
+    }
+
+    #[test]
+    fn inband_public_cache_is_scoped_per_local_port_ttl_and_public() {
+        let cache = parking_lot::Mutex::new(HashMap::new());
+        let t0 = std::time::Instant::now();
+        let public: SocketAddr = "117.144.66.20:13326".parse().unwrap();
+        put_cached_public_observation(&cache, 49237, public, t0);
+
+        assert_eq!(
+            get_cached_public_observation(&cache, 49237, t0),
+            Some(public)
+        );
+        // Another socket's local port must not reuse this socket's NAT port.
+        assert_eq!(get_cached_public_observation(&cache, 55681, t0), None);
+        // Non-public observations are never cached as public mappings.
+        put_cached_public_observation(&cache, 53001, "172.31.17.88:53001".parse().unwrap(), t0);
+        put_cached_public_observation(&cache, 53002, "100.64.0.5:12345".parse().unwrap(), t0);
+        assert_eq!(get_cached_public_observation(&cache, 53001, t0), None);
+        assert_eq!(get_cached_public_observation(&cache, 53002, t0), None);
+
+        // Expires after TTL.
+        let after = t0 + INBAND_PUBLIC_CACHE_TTL + std::time::Duration::from_millis(1);
+        assert_eq!(get_cached_public_observation(&cache, 49237, after), None);
     }
 
     #[tokio::test]

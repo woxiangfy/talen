@@ -1674,6 +1674,26 @@ impl PeerManagerCore {
         self.context.is_ip_local_virtual_ip(ip)
     }
 
+    pub(crate) fn is_virtual_network_ipv4(&self, ip: &Ipv4Addr) -> bool {
+        let ip_addr = IpAddr::V4(*ip);
+        if self.is_local_virtual_ip(&ip_addr)
+            || self.context.is_ip_in_same_network(&ip_addr)
+            || self
+                .context
+                .proxy_cidrs()
+                .iter()
+                .any(|cidr| cidr.contains(ip))
+        {
+            return true;
+        }
+        // Also treat other peers' overlay virtual IPv4s and learned proxy CIDR
+        // addresses as virtual: raw UDP to them would traverse our TUN/overlay.
+        self.route_algo_inst
+            .ospf_route()
+            .and_then(|route| route.lookup_overlay_ipv4(ip))
+            .is_some()
+    }
+
     pub fn get_foreign_network_client(&self) -> Arc<ForeignNetworkClient> {
         self.foreign_network_client.clone()
     }

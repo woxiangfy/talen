@@ -34,7 +34,9 @@ use super::{
     SendPunchPacketHardSym, SendPunchPacketHardSymResponse, UdpHolePunchInbound,
     UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpPunchListener,
     UdpSocketArray, UdpSymPunchLock, can_reuse_port_mapping_listener, can_reuse_public_listener,
-    direct::{run_direct_attempt, sanitize_direct_candidates},
+    direct::{
+        filter_virtual_host_candidates, run_direct_attempt_with_guard, sanitize_direct_candidates,
+    },
     select_reusable_port_mapping_listener_idx, select_reusable_public_listener_idx,
     should_create_public_listener, should_retry_public_listener_selection,
 };
@@ -49,6 +51,10 @@ const MAX_BOTH_EASY_SYM_SOCKET_COUNT: u32 = 64;
 // Selection precedes local socket/STUN preparation. Match the listener's
 // selection lifetime so abandoned preparations expire without per-RPC tasks.
 const PREPARED_CONE_PUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on preparing local candidates inside the `ExchangeDirectCandidates`
+/// RPC handler so the reply stays comfortably within the client's RPC timeout
+/// (`DIRECT_EXCHANGE_RPC_TIMEOUT_MS` = 5s).
+const DIRECT_PREPARE_RPC_BUDGET: Duration = Duration::from_secs(3);
 
 pub struct SelectedUdpPunchListener<S> {
     /// Kept for listener-selection side effects and tests; production callers
@@ -492,31 +498,85 @@ where
     ) -> Result<ExchangeDirectCandidatesResult, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
         self.require_inband_direct()?;
-        let remote_candidates = sanitize_direct_candidates(request.candidates);
+        let runtime = self.common.runtime.clone();
+        if runtime.has_direct_peer_connection(owner) {
+            tracing::debug!(
+                peer_id = owner,
+                "in-band direct: peer already has a direct connection; skipping responder check"
+            );
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "peer already connected".into(),
+            ));
+        }
+        let remote_candidates =
+            filter_virtual_host_candidates(sanitize_direct_candidates(request.candidates), |ip| {
+                runtime.is_virtual_network_ipv4(ip)
+            });
         let local = DirectAttemptId::random();
-        let Some(setup) = self
-            .common
-            .runtime
-            .prepare_direct_check(local)
-            .await
-            .map_err(Self::anyhow_to_signal_error)?
-        else {
+        let setup = tokio::time::timeout(
+            DIRECT_PREPARE_RPC_BUDGET,
+            runtime.prepare_direct_check(local),
+        )
+        .await
+        .map_err(|_| {
+            tracing::debug!(
+                peer_id = owner,
+                budget_ms = DIRECT_PREPARE_RPC_BUDGET.as_millis() as u64,
+                "in-band direct: preparing responder candidates exceeded RPC budget"
+            );
+            UdpHolePunchSignalError::Timeout
+        })?
+        .map_err(Self::anyhow_to_signal_error)?;
+        let Some(setup) = setup else {
             return Err(UdpHolePunchSignalError::RemoteRejected(
                 "in-band direct unavailable".into(),
             ));
         };
+        if remote_candidates.is_empty() {
+            setup.socket.finish();
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "no usable direct candidates".into(),
+            ));
+        }
+        // A superseded client attempt may have finished while we were preparing.
+        if runtime.has_direct_peer_connection(owner) {
+            setup.socket.finish();
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "peer already connected".into(),
+            ));
+        }
         let socket = setup.socket;
         let candidates = sanitize_direct_candidates(setup.candidates);
         let transport_sink = self.common.transport_sink.clone();
         let remote = request.local;
-        tokio::spawn(async move {
-            match run_direct_attempt(local, remote, socket, remote_candidates, transport_sink).await
-            {
+        let coordinator = runtime.direct_check_coordinator();
+        let task_coordinator = coordinator.clone();
+        let attempt_key = local.attempt_id;
+        let handle = tokio::spawn(async move {
+            let check_guard = task_coordinator
+                .as_ref()
+                .map(|coordinator| coordinator.begin_check(owner));
+            let result = run_direct_attempt_with_guard(
+                local,
+                remote,
+                socket,
+                remote_candidates,
+                transport_sink,
+                check_guard,
+            )
+            .await;
+            if let Some(coordinator) = &task_coordinator {
+                coordinator.finish_responder(owner, attempt_key);
+            }
+            match result {
                 Ok(true) => {
                     tracing::debug!(peer_id = owner, "in-band direct responder check succeeded");
                 }
                 Ok(false) => {
-                    tracing::debug!(peer_id = owner, "in-band direct responder check timed out");
+                    tracing::debug!(
+                        peer_id = owner,
+                        "in-band direct responder check ended without admission"
+                    );
                 }
                 Err(error) => {
                     tracing::debug!(
@@ -527,6 +587,9 @@ where
                 }
             }
         });
+        if let Some(coordinator) = coordinator {
+            coordinator.register_responder(owner, attempt_key, handle.abort_handle());
+        }
         Ok(ExchangeDirectCandidatesResult {
             remote: local,
             candidates,
@@ -993,9 +1056,12 @@ where
         }
     };
     let mut observed_addr = observer.source_addr();
+    tracing::info!(
+        ?request,
+        packet_batch_count,
+        "sending hole punching packets"
+    );
     for _ in 0..packet_batch_count {
-        tracing::info!(?request, "sending hole punching packet");
-
         send_batch(request.dest_addr).await;
         if let Some(addr) = observed_addr.filter(|addr| *addr != request.dest_addr) {
             send_batch(addr).await;
@@ -1225,11 +1291,13 @@ mod tests {
     };
 
     use async_trait::async_trait;
+    use tokio::sync::watch;
 
     use super::*;
     use crate::{
         connectivity::hole_punch::udp::{
-            LearnedReflectEndpointIpv4s, UdpPunchAcceptor, UdpPunchSocket, UdpResolvedPublicAddr,
+            DirectCandidate, DirectCandidateKind, DirectCheckSocket, LearnedReflectEndpointIpv4s,
+            UdpPunchAcceptor, UdpPunchSocket, UdpResolvedPublicAddr,
         },
         proto::common::StunInfo,
         socket::udp::{InbandReflectRegistry, UdpBindOptions, UdpSession, UdpSessionKind},
@@ -2424,5 +2492,274 @@ mod tests {
             Err(UdpHolePunchSignalError::RemoteRejected(message))
                 if message == "in-band direct unavailable"
         ));
+    }
+
+    struct IdleExchangeCheckSocket {
+        verified_rx: watch::Receiver<Option<SocketAddr>>,
+        _verified_tx: watch::Sender<Option<SocketAddr>>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Drop for IdleExchangeCheckSocket {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl DirectCheckSocket for IdleExchangeCheckSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("0.0.0.0:45678".parse().unwrap())
+        }
+
+        async fn send_raw(&self, data: &[u8], _target: SocketAddr) -> io::Result<usize> {
+            Ok(data.len())
+        }
+
+        async fn connect(&self, _remote: SocketAddr) -> anyhow::Result<UdpPunchSocket> {
+            std::future::pending().await
+        }
+
+        async fn accept(&self) -> anyhow::Result<UdpPunchSocket> {
+            std::future::pending().await
+        }
+
+        fn set_remote_attempt(&self, _remote: DirectAttemptId) {}
+
+        fn verified_addr(&self) -> watch::Receiver<Option<SocketAddr>> {
+            self.verified_rx.clone()
+        }
+
+        fn finish(&self) {}
+    }
+
+    struct DirectExchangeRuntime {
+        coordinator: Arc<super::super::direct::DirectCheckCoordinator>,
+        prepare_delay: Duration,
+        prepare_calls: AtomicUsize,
+        already_connected: AtomicBool,
+        virtual_ips: Vec<std::net::Ipv4Addr>,
+        socket_dropped: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl UdpHolePunchRuntime for DirectExchangeRuntime {
+        type Socket = MockSocket;
+
+        fn direct_check_coordinator(
+            &self,
+        ) -> Option<Arc<super::super::direct::DirectCheckCoordinator>> {
+            Some(self.coordinator.clone())
+        }
+
+        fn has_direct_peer_connection(&self, _peer_id: u32) -> bool {
+            self.already_connected.load(Ordering::SeqCst)
+        }
+
+        fn is_virtual_network_ipv4(&self, ip: &std::net::Ipv4Addr) -> bool {
+            self.virtual_ips.contains(ip)
+        }
+
+        async fn prepare_direct_check(
+            &self,
+            _local: DirectAttemptId,
+        ) -> anyhow::Result<Option<super::super::DirectCheckSetup>> {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.prepare_delay.is_zero() {
+                crate::foundation::time::sleep(self.prepare_delay).await;
+            }
+            let (verified_tx, verified_rx) = watch::channel(None);
+            let socket = Arc::new(IdleExchangeCheckSocket {
+                verified_rx,
+                _verified_tx: verified_tx,
+                dropped: self.socket_dropped.clone(),
+            });
+            Ok(Some(super::super::DirectCheckSetup {
+                socket,
+                candidates: vec![DirectCandidate {
+                    kind: DirectCandidateKind::Host,
+                    addr: "192.168.1.5:45678".parse().unwrap(),
+                    priority: 0,
+                    source_peer_id: None,
+                }],
+            }))
+        }
+
+        async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            unimplemented!("not used by exchange_direct_candidates")
+        }
+
+        async fn resolve_udp_public_addr(
+            &self,
+            _socket: Arc<Self::Socket>,
+        ) -> anyhow::Result<UdpResolvedPublicAddr> {
+            unimplemented!("not used by exchange_direct_candidates")
+        }
+
+        async fn create_listener(
+            &self,
+            _prefer_port_mapping: bool,
+        ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+            unimplemented!("not used by exchange_direct_candidates")
+        }
+
+        async fn create_port_bound_listener(
+            &self,
+            _port: u16,
+        ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+            unimplemented!("not used by exchange_direct_candidates")
+        }
+
+        async fn connect_with_socket(
+            &self,
+            _socket: Arc<Self::Socket>,
+            _remote: SocketAddr,
+        ) -> anyhow::Result<UdpPunchSocket> {
+            unimplemented!("not used by exchange_direct_candidates")
+        }
+    }
+
+    fn exchange_request(host_ip: &str) -> ExchangeDirectCandidates {
+        ExchangeDirectCandidates {
+            local: DirectAttemptId::random(),
+            candidates: vec![DirectCandidate {
+                kind: DirectCandidateKind::Host,
+                addr: format!("{host_ip}:12345").parse().unwrap(),
+                priority: 0,
+                source_peer_id: None,
+            }],
+        }
+    }
+
+    fn direct_exchange_server(
+        runtime: Arc<DirectExchangeRuntime>,
+    ) -> UdpHolePunchServer<DirectExchangeRuntime, MockSink> {
+        UdpHolePunchServer::new(
+            runtime,
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        )
+    }
+
+    fn exchange_runtime() -> Arc<DirectExchangeRuntime> {
+        Arc::new(DirectExchangeRuntime {
+            coordinator: Arc::new(super::super::direct::DirectCheckCoordinator::new()),
+            prepare_delay: Duration::ZERO,
+            prepare_calls: AtomicUsize::new(0),
+            already_connected: AtomicBool::new(false),
+            virtual_ips: vec![std::net::Ipv4Addr::new(10, 10, 16, 1)],
+            socket_dropped: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    #[tokio::test]
+    async fn exchange_direct_candidates_skips_already_connected_and_virtual_only_peers() {
+        let runtime = exchange_runtime();
+        runtime.already_connected.store(true, Ordering::SeqCst);
+        let server = direct_exchange_server(runtime.clone());
+        server.start().await;
+
+        let result = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            7,
+            exchange_request("192.168.1.5"),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(UdpHolePunchSignalError::RemoteRejected(message)) if message == "peer already connected"
+        ));
+        assert_eq!(runtime.prepare_calls.load(Ordering::SeqCst), 0);
+        server.stop().await;
+
+        let runtime = exchange_runtime();
+        let server = direct_exchange_server(runtime.clone());
+        server.start().await;
+        let result = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            7,
+            exchange_request("10.10.16.1"),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(UdpHolePunchSignalError::RemoteRejected(message)) if message == "no usable direct candidates"
+        ));
+        assert_eq!(runtime.prepare_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.socket_dropped.load(Ordering::SeqCst), 1);
+        server.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exchange_direct_candidates_bounds_slow_prepare_within_rpc_budget() {
+        let mut runtime = exchange_runtime();
+        Arc::get_mut(&mut runtime).unwrap().prepare_delay = Duration::from_secs(20);
+        let server = direct_exchange_server(runtime.clone());
+        server.start().await;
+
+        let started = tokio::time::Instant::now();
+        let result = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            7,
+            exchange_request("192.168.1.5"),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), UdpHolePunchSignalError::Timeout);
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(DIRECT_PREPARE_RPC_BUDGET.as_millis() as u64)
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exchange_direct_candidates_replaces_previous_responder_for_same_peer() {
+        let runtime = exchange_runtime();
+        let server = direct_exchange_server(runtime.clone());
+        server.start().await;
+
+        let first = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            7,
+            exchange_request("192.168.1.5"),
+        )
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runtime.socket_dropped.load(Ordering::SeqCst), 0);
+
+        // Second exchange for the same peer supersedes the first responder task.
+        let second = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            7,
+            exchange_request("192.168.1.5"),
+        )
+        .await
+        .unwrap();
+        assert_ne!(first.remote.attempt_id, second.remote.attempt_id);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while runtime.socket_dropped.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first responder socket released after replacement");
+
+        // A third responder for a different peer does not abort peer 7's latest.
+        let _other = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            8,
+            exchange_request("192.168.1.6"),
+        )
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runtime.socket_dropped.load(Ordering::SeqCst), 1);
+        server.stop().await;
     }
 }

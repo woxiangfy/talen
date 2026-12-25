@@ -44,7 +44,7 @@ const CONE_RPC_TIMEOUT_MS: i32 = 4000;
 const SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
 const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 2000;
 const REFLECT_RPC_TIMEOUT_MS: i32 = 1500;
-const DIRECT_EXCHANGE_RPC_TIMEOUT_MS: i32 = 3000;
+const DIRECT_EXCHANGE_RPC_TIMEOUT_MS: i32 = 5000;
 
 const RATE_LIMIT_BUCKET_CAPACITY: f64 = 32.0;
 const RATE_LIMIT_REFILL_PER_SECOND: f64 = 8.0;
@@ -1372,7 +1372,7 @@ mod tests {
             direct_controller().timeout_ms,
             DIRECT_EXCHANGE_RPC_TIMEOUT_MS
         );
-        assert_eq!(direct_controller().timeout_ms, 3000);
+        assert_eq!(direct_controller().timeout_ms, 5000);
         assert_eq!(
             invalid_direct_token_error(),
             UdpHolePunchSignalError::RemoteRejected(

@@ -35,11 +35,21 @@ use super::{
 /// emitted line (and still visible in debug logs), avoiding log storms.
 const PUNCH_FAILURE_LOG_INTERVAL: StdDuration = StdDuration::from_secs(60);
 
+const PUNCH_FAILURE_REASON_MAX_CHARS: usize = 160;
+
+fn normalize_failure_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .take(PUNCH_FAILURE_REASON_MAX_CHARS)
+        .collect()
+}
+
 #[derive(Default)]
 struct PunchFailureLog {
     failures: u32,
     suppressed: u32,
     last_log: Option<StdInstant>,
+    last_reason: Option<String>,
 }
 
 struct PunchFailureLogView {
@@ -49,23 +59,33 @@ struct PunchFailureLogView {
 
 impl PunchFailureLog {
     /// Record one failure. Returns `Some` when a summary line should be emitted
-    /// (immediately on the first failure, then at most once per interval), and
-    /// `None` for failures folded into the next summary.
-    fn record(&mut self, now: StdInstant) -> Option<PunchFailureLogView> {
+    /// (immediately on the first failure, immediately when `reason` changes so
+    /// a new failure mode is never hidden by an older one, then at most once
+    /// per interval for the same reason).
+    fn record(&mut self, now: StdInstant, reason: &str) -> Option<PunchFailureLogView> {
+        let reason = normalize_failure_reason(reason);
         self.failures = self.failures.saturating_add(1);
+        let reason_changed = self.last_reason.as_deref() != Some(reason.as_str());
         let due = match self.last_log {
             None => true,
             Some(last) => now.saturating_duration_since(last) >= PUNCH_FAILURE_LOG_INTERVAL,
         };
-        if !due {
+        if !reason_changed && !due {
             self.suppressed = self.suppressed.saturating_add(1);
             return None;
         }
+        let suppressed = if reason_changed {
+            self.suppressed = 0;
+            0
+        } else {
+            std::mem::take(&mut self.suppressed)
+        };
         let view = PunchFailureLogView {
             failures: self.failures,
-            suppressed: std::mem::take(&mut self.suppressed),
+            suppressed,
         };
         self.last_log = Some(now);
+        self.last_reason = Some(reason);
         Some(view)
     }
 
@@ -256,13 +276,14 @@ where
                     op(true);
                     false
                 } else {
+                    log_state.reset();
                     tracing::info!(%dst_peer_id, "hole punching transport admitted; awaiting liveness measurement");
                     true
                 }
             }
             Ok(None) => {
                 op(false);
-                if let Some(view) = log_state.record(StdInstant::now()) {
+                if let Some(view) = log_state.record(StdInstant::now(), "no punched socket") {
                     tracing::warn!(
                         %dst_peer_id,
                         failures = view.failures,
@@ -283,19 +304,20 @@ where
                 // Advance backoff on errors too: persistent signaling or public
                 // address resolution errors must not hammer at the 1s floor.
                 op(false);
-                if let Some(view) = log_state.record(StdInstant::now()) {
+                let reason = format!("{err:#}");
+                if let Some(view) = log_state.record(StdInstant::now(), &reason) {
                     tracing::warn!(
                         %dst_peer_id,
                         failures = view.failures,
                         suppressed = view.suppressed,
                         next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
-                        error = %format!("{err:#}"),
+                        error = %reason,
                         "hole punching failed"
                     );
                 } else {
                     tracing::debug!(
                         %dst_peer_id,
-                        error = %format!("{err:#}"),
+                        error = %reason,
                         next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
                         "hole punching failed"
                     );
@@ -318,6 +340,13 @@ where
         loop {
             backoff.sleep_for_next_backoff().await;
             if self.should_skip_blacklisted(dst_peer_id) {
+                break;
+            }
+            if self.runtime.has_direct_peer_connection(dst_peer_id) {
+                tracing::debug!(
+                    dst_peer_id,
+                    "peer already has a direct connection; stopping in-band direct checks"
+                );
                 break;
             }
             attempts = attempts.saturating_add(1);
@@ -355,7 +384,7 @@ where
             };
             // Keep per-attempt detail in debug logs, but surface a bounded
             // summary at info level so a multi-minute failure is not silent.
-            if let Some(view) = log_state.record(StdInstant::now()) {
+            if let Some(view) = log_state.record(StdInstant::now(), &failure_reason) {
                 tracing::info!(
                     ?dst_peer_id,
                     attempts = view.failures,
@@ -690,28 +719,78 @@ mod tests {
     fn failure_log_throttles_bursts_and_reports_suppressed_counts() {
         let mut log = PunchFailureLog::default();
         let t0 = std::time::Instant::now();
-        let first = log.record(t0).expect("first failure logs immediately");
+        let first = log
+            .record(t0, "signaling: timeout")
+            .expect("first failure logs");
         assert_eq!((first.failures, first.suppressed), (1, 0));
 
         for i in 1..=10 {
             assert!(
-                log.record(t0 + std::time::Duration::from_secs(i)).is_none(),
-                "burst within the window is suppressed"
+                log.record(t0 + std::time::Duration::from_secs(i), "signaling: timeout")
+                    .is_none(),
+                "burst of identical reason within the window is suppressed"
             );
         }
         let later = t0 + PUNCH_FAILURE_LOG_INTERVAL + std::time::Duration::from_secs(1);
-        let summary = log.record(later).expect("after window a summary logs");
+        let summary = log
+            .record(later, "signaling: timeout")
+            .expect("window summary");
         assert_eq!((summary.failures, summary.suppressed), (12, 10));
 
         assert!(
-            log.record(later + std::time::Duration::from_secs(1))
-                .is_none()
+            log.record(
+                later + std::time::Duration::from_secs(1),
+                "signaling: timeout"
+            )
+            .is_none()
         );
         log.reset();
         assert!(
-            log.record(later + std::time::Duration::from_secs(2))
+            log.record(
+                later + std::time::Duration::from_secs(2),
+                "signaling: timeout"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn failure_log_emits_immediately_when_reason_changes() {
+        let mut log = PunchFailureLog::default();
+        let t0 = std::time::Instant::now();
+        assert!(log.record(t0, "signaling: timeout").is_some());
+        assert!(
+            log.record(t0 + std::time::Duration::from_secs(2), "signaling: timeout")
+                .is_none()
+        );
+        assert!(
+            log.record(t0 + std::time::Duration::from_secs(4), "signaling: timeout")
+                .is_none()
+        );
+
+        // A different failure reason inside the 60s window must not be hidden.
+        let changed = log
+            .record(
+                t0 + std::time::Duration::from_secs(6),
+                "candidate check timed out",
+            )
+            .expect("reason change emits immediately");
+        assert_eq!((changed.failures, changed.suppressed), (4, 0));
+
+        // Switching back to an earlier reason also emits (reason changed again).
+        assert!(
+            log.record(t0 + std::time::Duration::from_secs(8), "signaling: timeout")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn failure_log_normalizes_long_reasons_so_noise_does_not_defeat_dedup() {
+        let mut log = PunchFailureLog::default();
+        let t0 = std::time::Instant::now();
+        let base = format!("err {}", "x".repeat(300));
+        assert!(log.record(t0, &base).is_some());
+        assert!(log.record(t0, &base).is_none());
     }
 
     #[test]

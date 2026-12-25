@@ -84,6 +84,14 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
         PeerManagerCore::is_local_virtual_ip(self, ip)
     }
 
+    fn is_virtual_network_ipv4(&self, ip: &Ipv4Addr) -> bool {
+        PeerManagerCore::is_virtual_network_ipv4(self, ip)
+    }
+
+    fn has_direct_peer_connection(&self, peer_id: PeerId) -> bool {
+        self.get_peer_map().has_peer(peer_id)
+    }
+
     async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool {
         PeerManagerCore::is_easytier_managed_ipv6(self, ip).await
     }
