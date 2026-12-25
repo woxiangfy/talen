@@ -729,7 +729,7 @@ where
             );
 
             if should_create {
-                tracing::warn!(
+                tracing::debug!(
                     max_listeners = MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
                     "creating udp hole punching listener"
                 );
@@ -841,7 +841,7 @@ where
 
         tasks.spawn(async move {
             while let Ok(socket) = acceptor.accept().await {
-                tracing::warn!(?socket, "udp hole punching listener got peer connection");
+                tracing::info!(?socket, "udp hole punching listener got peer connection");
                 let (connected, requested_url) = socket.into_connected();
                 let transport_sink = transport_sink.clone();
                 let mut connection_tasks = accept_connection_tasks.lock().await;
@@ -874,7 +874,7 @@ where
             }
         });
 
-        tracing::warn!(?mapped_addr, "udp hole punching listener started");
+        tracing::info!(?mapped_addr, "udp hole punching listener started");
 
         Self {
             socket,

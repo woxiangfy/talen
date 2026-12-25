@@ -11,7 +11,7 @@ mod server;
 mod socket_array;
 mod task;
 
-pub(crate) use binding::CoreUdpHolePunchService;
+pub(crate) use binding::{CoreUdpHolePunchService, is_public_unicast_observed_addr};
 pub(crate) use client::{
     UdpBothEasySymPunchClient, UdpHolePunchClientError, UdpHolePunchClientResult,
     UdpSymToConePunchClient, punch_cone_to_cone,
@@ -25,7 +25,8 @@ pub(crate) use punch_listener::{
     should_retry_public_listener_selection,
 };
 pub(crate) use reflector_health::{
-    ReflectorHealthView, ReflectorProbeBreaker, ReflectorProbeHealthState,
+    NONPUBLIC_REFLECT_COOLDOWN, NonPublicReflectCooldown, ReflectorHealthView,
+    ReflectorProbeBreaker, ReflectorProbeHealthState,
 };
 pub(crate) use rpc::UdpHolePunchRpcSource;
 pub(crate) use runtime::{

@@ -591,11 +591,10 @@ where
     }
 
     fn report_observed_public_addr(&self, addr: SocketAddr) {
-        let ip = addr.ip();
-        if ip.is_unspecified() || ip.is_loopback() {
+        if !crate::connectivity::hole_punch::udp::is_public_unicast_observed_addr(addr) {
             return;
         }
-        *self.inband_public_ip.write().unwrap() = Some(ip);
+        *self.inband_public_ip.write().unwrap() = Some(addr.ip());
     }
 }
 
@@ -885,6 +884,8 @@ mod tests {
         assert_eq!(info.udp_nat_type, NatType::Unknown as i32);
 
         collector.report_observed_public_addr("127.0.0.1:1".parse().unwrap());
+        collector.report_observed_public_addr("172.31.17.88:41000".parse().unwrap());
+        collector.report_observed_public_addr("100.64.1.2:41000".parse().unwrap());
         assert_eq!(
             collector.get_stun_info().public_ip,
             vec!["203.0.113.7".to_owned()]

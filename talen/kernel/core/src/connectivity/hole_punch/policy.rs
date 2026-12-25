@@ -24,6 +24,13 @@ impl BackOff {
         self.current_idx = self.current_idx.saturating_sub(1);
     }
 
+    /// Delay (ms) that the next `sleep_for_next_backoff()` call will sleep
+    /// without advancing the state. Useful for failure logs that report when
+    /// the next retry actually happens.
+    pub fn peek_next_backoff(&self) -> u64 {
+        self.backoffs_ms[self.current_idx]
+    }
+
     pub async fn sleep_for_next_backoff(&mut self) {
         let backoff = self.next_backoff();
         if backoff > 0 {
@@ -197,5 +204,20 @@ mod tests {
             ..Default::default()
         };
         assert!(should_try_tcp_direct(Some(&tcp_peer), false));
+    }
+
+    #[test]
+    fn backoff_peek_reports_next_sleep_without_advancing() {
+        let mut backoff = BackOff::new(vec![1000, 2000, 4000]);
+        assert_eq!(backoff.peek_next_backoff(), 1000);
+        assert_eq!(backoff.next_backoff(), 1000);
+        assert_eq!(backoff.peek_next_backoff(), 2000);
+        assert_eq!(backoff.next_backoff(), 2000);
+        backoff.rollback();
+        assert_eq!(backoff.peek_next_backoff(), 2000);
+        assert_eq!(backoff.next_backoff(), 2000);
+        assert_eq!(backoff.next_backoff(), 4000);
+        assert_eq!(backoff.next_backoff(), 4000);
+        assert_eq!(backoff.peek_next_backoff(), 4000);
     }
 }

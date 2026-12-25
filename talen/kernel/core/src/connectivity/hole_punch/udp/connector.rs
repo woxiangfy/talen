@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration as StdDuration, Instant as StdInstant},
 };
 
 use anyhow::Error;
@@ -26,6 +29,50 @@ use super::{
     UdpNatType, UdpPunchSocket, UdpPunchTaskInfo, UdpSymToConePunchClient, collect_udp_punch_tasks,
     direct::run_direct_client_attempt, punch_cone_to_cone, should_blacklist_signal_error,
 };
+
+/// Minimum interval between repeated WARN/INFO failure lines for one peer's
+/// hole-punch task. Failures in between are counted and reported on the next
+/// emitted line (and still visible in debug logs), avoiding log storms.
+const PUNCH_FAILURE_LOG_INTERVAL: StdDuration = StdDuration::from_secs(60);
+
+#[derive(Default)]
+struct PunchFailureLog {
+    failures: u32,
+    suppressed: u32,
+    last_log: Option<StdInstant>,
+}
+
+struct PunchFailureLogView {
+    failures: u32,
+    suppressed: u32,
+}
+
+impl PunchFailureLog {
+    /// Record one failure. Returns `Some` when a summary line should be emitted
+    /// (immediately on the first failure, then at most once per interval), and
+    /// `None` for failures folded into the next summary.
+    fn record(&mut self, now: StdInstant) -> Option<PunchFailureLogView> {
+        self.failures = self.failures.saturating_add(1);
+        let due = match self.last_log {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= PUNCH_FAILURE_LOG_INTERVAL,
+        };
+        if !due {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        let view = PunchFailureLogView {
+            failures: self.failures,
+            suppressed: std::mem::take(&mut self.suppressed),
+        };
+        self.last_log = Some(now);
+        Some(view)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct UdpSymPunchLock {
@@ -174,16 +221,18 @@ where
         }
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, ret, backoff, round, log_state), fields(dst_peer_id))]
     async fn handle_punch_result(
         &self,
+        dst_peer_id: PeerId,
         ret: Result<Option<UdpPunchSocket>, Error>,
-        backoff: Option<&mut BackOff>,
+        mut backoff: Option<&mut BackOff>,
         round: Option<&mut u32>,
+        log_state: &mut PunchFailureLog,
     ) -> bool {
         let op = |rollback: bool| {
             if rollback {
-                if let Some(backoff) = backoff {
+                if let Some(backoff) = backoff.as_mut() {
                     backoff.rollback();
                 }
                 if let Some(round) = round {
@@ -196,30 +245,61 @@ where
 
         match ret {
             Ok(Some(socket)) => {
+                log_state.reset();
                 let (connected, requested_url) = socket.into_connected();
                 if let Err(err) = self
                     .transport_sink
                     .add_client_transport(connected, requested_url)
                     .await
                 {
-                    tracing::warn!(?err, "upgrade or add UDP hole-punch transport failed");
+                    tracing::warn!(%dst_peer_id, ?err, "upgrade or add UDP hole-punch transport failed");
                     op(true);
                     false
                 } else {
-                    tracing::debug!(
-                        "hole punching transport admitted; awaiting liveness measurement"
-                    );
+                    tracing::info!(%dst_peer_id, "hole punching transport admitted; awaiting liveness measurement");
                     true
                 }
             }
             Ok(None) => {
-                tracing::warn!("hole punching failed, no punched socket");
                 op(false);
+                if let Some(view) = log_state.record(StdInstant::now()) {
+                    tracing::warn!(
+                        %dst_peer_id,
+                        failures = view.failures,
+                        suppressed = view.suppressed,
+                        next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
+                        "hole punching failed, no punched socket"
+                    );
+                } else {
+                    tracing::debug!(
+                        %dst_peer_id,
+                        next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
+                        "hole punching failed, no punched socket"
+                    );
+                }
                 false
             }
             Err(err) => {
-                tracing::warn!(?err, "hole punching failed");
-                op(true);
+                // Advance backoff on errors too: persistent signaling or public
+                // address resolution errors must not hammer at the 1s floor.
+                op(false);
+                if let Some(view) = log_state.record(StdInstant::now()) {
+                    tracing::warn!(
+                        %dst_peer_id,
+                        failures = view.failures,
+                        suppressed = view.suppressed,
+                        next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
+                        error = %format!("{err:#}"),
+                        "hole punching failed"
+                    );
+                } else {
+                    tracing::debug!(
+                        %dst_peer_id,
+                        error = %format!("{err:#}"),
+                        next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
+                        "hole punching failed"
+                    );
+                }
                 false
             }
         }
@@ -232,12 +312,16 @@ where
     async fn direct_attempt(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let dst_peer_id = task_info.dst_peer_id;
         let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
+        let started_at = StdInstant::now();
+        let mut attempts: u32 = 0;
+        let mut log_state = PunchFailureLog::default();
         loop {
             backoff.sleep_for_next_backoff().await;
             if self.should_skip_blacklisted(dst_peer_id) {
                 break;
             }
-            match run_direct_client_attempt(
+            attempts = attempts.saturating_add(1);
+            let failure_reason = match run_direct_client_attempt(
                 self.runtime.clone(),
                 self.signaling.clone(),
                 self.transport_sink.clone(),
@@ -246,25 +330,48 @@ where
             .await
             {
                 Ok(true) => {
-                    tracing::info!(?dst_peer_id, "in-band direct check admitted a transport");
+                    tracing::info!(
+                        ?dst_peer_id,
+                        attempts,
+                        elapsed_ms = started_at.elapsed().as_millis() as u64,
+                        "in-band direct check admitted a transport"
+                    );
                     break;
                 }
-                Ok(false) => {
-                    tracing::debug!(
-                        ?dst_peer_id,
-                        "in-band direct check did not connect; retrying after backoff"
-                    );
-                }
+                Ok(false) => "candidate check timed out or no verified address".to_owned(),
                 Err(UdpHolePunchClientError::Signaling(err)) => {
                     if should_blacklist_signal_error(&err) {
                         self.blacklist.insert(dst_peer_id);
+                        tracing::warn!(
+                            ?dst_peer_id,
+                            ?err,
+                            "in-band direct signaling rejected; blacklisting peer"
+                        );
                         break;
                     }
-                    tracing::debug!(?err, ?dst_peer_id, "in-band direct signaling failed");
+                    format!("signaling: {err}")
                 }
-                Err(err) => {
-                    tracing::debug!(?err, ?dst_peer_id, "in-band direct check failed");
-                }
+                Err(UdpHolePunchClientError::Other(err)) => format!("{err:#}"),
+            };
+            // Keep per-attempt detail in debug logs, but surface a bounded
+            // summary at info level so a multi-minute failure is not silent.
+            if let Some(view) = log_state.record(StdInstant::now()) {
+                tracing::info!(
+                    ?dst_peer_id,
+                    attempts = view.failures,
+                    suppressed = view.suppressed,
+                    next_backoff_ms = backoff.peek_next_backoff(),
+                    reason = %failure_reason,
+                    "in-band direct attempt failed to connect; retrying after backoff"
+                );
+            } else {
+                tracing::debug!(
+                    ?dst_peer_id,
+                    attempts,
+                    next_backoff_ms = backoff.peek_next_backoff(),
+                    reason = %failure_reason,
+                    "in-band direct check did not connect; retrying after backoff"
+                );
             }
         }
         Ok(())
@@ -273,6 +380,7 @@ where
     #[tracing::instrument(skip(self))]
     async fn cone_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
+        let mut log_state = PunchFailureLog::default();
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -290,7 +398,13 @@ where
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if self
-                .handle_punch_result(ret, Some(&mut backoff), None)
+                .handle_punch_result(
+                    task_info.dst_peer_id,
+                    ret,
+                    Some(&mut backoff),
+                    None,
+                    &mut log_state,
+                )
                 .await
             {
                 break;
@@ -306,6 +420,7 @@ where
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
         let mut round = 0;
         let mut port_idx = rand::random::<u32>() as usize;
+        let mut log_state = PunchFailureLog::default();
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -322,7 +437,10 @@ where
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
+                if self
+                    .handle_punch_result(task_info.dst_peer_id, ret, None, None, &mut log_state)
+                    .await
+                {
                     break;
                 }
                 if self.should_skip_blacklisted(task_info.dst_peer_id) {
@@ -344,7 +462,13 @@ where
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if self
-                .handle_punch_result(ret, Some(&mut backoff), Some(&mut round))
+                .handle_punch_result(
+                    task_info.dst_peer_id,
+                    ret,
+                    Some(&mut backoff),
+                    Some(&mut round),
+                    &mut log_state,
+                )
                 .await
             {
                 break;
@@ -358,6 +482,7 @@ where
     async fn both_easy_sym(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff =
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
+        let mut log_state = PunchFailureLog::default();
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -374,7 +499,10 @@ where
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
+                if self
+                    .handle_punch_result(task_info.dst_peer_id, ret, None, None, &mut log_state)
+                    .await
+                {
                     break;
                 }
                 if self.should_skip_blacklisted(task_info.dst_peer_id) {
@@ -399,7 +527,13 @@ where
             if is_busy {
                 backoff.rollback();
             } else if self
-                .handle_punch_result(ret, Some(&mut backoff), None)
+                .handle_punch_result(
+                    task_info.dst_peer_id,
+                    ret,
+                    Some(&mut backoff),
+                    None,
+                    &mut log_state,
+                )
                 .await
             {
                 break;
@@ -550,7 +684,35 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::UdpSymPunchLock;
+    use super::{PUNCH_FAILURE_LOG_INTERVAL, PunchFailureLog, UdpSymPunchLock};
+
+    #[test]
+    fn failure_log_throttles_bursts_and_reports_suppressed_counts() {
+        let mut log = PunchFailureLog::default();
+        let t0 = std::time::Instant::now();
+        let first = log.record(t0).expect("first failure logs immediately");
+        assert_eq!((first.failures, first.suppressed), (1, 0));
+
+        for i in 1..=10 {
+            assert!(
+                log.record(t0 + std::time::Duration::from_secs(i)).is_none(),
+                "burst within the window is suppressed"
+            );
+        }
+        let later = t0 + PUNCH_FAILURE_LOG_INTERVAL + std::time::Duration::from_secs(1);
+        let summary = log.record(later).expect("after window a summary logs");
+        assert_eq!((summary.failures, summary.suppressed), (12, 10));
+
+        assert!(
+            log.record(later + std::time::Duration::from_secs(1))
+                .is_none()
+        );
+        log.reset();
+        assert!(
+            log.record(later + std::time::Duration::from_secs(2))
+                .is_some()
+        );
+    }
 
     #[test]
     fn symmetric_punch_locks_are_scoped_per_instance() {

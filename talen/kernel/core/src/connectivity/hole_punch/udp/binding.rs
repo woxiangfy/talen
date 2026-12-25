@@ -38,11 +38,12 @@ use crate::{
 
 use super::{
     DirectCandidate, DirectCandidateKind, DirectCheckSetup, DirectCheckSocket,
-    LearnedReflectEndpointIpv4s, ProtocolUdpHolePunchTransportSink, ReflectProbe,
-    ReflectProbeFailureReport, ReflectProbeResult, ReflectorHealthView, ReflectorProbeBreaker,
-    ReflectorProbeHealthState, ReflectorPublicIpFetcher, UdpHolePunchConnector,
-    UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchSignaling,
-    UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr, UdpSymPunchLock,
+    LearnedReflectEndpointIpv4s, NONPUBLIC_REFLECT_COOLDOWN, NonPublicReflectCooldown,
+    ProtocolUdpHolePunchTransportSink, ReflectProbe, ReflectProbeFailureReport, ReflectProbeResult,
+    ReflectorHealthView, ReflectorProbeBreaker, ReflectorProbeHealthState,
+    ReflectorPublicIpFetcher, UdpHolePunchConnector, UdpHolePunchPeerSource, UdpHolePunchRuntime,
+    UdpHolePunchSignalError, UdpHolePunchSignaling, UdpPunchAcceptor, UdpPunchListener,
+    UdpPunchSocket, UdpResolvedPublicAddr, UdpSymPunchLock,
     direct::{candidate_priority, sanitize_direct_candidates},
     rpc::{PeerRpcUdpHolePunchSignaling, UdpHolePunchRpcEndpoint, UdpHolePunchRpcSource},
     usable_reflect_endpoint_ipv4,
@@ -50,6 +51,9 @@ use super::{
 
 /// Max number of reflectors tried per address resolution attempt.
 const INBAND_REFLECT_MAX_REFLECTORS: usize = 4;
+/// Minimum interval between summary logs when in-band public mapping fails
+/// and resolution falls back to STUN / port mapping.
+const INBAND_FALLBACK_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// Claim lifetime requested from a reflector for one observation attempt.
 const INBAND_REFLECT_PROBE_TIMEOUT_MS: u32 = 800;
 /// Probe rounds per reflector; each round is followed by one RPC poll.
@@ -138,7 +142,9 @@ where
     Fut: std::future::Future<Output = Option<SocketAddr>>,
 {
     for peer_id in reflectors.into_iter().take(INBAND_REFLECT_MAX_REFLECTORS) {
-        if let Some(observed) = attempt(peer_id).await {
+        if let Some(observed) = attempt(peer_id).await
+            && is_public_unicast_observed_addr(observed)
+        {
             return Some(observed);
         }
     }
@@ -148,6 +154,13 @@ where
 /// Outcome of one in-band observation attempt against one reflector.
 enum ReflectObserveOutcome {
     Observed(SocketAddr),
+    /// The reflector observed the probe from a non-public source address
+    /// (private / CGNAT / link-local / loopback), which happens when it shares
+    /// a LAN or NAT with this node. It cannot serve as a public mapped address
+    /// and must not stop reflection from trying other reflectors.
+    ObservedNonPublic {
+        addr: SocketAddr,
+    },
     /// The probe was registered and UDP packets were sent, but the reflector
     /// never observed any of them within the attempt window.
     NoObservation {
@@ -165,6 +178,16 @@ enum ReflectObserveOutcome {
         nonce: InbandProbeNonce,
         error: UdpHolePunchSignalError,
     },
+}
+
+/// Classify a reflector's observed source address. Only globally routable
+/// unicast addresses can serve as this node's public mapping.
+fn classify_observed_addr(addr: SocketAddr) -> ReflectObserveOutcome {
+    if is_public_unicast_observed_addr(addr) {
+        ReflectObserveOutcome::Observed(addr)
+    } else {
+        ReflectObserveOutcome::ObservedNonPublic { addr }
+    }
 }
 
 /// Observe this socket's public source address through one reflector.
@@ -201,7 +224,7 @@ where
         return ReflectObserveOutcome::Unavailable { reason };
     }
     if let Some(observed) = reply.observed {
-        return ReflectObserveOutcome::Observed(observed);
+        return classify_observed_addr(observed);
     }
     let targets = inband_probe_targets(&reply.udp_listeners, &reply.interface_ipv4s);
     if targets.is_empty() {
@@ -237,7 +260,7 @@ where
                 }
                 if let Some(addr) = next.observed {
                     tracing::debug!(%peer_id, mapped_addr = %addr, "in-band reflect probe observed");
-                    return ReflectObserveOutcome::Observed(addr);
+                    return classify_observed_addr(addr);
                 }
             }
             Err(error) => {
@@ -262,6 +285,25 @@ pub(crate) fn is_public_unicast_reflector_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_private()
         && !ip.is_link_local()
         && !shared_address_space
+}
+
+/// Whether a source address observed by an in-band reflector is a globally
+/// routable unicast endpoint usable as this node's public mapping. A reflector
+/// sharing a LAN or NAT with the caller observes the caller's private
+/// interface address, which remote peers can never punch to; accepting it
+/// silently breaks hole punching until another reflector is tried.
+pub(crate) fn is_public_unicast_observed_addr(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => is_public_unicast_reflector_ipv4(ip),
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && (segments[0] & 0xffc0) != 0xfe80 // link-local fe80::/10
+                && (segments[0] & 0xfe00) != 0xfc00 // unique local fc00::/7
+        }
+    }
 }
 
 fn listener_ipv4(url: &url::Url) -> Option<Ipv4Addr> {
@@ -355,6 +397,16 @@ where
         None
     };
 
+    let inband_addr = inband_addr.filter(|addr| {
+        let usable = is_public_unicast_observed_addr(*addr);
+        if !usable {
+            tracing::debug!(
+                observed = %addr,
+                "ignoring non-public in-band observed address; falling back to STUN mapping"
+            );
+        }
+        usable
+    });
     let mapped_addr = match inband_addr {
         Some(addr) => {
             // Downstream hole-punch signaling still reads the node's public
@@ -755,7 +807,9 @@ where
     url_reflect_ipv4s: LearnedReflectEndpointIpv4s,
     reflector_health: Arc<ReflectorProbeHealthState>,
     reflector_breaker: ReflectorProbeBreaker,
+    nonpublic_reflect_cooldown: NonPublicReflectCooldown,
     last_reflect_failure: parking_lot::Mutex<Option<String>>,
+    last_inband_fallback_log: parking_lot::Mutex<Option<std::time::Instant>>,
     last_reflect_peer_discovery: parking_lot::Mutex<Option<std::time::Instant>>,
     direct_check_permits: Arc<Semaphore>,
 }
@@ -790,7 +844,9 @@ where
             url_reflect_ipv4s: LearnedReflectEndpointIpv4s::default(),
             reflector_health: Arc::new(ReflectorProbeHealthState::new()),
             reflector_breaker: ReflectorProbeBreaker::default(),
+            nonpublic_reflect_cooldown: NonPublicReflectCooldown::default(),
             last_reflect_failure: parking_lot::Mutex::new(None),
+            last_inband_fallback_log: parking_lot::Mutex::new(None),
             last_reflect_peer_discovery: parking_lot::Mutex::new(None),
             direct_check_permits: Arc::new(Semaphore::new(DIRECT_CHECK_MAX_CONCURRENT)),
         }
@@ -889,6 +945,16 @@ where
         G: UdpHolePunchSignaling,
     {
         let now = Instant::now();
+        if self.nonpublic_reflect_cooldown.in_cooldown(peer_id, now) {
+            tracing::debug!(
+                %peer_id,
+                "skipping reflector for public mapping after recent non-public observation"
+            );
+            *self.last_reflect_failure.lock() = Some(format!(
+                "reflector peer {peer_id} recently observed a non-public source address; skipped for cooldown"
+            ));
+            return None;
+        }
         if !self.reflector_breaker.allow(peer_id, now) {
             tracing::debug!(
                 %peer_id,
@@ -901,9 +967,30 @@ where
         }
         match reflect_observe_via(socket, signaling, peer_id).await {
             ReflectObserveOutcome::Observed(addr) => {
+                self.nonpublic_reflect_cooldown.clear(peer_id);
                 self.reflector_breaker.record_success(peer_id);
                 *self.last_reflect_failure.lock() = None;
                 Some(addr)
+            }
+            ReflectObserveOutcome::ObservedNonPublic { addr } => {
+                // The reflector works and observed our UDP packets, but the
+                // observation (e.g. our LAN IP when it shares our network) is
+                // useless as a public mapping. Cool it down for public mapping
+                // so retries don't keep re-probing it, without counting a probe
+                // failure or marking the reflector degraded.
+                self.nonpublic_reflect_cooldown
+                    .record(peer_id, Instant::now());
+                self.reflector_breaker.record_success(peer_id);
+                *self.last_reflect_failure.lock() = Some(format!(
+                    "reflector peer {peer_id} observed non-public address {addr}; ignored"
+                ));
+                tracing::info!(
+                    %peer_id,
+                    observed = %addr,
+                    cooldown_secs = NONPUBLIC_REFLECT_COOLDOWN.as_secs(),
+                    "in-band reflector observed a non-public source address (likely same LAN/NAT); skipping it for public mapping"
+                );
+                None
             }
             ReflectObserveOutcome::NoObservation {
                 nonce,
@@ -1040,10 +1127,33 @@ where
             return None;
         }
         let signaling = PeerRpcUdpHolePunchSignaling::new(self.peer_source.clone());
-        try_inband_reflectors(reflectors, |peer_id| {
+        let resolved = try_inband_reflectors(reflectors.clone(), |peer_id| {
             self.observe_via_reflector(socket, &signaling, peer_id)
         })
-        .await
+        .await;
+        if resolved.is_none() {
+            // Surface why no in-band public mapping is used at the default info
+            // log level (rate-limited so recurring listener retries stay quiet).
+            let now = Instant::now();
+            let non_public_cooldown = reflectors
+                .iter()
+                .filter(|peer_id| self.nonpublic_reflect_cooldown.in_cooldown(**peer_id, now))
+                .count();
+            let mut last_log = self.last_inband_fallback_log.lock();
+            let due = last_log
+                .is_none_or(|prev| now.duration_since(prev) >= INBAND_FALLBACK_LOG_INTERVAL);
+            if due {
+                *last_log = Some(now);
+                let reason = self.last_reflect_failure.lock().clone();
+                tracing::info!(
+                    candidates = reflectors.len(),
+                    non_public_cooldown,
+                    reason = reason.as_deref().unwrap_or("no usable observation"),
+                    "in-band public mapping unavailable; falling back to STUN/port mapping"
+                );
+            }
+        }
+        resolved
     }
 
     /// Ask directly connected peers which IPv4 endpoint they see for us. A
@@ -1463,6 +1573,7 @@ mod tests {
         mapped_addr: SocketAddr,
         fail: bool,
         calls: AtomicUsize,
+        reported: Mutex<Vec<SocketAddr>>,
     }
 
     impl MockStun {
@@ -1471,6 +1582,7 @@ mod tests {
                 mapped_addr,
                 fail: false,
                 calls: AtomicUsize::new(0),
+                reported: Mutex::new(Vec::new()),
             }
         }
 
@@ -1479,6 +1591,7 @@ mod tests {
                 mapped_addr: "0.0.0.0:0".parse().unwrap(),
                 fail: true,
                 calls: AtomicUsize::new(0),
+                reported: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1498,6 +1611,10 @@ mod tests {
         }
 
         fn update_stun_info(&self) {}
+
+        fn report_observed_public_addr(&self, addr: SocketAddr) {
+            self.reported.lock().unwrap().push(addr);
+        }
     }
 
     #[async_trait]
@@ -1827,6 +1944,108 @@ mod tests {
         assert_eq!(resolved.mapped_addr, observed);
         assert!(resolved.port_mapping_lease.is_none());
         assert_eq!(stun.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*stun.reported.lock().unwrap(), vec![observed]);
+    }
+
+    #[test]
+    fn observed_addr_classification_rejects_non_public_addresses() {
+        for addr in [
+            "203.0.113.10:40123",
+            "198.51.100.20:40126",
+            "8.8.8.8:1234",
+            "[2001:db8::1]:40123",
+        ] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            assert!(
+                is_public_unicast_observed_addr(addr),
+                "expected {addr} to be usable as a public mapping"
+            );
+            assert!(matches!(
+                classify_observed_addr(addr),
+                ReflectObserveOutcome::Observed(observed) if observed == addr
+            ));
+        }
+        for addr in [
+            "172.31.17.88:64156",
+            "10.0.0.2:1234",
+            "192.168.1.5:1234",
+            "100.64.1.2:1234",
+            "169.254.1.2:1234",
+            "127.0.0.1:1234",
+            "0.0.0.0:0",
+            "224.0.0.1:1234",
+            "255.255.255.255:1234",
+            "[fe80::1]:1234",
+            "[fc00::1]:1234",
+            "[::1]:1234",
+            "[::]:1234",
+        ] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            assert!(
+                !is_public_unicast_observed_addr(addr),
+                "expected {addr} to be rejected as a public mapping"
+            );
+            assert!(matches!(
+                classify_observed_addr(addr),
+                ReflectObserveOutcome::ObservedNonPublic { addr: rejected } if rejected == addr
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn inband_private_observation_is_ignored_and_stun_is_used() {
+        let stun_mapped: SocketAddr = "198.51.100.8:40123".parse().unwrap();
+        let stun = MockStun::succeeds_with(stun_mapped);
+
+        let resolved = resolve_public_addr_with_policy(
+            &stun,
+            None,
+            Arc::new(()),
+            socket(),
+            &listener_url(),
+            false,
+            Some("172.31.17.88:64156".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resolved.mapped_addr, stun_mapped);
+        assert_eq!(stun.calls.load(Ordering::SeqCst), 1);
+        assert!(stun.reported.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inband_private_observation_without_stun_fails() {
+        let result = resolve_public_addr_with_policy(
+            &MockStun::failing(),
+            None,
+            Arc::new(()),
+            socket(),
+            &listener_url(),
+            false,
+            Some("172.31.17.88:64156".parse().unwrap()),
+        )
+        .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn inband_reflector_rotation_skips_non_public_observations() {
+        let mut attempts = Vec::new();
+        let public: SocketAddr = "203.0.113.30:40127".parse().unwrap();
+        let result = try_inband_reflectors(vec![7, 8, 9], |peer_id| {
+            attempts.push(peer_id);
+            let addr: Option<SocketAddr> = match peer_id {
+                7 => Some("172.31.17.88:64156".parse().unwrap()),
+                8 => Some(public),
+                _ => None,
+            };
+            async move { addr }
+        })
+        .await;
+        assert_eq!(result, Some(public));
+        assert_eq!(attempts, vec![7, 8]);
     }
 
     #[test]

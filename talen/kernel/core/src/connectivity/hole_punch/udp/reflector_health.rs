@@ -33,6 +33,12 @@ pub(crate) const REFLECTOR_WARN_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const BREAKER_FAILURE_THRESHOLD: u32 = 3;
 /// How long a caller skips a reflector after opening the breaker.
 pub(crate) const BREAKER_COOLDOWN: Duration = Duration::from_secs(120);
+/// How long a caller skips a reflector for *public mapping* after it observed
+/// our non-public (e.g. same-LAN private) source address. Unlike a breaker
+/// cooldown, this never marks the reflector unhealthy or degraded.
+pub(crate) const NONPUBLIC_REFLECT_COOLDOWN: Duration = Duration::from_secs(120);
+/// Upper bound on tracked non-public-observation cooldown entries.
+const NONPUBLIC_REFLECT_MAX_ENTRIES: usize = 256;
 /// Upper bound on tracked reflector entries in the caller-side breaker.
 const BREAKER_MAX_ENTRIES: usize = 256;
 /// Maximum stored reason length (diagnostics only, kept bounded).
@@ -278,6 +284,50 @@ impl ReflectorProbeBreaker {
     }
 }
 
+/// Caller-side cooldown for reflectors that observe our non-public source
+/// address (typically a reflector sharing our LAN or NAT). The reflector itself
+/// is healthy and observes our UDP packets fine; only its view of our public
+/// mapping is unusable. Skipping it for a bounded window avoids repeating a
+/// useless probe on every retry without tripping the failure breaker.
+#[derive(Default)]
+pub struct NonPublicReflectCooldown {
+    inner: Mutex<HashMap<PeerId, Instant>>,
+}
+
+impl NonPublicReflectCooldown {
+    pub fn in_cooldown(&self, peer_id: PeerId, now: Instant) -> bool {
+        let mut inner = self.inner.lock();
+        match inner.get(&peer_id) {
+            Some(until) if now < *until => true,
+            Some(_) => {
+                inner.remove(&peer_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn record(&self, peer_id: PeerId, now: Instant) {
+        let mut inner = self.inner.lock();
+        if inner.len() >= NONPUBLIC_REFLECT_MAX_ENTRIES && !inner.contains_key(&peer_id) {
+            inner.retain(|_, until| *until > now);
+            if inner.len() >= NONPUBLIC_REFLECT_MAX_ENTRIES {
+                inner.clear();
+            }
+        }
+        inner.insert(peer_id, now + NONPUBLIC_REFLECT_COOLDOWN);
+    }
+
+    pub fn clear(&self, peer_id: PeerId) {
+        self.inner.lock().remove(&peer_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> usize {
+        self.inner.lock().len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +423,30 @@ mod tests {
         assert!(view.opened);
         assert!(!breaker.allow(9, now));
         assert!(breaker.allow(9, now + BREAKER_COOLDOWN));
+    }
+
+    #[test]
+    fn nonpublic_cooldown_skips_until_expiry_or_public_clear() {
+        let cooldown = NonPublicReflectCooldown::default();
+        let now = Instant::now();
+        assert!(!cooldown.in_cooldown(7, now));
+
+        cooldown.record(7, now);
+        assert!(cooldown.in_cooldown(7, now));
+        assert!(cooldown.in_cooldown(7, now + NONPUBLIC_REFLECT_COOLDOWN / 2));
+        assert!(!cooldown.in_cooldown(8, now));
+        assert_eq!(cooldown.tracked(), 1);
+
+        // Expiry lifts the skip for a fresh half-open observation.
+        let after = now + NONPUBLIC_REFLECT_COOLDOWN;
+        assert!(!cooldown.in_cooldown(7, after));
+        assert_eq!(cooldown.tracked(), 0);
+
+        // A later public observation clears the cooldown immediately.
+        cooldown.record(7, after);
+        assert!(cooldown.in_cooldown(7, after));
+        cooldown.clear(7);
+        assert!(!cooldown.in_cooldown(7, after));
+        assert_eq!(cooldown.tracked(), 0);
     }
 }

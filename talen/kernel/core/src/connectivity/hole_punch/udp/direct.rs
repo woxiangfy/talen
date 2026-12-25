@@ -50,11 +50,11 @@ pub(crate) fn candidate_priority(kind: DirectCandidateKind, index: u32) -> u32 {
     kind_rank(kind) * 100 + index
 }
 
-fn is_usable_candidate_addr(addr: &SocketAddr) -> bool {
+fn is_usable_candidate_addr(kind: DirectCandidateKind, addr: &SocketAddr) -> bool {
     if addr.port() == 0 {
         return false;
     }
-    match addr.ip() {
+    let base_ok = match addr.ip() {
         IpAddr::V4(ip) => {
             !(ip.is_unspecified()
                 || ip.is_loopback()
@@ -68,6 +68,20 @@ fn is_usable_candidate_addr(addr: &SocketAddr) -> bool {
                 || ip.is_multicast()
                 || ip.is_unicast_link_local())
         }
+    };
+    if !base_ok {
+        return false;
+    }
+    // Host candidates legitimately include LAN private addresses (useful for
+    // same-LAN peers). Mapped/Reflected candidates are observations of external
+    // mappings: a private/CGNAT address there is unreachable from other networks
+    // and only pollutes the exchanged candidate list (e.g. when a reflector
+    // shares our LAN).
+    match kind {
+        DirectCandidateKind::Host => true,
+        DirectCandidateKind::Mapped | DirectCandidateKind::Reflected => {
+            super::is_public_unicast_observed_addr(*addr)
+        }
     }
 }
 
@@ -80,7 +94,7 @@ pub(crate) fn sanitize_direct_candidates(
 ) -> Vec<DirectCandidate> {
     let mut candidates: Vec<DirectCandidate> = candidates
         .into_iter()
-        .filter(|candidate| is_usable_candidate_addr(&candidate.addr))
+        .filter(|candidate| is_usable_candidate_addr(candidate.kind, &candidate.addr))
         .collect();
     candidates.sort_by_key(|candidate| {
         (
@@ -375,6 +389,26 @@ mod tests {
             sanitized
                 .iter()
                 .all(|item| item.addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+    }
+
+    #[test]
+    fn sanitize_drops_non_public_mapped_and_reflected_keeps_private_host() {
+        let input = vec![
+            candidate(DirectCandidateKind::Host, "192.168.1.5:11010", 0),
+            candidate(DirectCandidateKind::Mapped, "172.31.17.88:41000", 100),
+            candidate(DirectCandidateKind::Reflected, "172.31.17.88:40000", 200),
+            candidate(DirectCandidateKind::Reflected, "100.64.1.2:40001", 300),
+            candidate(DirectCandidateKind::Reflected, "203.0.113.30:40002", 400),
+        ];
+        let sanitized = sanitize_direct_candidates(input);
+        let addrs: Vec<_> = sanitized.iter().map(|item| item.addr).collect();
+        assert_eq!(
+            addrs,
+            vec![
+                "192.168.1.5:11010".parse().unwrap(),
+                "203.0.113.30:40002".parse().unwrap(),
+            ]
         );
     }
 
