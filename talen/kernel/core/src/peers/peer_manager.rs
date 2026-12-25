@@ -88,7 +88,8 @@ use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, S
 use crate::proto::peer_rpc::{
     E2eNegotiateRequest, E2eNegotiateResponse, E2eSessionRpc as _, E2eSessionRpcClientFactory,
     E2eSessionRpcServer, ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey,
-    GetIpListResponse, PeerInfoForGlobalMap, RouteForeignNetworkInfos, RouteForeignNetworkSummary,
+    GetIpListResponse, PeerEndpointObservationRpcServer, PeerInfoForGlobalMap,
+    RouteForeignNetworkInfos, RouteForeignNetworkSummary,
 };
 
 #[derive(Debug, Clone)]
@@ -1581,6 +1582,14 @@ impl PeerManagerCore {
         self.context.p2p_policy()
     }
 
+    pub(crate) fn reflector_public_ip_urls(&self) -> Vec<String> {
+        self.context.reflector_public_ip_urls()
+    }
+
+    pub(crate) fn set_inband_reflector_degraded(&self, degraded: bool) -> bool {
+        self.context.set_inband_reflector_degraded(degraded)
+    }
+
     pub fn tcp_hole_punching_disabled(&self) -> bool {
         !self.p2p_policy().allows_tcp()
     }
@@ -2134,6 +2143,12 @@ impl PeerManagerCore {
         )
         .await;
         self.start_e2e_tasks().await;
+        self.peer_rpc_mgr.rpc_server().registry().register(
+            PeerEndpointObservationRpcServer::new(
+                super::observed_endpoint::PeerEndpointObservationServer::new(self.peers.clone()),
+            ),
+            &self.network_name,
+        );
         self.peer_rpc_mgr.run();
 
         self.start_peer_recv().await;

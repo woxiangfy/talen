@@ -254,6 +254,11 @@ message ReflectProbeRequest {
   bytes nonce = 1;
   // Requested lifetime of the claim; the responder clamps it.
   uint32 timeout_ms = 2;
+  // IPv4 endpoints the caller already reached this reflector at (the dialed
+  // endpoint of an existing direct tunnel). The reflector records them as its
+  // own reachable IPv4s so peers that can only reach it through relays can
+  // still aim UDP probes at its listener.
+  repeated common.Ipv4Addr reflector_endpoint_ipv4s = 3;
 }
 
 message ReflectProbeResponse {
@@ -265,6 +270,29 @@ message ReflectProbeResponse {
   // Source address the responder observed for `nonce`; absent until one of
   // the caller's probe packets reaches a listener.
   optional common.SocketAddr observed = 4;
+  // True when the reflector has detected sustained inbound UDP probe failures
+  // and temporarily declares it is not offering the UDP reflection service.
+  // Inverted flag so older responders (unset = false) are treated as healthy.
+  bool udp_probe_degraded = 5;
+  // Human-readable reason for `udp_probe_degraded` (diagnostics only).
+  string unstable_reason = 6;
+}
+
+// Caller feedback: the probe was registered but the reflector never observed
+// any UDP probe packet within the attempt window, so its UDP listener is
+// likely unreachable (firewall/NAT/address hint problem). The reflector uses
+// these reports to declare itself degraded and stop being selected.
+message ReportReflectProbeFailureRequest {
+  bytes nonce = 1;
+  // Machine-readable reason, e.g. "udp_probe_no_observation".
+  string reason = 2;
+  // Endpoints the caller aimed probe packets at.
+  repeated common.SocketAddr probed_targets = 3;
+}
+
+message ReportReflectProbeFailureResponse {
+  bool degraded = 1;
+  string unstable_reason = 2;
 }
 
 // In-band direct (Phase 2): one candidate address for a direct check attempt.
@@ -327,6 +355,11 @@ service UdpHolePunchRpc {
   // and starts probing the caller's candidates. Method index 7.
   rpc ExchangeDirectCandidates(ExchangeDirectCandidatesRequest)
       returns (ExchangeDirectCandidatesResponse);
+
+  // Reflector health feedback: the caller reports that registered probes
+  // were never observed over UDP. Method index 9.
+  rpc ReportReflectProbeFailure(ReportReflectProbeFailureRequest)
+      returns (ReportReflectProbeFailureResponse);
 }
 
 message TcpHolePunchRequest { common.SocketAddr connector_mapped_addr = 1; }
@@ -363,6 +396,24 @@ service PeerCenterRpc {
   rpc ReportPeers(ReportPeersRequest) returns (ReportPeersResponse);
   rpc GetGlobalPeerMap(GetGlobalPeerMapRequest)
       returns (GetGlobalPeerMapResponse);
+}
+
+message GetObservedEndpointRequest {}
+
+message GetObservedEndpointResponse {
+  // IPv4 endpoints this responder currently uses to reach the authenticated
+  // caller (its dialed URL or the source socket address of the caller's
+  // connection). Empty when only relayed/internal transports are visible.
+  repeated common.Ipv4Addr ipv4s = 1;
+}
+
+// Always-on peer RPC used by an in-band permissive reflector behind 1:1
+// NAT/EIP/port forwarding: it has no direct caller to report its public
+// IPv4, so it asks peers it dialed directly what source endpoint they see
+// for it and advertises that as its own reachable address.
+service PeerEndpointObservationRpc {
+  rpc GetObservedEndpoint(GetObservedEndpointRequest)
+      returns (GetObservedEndpointResponse);
 }
 
 message HandshakeRequest {

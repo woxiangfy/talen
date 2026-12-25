@@ -4,6 +4,7 @@ mod common;
 mod connector;
 mod direct;
 mod punch_listener;
+mod reflector_health;
 mod rpc;
 mod runtime;
 mod server;
@@ -23,16 +24,21 @@ pub(crate) use punch_listener::{
     select_reusable_public_listener_idx, should_create_public_listener,
     should_retry_public_listener_selection,
 };
+pub(crate) use reflector_health::{
+    ReflectorHealthView, ReflectorProbeBreaker, ReflectorProbeHealthState,
+};
 pub(crate) use rpc::UdpHolePunchRpcSource;
 pub(crate) use runtime::{
     DirectCandidate, DirectCandidateKind, DirectCheckSetup, DirectCheckSocket,
-    ExchangeDirectCandidates, ExchangeDirectCandidatesResult, ProtocolUdpHolePunchTransportSink,
-    ReflectProbe, ReflectProbeResult, SelectPunchListener, SelectPunchListenerResponse,
-    SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse, SendPunchPacketCone,
-    SendPunchPacketEasySym, SendPunchPacketHardSym, SendPunchPacketHardSymResponse,
-    UdpHolePunchInbound, UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignalError,
-    UdpHolePunchSignaling, UdpHolePunchTransportSink, UdpPunchAcceptor, UdpPunchListener,
-    UdpPunchSocket, UdpResolvedPublicAddr, should_blacklist_signal_error,
+    ExchangeDirectCandidates, ExchangeDirectCandidatesResult, LearnedReflectEndpointIpv4s,
+    MAX_LEARNED_REFLECT_ENDPOINT_IPV4S, ProtocolUdpHolePunchTransportSink, ReflectProbe,
+    ReflectProbeFailureReport, ReflectProbeResult, ReflectorPublicIpFetcher, SelectPunchListener,
+    SelectPunchListenerResponse, SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse,
+    SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
+    SendPunchPacketHardSymResponse, UdpHolePunchInbound, UdpHolePunchPeerSource,
+    UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchSignaling, UdpHolePunchTransportSink,
+    UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr,
+    should_blacklist_signal_error, usable_reflect_endpoint_ipv4,
 };
 pub(crate) use server::UdpHolePunchServer;
 pub(crate) use socket_array::UdpSocketArray;

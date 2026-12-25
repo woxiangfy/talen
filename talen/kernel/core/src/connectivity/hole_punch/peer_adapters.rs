@@ -1,6 +1,7 @@
 use std::{
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -13,8 +14,9 @@ use crate::{
     proto::{
         common::NatType,
         peer_rpc::{
-            TcpHolePunchRpc, TcpHolePunchRpcClientFactory, UdpHolePunchRpc,
-            UdpHolePunchRpcClientFactory,
+            GetObservedEndpointRequest, PeerEndpointObservationRpc,
+            PeerEndpointObservationRpcClientFactory, TcpHolePunchRpc, TcpHolePunchRpcClientFactory,
+            UdpHolePunchRpc, UdpHolePunchRpcClientFactory,
         },
         rpc_types::{controller::BaseController, handler::Handler},
     },
@@ -24,7 +26,10 @@ use crate::{
 use super::{
     HolePunchRpcRegistry, HolePunchTunnelSink,
     tcp::{TcpHolePunchPeerSource, TcpPunchCandidate},
-    udp::{UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate},
+    udp::{
+        UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate,
+        usable_reflect_endpoint_ipv4,
+    },
 };
 
 #[async_trait]
@@ -35,6 +40,14 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
 
     fn p2p_policy(&self) -> P2pPolicy {
         PeerManagerCore::p2p_policy(self)
+    }
+
+    fn set_reflector_degraded(&self, degraded: bool) {
+        PeerManagerCore::set_inband_reflector_degraded(self, degraded);
+    }
+
+    fn reflector_public_ip_urls(&self) -> Vec<String> {
+        PeerManagerCore::reflector_public_ip_urls(self)
     }
 
     async fn candidates(&self) -> Vec<UdpPunchCandidate> {
@@ -89,7 +102,10 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
             if route.peer_id == my_peer_id
                 || !feature_flag.support_inband_direct
                 || !feature_flag.inband_reflector
+                || feature_flag.inband_reflector_degraded
             {
+                // A reflector that declared itself degraded (sustained UDP
+                // probe failures) is skipped until it recovers.
                 continue;
             }
             if feature_flag.is_public_server {
@@ -103,6 +119,7 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
     }
 }
 
+#[async_trait]
 impl UdpHolePunchRpcSource for PeerManagerCore {
     fn local_peer_id(&self) -> PeerId {
         PeerManagerCore::my_peer_id(self)
@@ -120,7 +137,48 @@ impl UdpHolePunchRpcSource for PeerManagerCore {
                 PeerManagerCore::network_name(self).to_owned(),
             )
     }
+
+    async fn reflector_endpoint_ipv4s(&self, dst_peer_id: PeerId) -> Vec<Ipv4Addr> {
+        self.get_peer_map().peer_endpoint_ipv4s(dst_peer_id).await
+    }
+
+    async fn observed_self_ipv4s_via_peer(&self, peer_id: PeerId) -> Vec<Ipv4Addr> {
+        let stub = PeerManagerCore::get_peer_rpc_mgr(self)
+            .rpc_client()
+            .scoped_client::<PeerEndpointObservationRpcClientFactory<BaseController>>(
+            PeerManagerCore::my_peer_id(self),
+            peer_id,
+            PeerManagerCore::network_name(self).to_owned(),
+        );
+        let controller = BaseController {
+            timeout_ms: PEER_OBSERVED_ENDPOINT_TIMEOUT_MS,
+            ..Default::default()
+        };
+        match tokio::time::timeout(
+            Duration::from_millis(PEER_OBSERVED_ENDPOINT_TIMEOUT_MS as u64 + 200),
+            stub.get_observed_endpoint(controller, GetObservedEndpointRequest {}),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response
+                .ipv4s
+                .into_iter()
+                .map(Ipv4Addr::from)
+                .filter(|ip| usable_reflect_endpoint_ipv4(*ip))
+                .collect(),
+            Ok(Err(error)) => {
+                tracing::debug!(?error, peer_id, "observed-self-endpoint query failed");
+                Vec::new()
+            }
+            Err(_) => {
+                tracing::debug!(peer_id, "observed-self-endpoint query timed out");
+                Vec::new()
+            }
+        }
+    }
 }
+
+const PEER_OBSERVED_ENDPOINT_TIMEOUT_MS: i32 = 800;
 
 #[async_trait]
 impl HolePunchTunnelSink for PeerManagerCore {

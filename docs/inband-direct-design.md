@@ -106,6 +106,19 @@ message ReflectProbeResponse {
 流程与约束：
 
 - **不必先知道 R 的公网地址**：`ReflectProbeResponse` 带 R 自己的 `udp_listeners` 与 `interface_ipv4s`（数据源与现有 `DirectConnectorRpc::GetIpList` 一致）；R 是公网服务器时其接口地址即公网可达目标。若 A 发到所有 `interface_ipv4s × udp端口` 都没有回音，说明 R 不可达，换下一个 R（不视为错误）。
+- **R 不知道自身公网地址时的目标地址（2026-12-25 修复）**：R 在 1:1 NAT / EIP / 端口映射 / 容器后时接口地址是私网（`[p2p]` 下不使用外部 STUN，reflector-only 角色也不做带内观测），只靠 `interface_ipv4s` 发出的 `TLP1` 全落到不可达私网。地址来源改为行为上报、R 自持缓存：
+  1. 能拨通 R 的已认证成员 A 在 `ReflectProbeRequest.reflector_endpoint_ipv4s` 上报自己用来抵达 R 的端点 IPv4（`UdpHolePunchRpcSource::reflector_endpoint_ipv4s` 取自 peer conn 的 `resolved_remote_addr` / `remote_addr`；不限 UDP 直连，TCP / QUIC 等直连隧道的拨通端点同样有效，`ring` 等中继隧道无主机地址会被跳过）。
+  2. R 用 `LearnedReflectEndpointIpv4s` 有界缓存（最多 4 条、最近上报优先，过滤 `0.0.0.0` / loopback / multicast / broadcast），在 `local_reflect_addrs()` 里排在最前，随 `ReflectProbeResponse.interface_ipv4s` 返回给所有调用方——**只经中继/多跳到达 R 的调用方无需自己认识 R 的地址**，也能拿到已学到的公网端点。
+  3. 直连 R 的调用方同时把自身拨通端点合并进结果（`merge_reflector_endpoint_hints`），因此不必等 R 缓存就已可用；`inband_probe_targets()` 按输入顺序去重并在上限处截断，确保已学到的公网端点排在接口私网地址之前不被截掉。
+  4. R 自己没有任何入向直连调用方时（例如所有成员只经中继访问 R，而 R 只主动拨号连到公网服务器）：R 在 `local_reflect_addrs()` 里向**自己已直连的 peer** 调用常驻 RPC `PeerEndpointObservationRpc.GetObservedEndpoint`（`peers/observed_endpoint.rs`，注册在 `PeerManagerCore::run`，不限 p2p 模式），对方返回它用来抵达 R 的端点 IPv4（拨号地址或它观测到的 R 的连接源地址）。结果记入同一 `LearnedReflectEndpointIpv4s` 缓存；无缓存时按 3s 重试、已有缓存时每 60s 刷新，一次性覆盖 EIP 变化。因此只要 R 与网内任意一个 peer 有直连（包括 R 主动拨出到公网服务器），就能在零配置下得知自身公网 IPv4。
+  5. 边界：若 R 与网内所有 peer 都只有纯中继/多跳关系、没有任何直连隧道，则任何节点都无法在行为上观测到 R 的对外源地址，也无法得知 R 的公网 IPv4；此时至少需要一个成员能与 R 建立直连（例如 R 直连一个公网服务器，或某成员 `[[peer]]` 指向 R），或在 `[p2p]` 配置 `reflector_public_ip_urls`（http/https 均可，最多 4 个，5 分钟刷新，响应须为单个公网 IPv4，仅作低优先级 hint）。
+  6. **公网 listener 短路（2026-12-25）**：`udp://` listener 的 host 若已是具体公网单播 IPv4（排除 `0.0.0.0`/私网/link-local/CGNAT/loopback），R 直接以该地址为权威端点：`local_reflect_addrs()` 跳过 peer 查询与缓存，`record_reflect_endpoint_ipv4s()` 忽略上报提示，不再需要任何公网地址学习。调用方仍需发 `TLP1` 探测包（测的是调用方自身 NAT 映射）。
+  7. **地址提示 TTL**：`LearnedReflectEndpointIpv4s` 条目 10 分钟过期，公网 IP 定期更换时由新的拨通上报 / URL hint 覆盖；R 的刷新逻辑仍为无缓存 3s 重试、有缓存 60s 刷新。
+  8. **故障回传与降级声明（2026-12-25）**：
+     - 调用方区分三类失败：RPC 超时/失败（`ReflectObserveOutcome::Failed`）、R 声明降级或无可用目标（`Unavailable`）、登记成功但多轮未观测到 UDP 包（`NoObservation`）。
+     - `NoObservation` 时调用方发 `ReportReflectProbeFailure` 回报反射点（含 nonce、reason、尝试过的目标地址），并打 `warn` 日志（持续失败限频）；本地 `ReflectorProbeBreaker` 连续 3 次失败后熔断该反射点 120s，半开状态再失败一次立即重新熔断；RPC 超时也会尽力回报一次。
+     - 反射点 `ReflectorProbeHealthState` 在 60s 窗口内累计 3 次失败上报后进入 60s 降级：`PeerFeatureFlag.inband_reflector_degraded=true`（经路由同步下发，其他节点 `inband_reflect_candidates()` 跳过它），`ReflectProbeResponse.udp_probe_degraded=true` 且不再返回探测目标；降级期间收到新的探测成功观测即恢复，否则 60s 后允许重试探。
+     - 最终地址解析失败时错误信息会附带 `in-band reflector probe failed before STUN fallback: <peer/reason>`，不再只显示 STUN 的 `no UDP STUN mapping found`。
 - **反射流程的顺序**：A 先发 `ReflectProbe` 登记 `nonce`（同时拿到 R 的 `udp_listeners`/`interface_ipv4s`），再向这些地址发 `TLP1` 探测包，然后轮询 `ReflectProbe` 读 `observed`（若首次登记时 R 已观测到则直接返回）。登记必须先于探测，否则包到达时 R 无法归属。
 - **反射探测包只记录、不回包**：`socket/udp/packet.rs` 的 `classify_udp_datagram` 新增探测包分支（固定 `TLP1` + 16 字节 nonce，共 20 字节）。UDP listener 收到后只在有界表里记 `nonce -> 源 IP:port`，**不在 UDP 上回复**。陌生人发来的包只会在表满/未登记时被静默丢弃或占用一条很快过期的记录，无法触发任何回包放大。直连检查包的应答规则见 §5.3（仅限已认证交换过凭证的 `TLD1` Probe）。
 - **观测结果只经控制面返回**：R 在 `ReflectProbeResponse` 里按调用方 `peer_id` + `transaction_id` 查表，返回其看到的源地址。非本机发起、已过期的 nonce 一律 `None`。

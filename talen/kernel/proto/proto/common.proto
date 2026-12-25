@@ -300,6 +300,11 @@ message PeerFeatureFlag {
   // set it.
   bool tcp_direct = 17;
 
+  // Reflector has detected sustained UDP probe failures and temporarily
+  // declares it is not offering the UDP reflection service. Inverted flag so
+  // peers that never set it are treated as healthy.
+  bool inband_reflector_degraded = 18;
+
   // 8 (is_credential_peer) / 12 (secure_mode) removed with the secure_mode
   // credential ecosystem; numbers kept reserved, never reused.
   reserved 8, 12;

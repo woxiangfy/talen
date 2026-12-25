@@ -3,6 +3,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{Arc, Weak},
+    time::Instant,
 };
 
 use anyhow::Context as _;
@@ -10,6 +11,7 @@ use async_trait::async_trait;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
+    config::PeerId,
     connectivity::{
         LocalListenerUrls,
         direct::DirectConnectorHost,
@@ -36,11 +38,14 @@ use crate::{
 
 use super::{
     DirectCandidate, DirectCandidateKind, DirectCheckSetup, DirectCheckSocket,
-    ProtocolUdpHolePunchTransportSink, ReflectProbe, UdpHolePunchConnector, UdpHolePunchPeerSource,
-    UdpHolePunchRuntime, UdpHolePunchSignaling, UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket,
-    UdpResolvedPublicAddr, UdpSymPunchLock,
+    LearnedReflectEndpointIpv4s, ProtocolUdpHolePunchTransportSink, ReflectProbe,
+    ReflectProbeFailureReport, ReflectProbeResult, ReflectorHealthView, ReflectorProbeBreaker,
+    ReflectorProbeHealthState, ReflectorPublicIpFetcher, UdpHolePunchConnector,
+    UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchSignaling,
+    UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr, UdpSymPunchLock,
     direct::{candidate_priority, sanitize_direct_candidates},
     rpc::{PeerRpcUdpHolePunchSignaling, UdpHolePunchRpcEndpoint, UdpHolePunchRpcSource},
+    usable_reflect_endpoint_ipv4,
 };
 
 /// Max number of reflectors tried per address resolution attempt.
@@ -55,10 +60,25 @@ const INBAND_REFLECT_POLL_INTERVAL: std::time::Duration = std::time::Duration::f
 const INBAND_REFLECT_MAX_TARGETS: usize = 16;
 /// Upper bound on concurrent candidate check sockets per node.
 const DIRECT_CHECK_MAX_CONCURRENT: usize = 32;
+/// How often a reflector refreshes its public IPv4 using configured
+/// public-IP probe URLs.
+const REFLECTOR_PUBLIC_IP_URL_REFRESH: std::time::Duration = std::time::Duration::from_secs(300);
+/// Minimum delay between self-endpoint discovery attempts when no reachable
+/// reflector endpoint is known yet.
+const REFLECT_PEER_DISCOVERY_RETRY_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(3);
+/// How often a reflector re-asks direct peers for its own public IPv4 once
+/// at least one endpoint is known (NAT/EIP changes heal without config).
+const REFLECT_PEER_DISCOVERY_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+/// Direct peers asked per discovery round.
+const REFLECT_PEER_DISCOVERY_MAX_PEERS: usize = 4;
 
 /// Candidate probe destinations for one reflector: each usable interface IPv4
 /// combined with every UDP listener port, plus concrete listener hosts (e.g.
-/// manually mapped public addresses on a listener URL).
+/// manually mapped public addresses on a listener URL). Input order is kept
+/// so the reflector's most trustworthy addresses (learned public endpoints,
+/// then `public_ipv4`, then interfaces) survive the cap below.
 fn inband_probe_targets(listeners: &[url::Url], interface_ipv4s: &[Ipv4Addr]) -> Vec<SocketAddr> {
     let mut ports: Vec<u16> = listeners
         .iter()
@@ -70,12 +90,17 @@ fn inband_probe_targets(listeners: &[url::Url], interface_ipv4s: &[Ipv4Addr]) ->
     ports.dedup();
 
     let mut targets = Vec::new();
+    let push_once = |targets: &mut Vec<SocketAddr>, addr: SocketAddr| {
+        if !targets.contains(&addr) {
+            targets.push(addr);
+        }
+    };
     for ip in interface_ipv4s {
-        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        if !usable_reflect_endpoint_ipv4(*ip) {
             continue;
         }
         for port in &ports {
-            targets.push(SocketAddr::V4(SocketAddrV4::new(*ip, *port)));
+            push_once(&mut targets, SocketAddr::V4(SocketAddrV4::new(*ip, *port)));
         }
     }
     for url in listeners {
@@ -91,12 +116,10 @@ fn inband_probe_targets(listeners: &[url::Url], interface_ipv4s: &[Ipv4Addr]) ->
         let (Some(ip), Some(port)) = (ip, url.port()) else {
             continue;
         };
-        if port != 0 && !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() {
-            targets.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+        if port != 0 && usable_reflect_endpoint_ipv4(ip) {
+            push_once(&mut targets, SocketAddr::V4(SocketAddrV4::new(ip, port)));
         }
     }
-    targets.sort_unstable();
-    targets.dedup();
     targets.truncate(INBAND_REFLECT_MAX_TARGETS);
     targets
 }
@@ -119,12 +142,34 @@ where
     None
 }
 
+/// Outcome of one in-band observation attempt against one reflector.
+enum ReflectObserveOutcome {
+    Observed(SocketAddr),
+    /// The probe was registered and UDP packets were sent, but the reflector
+    /// never observed any of them within the attempt window.
+    NoObservation {
+        nonce: InbandProbeNonce,
+        targets: Vec<SocketAddr>,
+        reason: String,
+    },
+    /// The reflector declared itself degraded (temporarily not offering UDP
+    /// probe service) or returned no usable probe targets.
+    Unavailable {
+        reason: String,
+    },
+    /// The reflector RPC itself failed (timeout/transport/rejected).
+    Failed {
+        nonce: InbandProbeNonce,
+        error: UdpHolePunchSignalError,
+    },
+}
+
 /// Observe this socket's public source address through one reflector.
 async fn reflect_observe_via<S, G>(
     socket: &Arc<S>,
     signaling: &G,
     peer_id: crate::config::PeerId,
-) -> Option<SocketAddr>
+) -> ReflectObserveOutcome
 where
     S: VirtualUdpSocket + 'static,
     G: UdpHolePunchSignaling,
@@ -133,16 +178,27 @@ where
     let request = ReflectProbe {
         nonce,
         timeout_ms: INBAND_REFLECT_PROBE_TIMEOUT_MS,
+        // Endpoint hints are attached by the peer-RPC signaling layer from
+        // the caller's own direct path to the reflector.
+        reflector_endpoint_ipv4s: Vec::new(),
     };
     let reply = match signaling.reflect_probe(peer_id, request.clone()).await {
         Ok(reply) => reply,
         Err(error) => {
             tracing::debug!(?error, %peer_id, "in-band reflect probe register failed");
-            return None;
+            return ReflectObserveOutcome::Failed { nonce, error };
         }
     };
+    if reply.udp_probe_degraded {
+        let reason = if reply.degraded_reason.trim().is_empty() {
+            "reflector declared UDP probe service degraded".to_owned()
+        } else {
+            reply.degraded_reason.clone()
+        };
+        return ReflectObserveOutcome::Unavailable { reason };
+    }
     if let Some(observed) = reply.observed {
-        return Some(observed);
+        return ReflectObserveOutcome::Observed(observed);
     }
     let targets = inband_probe_targets(&reply.udp_listeners, &reply.interface_ipv4s);
     if targets.is_empty() {
@@ -152,7 +208,11 @@ where
             interface_ipv4s = reply.interface_ipv4s.len(),
             "in-band reflector returned no probe targets"
         );
-        return None;
+        return ReflectObserveOutcome::NoObservation {
+            nonce,
+            targets,
+            reason: "reflector returned no UDP probe targets".to_owned(),
+        };
     }
     let packet = build_inband_probe_packet(&nonce);
     for _ in 0..INBAND_REFLECT_PROBE_ROUNDS {
@@ -164,9 +224,17 @@ where
         sleep(INBAND_REFLECT_POLL_INTERVAL).await;
         match signaling.reflect_probe(peer_id, request.clone()).await {
             Ok(next) => {
+                if next.udp_probe_degraded {
+                    let reason = if next.degraded_reason.trim().is_empty() {
+                        "reflector declared UDP probe service degraded".to_owned()
+                    } else {
+                        next.degraded_reason.clone()
+                    };
+                    return ReflectObserveOutcome::Unavailable { reason };
+                }
                 if let Some(addr) = next.observed {
                     tracing::debug!(%peer_id, mapped_addr = %addr, "in-band reflect probe observed");
-                    return Some(addr);
+                    return ReflectObserveOutcome::Observed(addr);
                 }
             }
             Err(error) => {
@@ -174,33 +242,41 @@ where
             }
         }
     }
-    None
+    ReflectObserveOutcome::NoObservation {
+        nonce,
+        targets,
+        reason: "udp_probe_no_observation".to_owned(),
+    }
 }
 
-/// Probe every reflector concurrently and return all observations in
-/// reflector preference order. Used by Phase 2 candidate generation so a
-/// node exposes one `Reflected` candidate per distinct mapping.
-async fn collect_inband_observations<S, G>(
-    socket: &Arc<S>,
-    signaling: &G,
-    reflectors: Vec<crate::config::PeerId>,
-) -> Vec<(crate::config::PeerId, SocketAddr)>
-where
-    S: VirtualUdpSocket + 'static,
-    G: UdpHolePunchSignaling,
-{
-    let probes = reflectors
-        .into_iter()
-        .take(INBAND_REFLECT_MAX_REFLECTORS)
-        .map(|peer_id| async move {
-            let observed = reflect_observe_via(socket, signaling, peer_id).await;
-            (peer_id, observed)
-        });
-    futures::future::join_all(probes)
-        .await
-        .into_iter()
-        .filter_map(|(peer_id, observed)| observed.map(|addr| (peer_id, addr)))
-        .collect()
+/// IP used by a `udp://` listener that is already a concrete public address
+/// (not wildcard / private / link-local / CGNAT / loopback). When present the
+/// reflector is its own authoritative endpoint and needs no self-discovery.
+pub(crate) fn is_public_unicast_reflector_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let shared_address_space = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    usable_reflect_endpoint_ipv4(ip)
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !shared_address_space
+}
+
+fn listener_ipv4(url: &url::Url) -> Option<Ipv4Addr> {
+    if url.scheme() != "udp" {
+        return None;
+    }
+    match url.host()? {
+        url::Host::Ipv4(ip) => Some(ip),
+        url::Host::Domain(domain) => domain.parse::<Ipv4Addr>().ok(),
+        url::Host::Ipv6(_) => None,
+    }
+}
+
+fn concrete_public_listener_ipv4(listeners: &[url::Url]) -> Option<Ipv4Addr> {
+    listeners
+        .iter()
+        .filter_map(listener_ipv4)
+        .find(|ip| is_public_unicast_reflector_ipv4(*ip))
 }
 
 async fn host_candidates<H>(
@@ -346,6 +422,8 @@ where
     server: Arc<CoreUdpHolePunchEndpoint<H, P>>,
     client: CoreUdpHolePunchConnector<H, P>,
     peer_source: Arc<P>,
+    reflector_public_ip_fetcher: Option<Arc<dyn ReflectorPublicIpFetcher>>,
+    reflector_url_probe_task: parking_lot::Mutex<Option<tokio_util::task::AbortOnDropHandle<()>>>,
 }
 
 impl<H, P> CoreUdpHolePunchService<H, P>
@@ -369,6 +447,7 @@ where
         protocol: Arc<dyn ClientProtocolUpgrader<HostTcpSocket<H>>>,
         inband_reflect: Arc<InbandReflectRegistry>,
         local_listeners: Arc<dyn LocalListenerUrls>,
+        reflector_public_ip_fetcher: Option<Arc<dyn ReflectorPublicIpFetcher>>,
     ) -> Self {
         let stun_mapper = stun.clone();
         let stun_info: Arc<dyn StunInfoProvider> = stun;
@@ -406,6 +485,8 @@ where
             ),
             client,
             peer_source,
+            reflector_public_ip_fetcher,
+            reflector_url_probe_task: parking_lot::Mutex::new(None),
         }
     }
 
@@ -424,10 +505,66 @@ where
         if policy.allows_udp() {
             self.client.run_as_client();
         }
+        self.start_reflector_public_ip_probe_task();
         Ok(())
     }
 
+    fn start_reflector_public_ip_probe_task(&self) {
+        if !self.peer_source.p2p_policy().serves_reflector() {
+            return;
+        }
+        let urls = self.peer_source.reflector_public_ip_urls();
+        if urls.is_empty() {
+            return;
+        }
+        let Some(fetcher) = self.reflector_public_ip_fetcher.clone() else {
+            tracing::warn!(
+                ?urls,
+                "reflector_public_ip_urls is configured but this build cannot perform HTTPS requests; ignoring"
+            );
+            return;
+        };
+        let runtime = self.server.runtime().clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                for raw in &urls {
+                    let Ok(url) = url::Url::parse(raw) else {
+                        continue;
+                    };
+                    match fetcher.fetch_ipv4(&url).await {
+                        Ok(ip) if is_public_unicast_reflector_ipv4(ip) => {
+                            tracing::debug!(
+                                %url,
+                                %ip,
+                                "reflector public IPv4 hint fetched from probe URL"
+                            );
+                            runtime.record_reflector_url_ipv4(ip);
+                        }
+                        Ok(ip) => {
+                            tracing::warn!(
+                                %url,
+                                %ip,
+                                "reflector public-IP probe URL returned a non-public IPv4; ignoring"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                ?error,
+                                %url,
+                                "failed to fetch reflector public IPv4 from probe URL"
+                            );
+                        }
+                    }
+                }
+                sleep(REFLECTOR_PUBLIC_IP_URL_REFRESH).await;
+            }
+        });
+        *self.reflector_url_probe_task.lock() =
+            Some(tokio_util::task::AbortOnDropHandle::new(handle));
+    }
+
     pub(crate) async fn stop(&self) {
+        self.reflector_url_probe_task.lock().take();
         self.client.stop().await;
         self.server.begin_stop();
         self.peer_source
@@ -581,6 +718,12 @@ where
     socket_context: SocketContext,
     inband_reflect: Arc<InbandReflectRegistry>,
     local_listeners: Arc<dyn LocalListenerUrls>,
+    learned_reflect_ipv4s: LearnedReflectEndpointIpv4s,
+    url_reflect_ipv4s: LearnedReflectEndpointIpv4s,
+    reflector_health: Arc<ReflectorProbeHealthState>,
+    reflector_breaker: ReflectorProbeBreaker,
+    last_reflect_failure: parking_lot::Mutex<Option<String>>,
+    last_reflect_peer_discovery: parking_lot::Mutex<Option<std::time::Instant>>,
     direct_check_permits: Arc<Semaphore>,
 }
 
@@ -610,6 +753,12 @@ where
             socket_context,
             inband_reflect,
             local_listeners,
+            learned_reflect_ipv4s: LearnedReflectEndpointIpv4s::default(),
+            url_reflect_ipv4s: LearnedReflectEndpointIpv4s::default(),
+            reflector_health: Arc::new(ReflectorProbeHealthState::new()),
+            reflector_breaker: ReflectorProbeBreaker::default(),
+            last_reflect_failure: parking_lot::Mutex::new(None),
+            last_reflect_peer_discovery: parking_lot::Mutex::new(None),
             direct_check_permits: Arc::new(Semaphore::new(DIRECT_CHECK_MAX_CONCURRENT)),
         }
     }
@@ -671,7 +820,12 @@ where
         let local_port = socket.local_addr()?.port();
         let local_listener: url::Url = format!("udp://0.0.0.0:{local_port}").parse()?;
         let inband_addr = self.resolve_inband_public_addr(&socket).await;
-        resolve_public_addr_with_policy(
+        let reflect_failure = if inband_addr.is_none() {
+            self.last_reflect_failure.lock().clone()
+        } else {
+            None
+        };
+        let resolved = resolve_public_addr_with_policy(
             self.stun.as_ref(),
             self.platform.clone(),
             self.events.clone(),
@@ -680,7 +834,158 @@ where
             !self.peer_source.p2p_policy().udp_port_mapping_active(),
             inband_addr,
         )
-        .await
+        .await;
+        match (resolved, reflect_failure) {
+            (Err(error), Some(reason)) => Err(error).context(format!(
+                "in-band reflector probe failed before STUN fallback: {reason}"
+            )),
+            (result, _) => result,
+        }
+    }
+
+    /// Run one observation attempt through `peer_id`, updating the local
+    /// circuit breaker, reporting failures back to the reflector and logging
+    /// sustained failures. Returns `Some(addr)` only on success.
+    async fn observe_via_reflector<G>(
+        &self,
+        socket: &Arc<HostUdpSocket<H>>,
+        signaling: &G,
+        peer_id: PeerId,
+    ) -> Option<SocketAddr>
+    where
+        G: UdpHolePunchSignaling,
+    {
+        let now = Instant::now();
+        if !self.reflector_breaker.allow(peer_id, now) {
+            tracing::debug!(
+                %peer_id,
+                "skipping failing in-band reflector until circuit-breaker cooldown"
+            );
+            *self.last_reflect_failure.lock() = Some(format!(
+                "reflector peer {peer_id} skipped temporarily after repeated probe failures"
+            ));
+            return None;
+        }
+        match reflect_observe_via(socket, signaling, peer_id).await {
+            ReflectObserveOutcome::Observed(addr) => {
+                self.reflector_breaker.record_success(peer_id);
+                *self.last_reflect_failure.lock() = None;
+                Some(addr)
+            }
+            ReflectObserveOutcome::NoObservation {
+                nonce,
+                targets,
+                reason,
+            } => {
+                let view = self
+                    .reflector_breaker
+                    .record_failure(peer_id, Instant::now());
+                *self.last_reflect_failure.lock() = Some(format!(
+                    "reflector peer {peer_id} registered the probe but never observed UDP probe packets ({reason}); tried {} target(s)",
+                    targets.len()
+                ));
+                if view.warn_now {
+                    tracing::warn!(
+                        %peer_id,
+                        failures = view.failures,
+                        breaker_opened = view.opened,
+                        targets = ?targets,
+                        reason = %reason,
+                        "in-band reflector probe timed out: reflector registered the probe but did not observe UDP packets; \
+                         reflector UDP listener may be unreachable/unmapped"
+                    );
+                }
+                let report = ReflectProbeFailureReport {
+                    nonce,
+                    reason,
+                    probed_targets: targets,
+                };
+                if let Err(error) = signaling
+                    .report_reflect_probe_failure(peer_id, report)
+                    .await
+                {
+                    tracing::debug!(
+                        ?error,
+                        %peer_id,
+                        "failed to deliver reflector probe failure report"
+                    );
+                }
+                None
+            }
+            ReflectObserveOutcome::Unavailable { reason } => {
+                let view = self
+                    .reflector_breaker
+                    .mark_degraded(peer_id, Instant::now());
+                *self.last_reflect_failure.lock() = Some(format!(
+                    "reflector peer {peer_id} declared UDP probe service unavailable ({reason})"
+                ));
+                if view.warn_now {
+                    tracing::warn!(
+                        %peer_id,
+                        %reason,
+                        "in-band reflector declared its UDP probe service degraded; skipping it for cooldown"
+                    );
+                }
+                None
+            }
+            ReflectObserveOutcome::Failed { nonce, error } => {
+                let view = self
+                    .reflector_breaker
+                    .record_failure(peer_id, Instant::now());
+                *self.last_reflect_failure.lock() = Some(format!(
+                    "reflector peer {peer_id} probe RPC failed ({error})"
+                ));
+                if view.warn_now {
+                    tracing::warn!(
+                        ?error,
+                        %peer_id,
+                        failures = view.failures,
+                        breaker_opened = view.opened,
+                        "in-band reflector probe failed at RPC layer; reflector may be unreachable or not serving reflection"
+                    );
+                }
+                if matches!(error, UdpHolePunchSignalError::Timeout) {
+                    // Best-effort feedback: if the RPC is only transiently
+                    // slow the reflector can still record the failure.
+                    let report = ReflectProbeFailureReport {
+                        nonce,
+                        reason: "reflect_probe_rpc_timeout".to_owned(),
+                        probed_targets: Vec::new(),
+                    };
+                    if let Err(report_error) = signaling
+                        .report_reflect_probe_failure(peer_id, report)
+                        .await
+                    {
+                        tracing::debug!(
+                            ?report_error,
+                            %peer_id,
+                            "failed to deliver reflector RPC timeout report"
+                        );
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    async fn collect_inband_observations(
+        &self,
+        socket: &Arc<HostUdpSocket<H>>,
+        signaling: &PeerRpcUdpHolePunchSignaling<P>,
+        reflectors: Vec<PeerId>,
+    ) -> Vec<(PeerId, SocketAddr)> {
+        let probes = reflectors
+            .into_iter()
+            .take(INBAND_REFLECT_MAX_REFLECTORS)
+            .map(|peer_id| async move {
+                let observed = self.observe_via_reflector(socket, signaling, peer_id).await;
+                (peer_id, observed)
+            });
+        futures::future::join_all(probes)
+            .await
+            .into_iter()
+            .filter_map(|(peer_id, observed)| observed.map(|addr| (peer_id, addr)))
+            .collect()
     }
 
     /// Ask an authenticated member to observe the public source address of
@@ -696,16 +1001,111 @@ where
         if !self.peer_source.p2p_policy().allows_udp() {
             return None;
         }
+        *self.last_reflect_failure.lock() = None;
         let reflectors = self.peer_source.inband_reflect_candidates().await;
         if reflectors.is_empty() {
             return None;
         }
         let signaling = PeerRpcUdpHolePunchSignaling::new(self.peer_source.clone());
         try_inband_reflectors(reflectors, |peer_id| {
-            let signaling = &signaling;
-            async move { reflect_observe_via(socket, signaling, peer_id).await }
+            self.observe_via_reflector(socket, &signaling, peer_id)
         })
         .await
+    }
+
+    /// Ask directly connected peers which IPv4 endpoint they see for us. A
+    /// reflector behind 1:1 NAT / EIP / port forwarding only knows private
+    /// interface addresses; if it dialed a peer (e.g. a public server) and
+    /// nobody dialed it, that peer's view of our connection source is the
+    /// only behavioral source of our public IPv4.
+    async fn learn_reflect_endpoint_from_direct_peers(&self) {
+        if !self.peer_source.p2p_policy().serves_reflector() {
+            return;
+        }
+        let has_known = !self.learned_reflect_ipv4s.snapshot().is_empty();
+        let now = std::time::Instant::now();
+        {
+            let mut last = self.last_reflect_peer_discovery.lock();
+            let due = match *last {
+                None => !has_known,
+                Some(previous) => {
+                    let interval = if has_known {
+                        REFLECT_PEER_DISCOVERY_REFRESH_INTERVAL
+                    } else {
+                        REFLECT_PEER_DISCOVERY_RETRY_INTERVAL
+                    };
+                    now.duration_since(previous) >= interval
+                }
+            };
+            if !due {
+                // Start the refresh timer once we have endpoint knowledge from
+                // direct callers, so the refresh fires periodically.
+                if last.is_none() {
+                    *last = Some(now);
+                }
+                return;
+            }
+            *last = Some(now);
+        }
+
+        let my_peer_id = UdpHolePunchPeerSource::local_peer_id(self.peer_source.as_ref());
+        let mut peers: Vec<PeerId> = self
+            .peer_source
+            .candidates()
+            .await
+            .into_iter()
+            .filter(|candidate| candidate.has_direct_connection && candidate.peer_id != my_peer_id)
+            .map(|candidate| candidate.peer_id)
+            .collect();
+        peers.sort_unstable();
+        peers.dedup();
+        peers.truncate(REFLECT_PEER_DISCOVERY_MAX_PEERS);
+        if peers.is_empty() {
+            return;
+        }
+
+        let peer_source = self.peer_source.clone();
+        let learned: Vec<Ipv4Addr> = futures::future::join_all(peers.into_iter().map(|peer_id| {
+            let peer_source = peer_source.clone();
+            async move { peer_source.observed_self_ipv4s_via_peer(peer_id).await }
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .filter(|ip| usable_reflect_endpoint_ipv4(*ip))
+        .collect();
+        if learned.is_empty() {
+            return;
+        }
+        tracing::debug!(
+            ?learned,
+            "reflector learned own public endpoint from directly connected peers"
+        );
+        self.learned_reflect_ipv4s.record(learned);
+    }
+
+    fn collect_reflector_listeners(&self) -> Vec<url::Url> {
+        let mut listeners: Vec<url::Url> = self
+            .local_listeners
+            .local_listener_urls()
+            .into_iter()
+            .filter(|url| url.scheme() == "udp")
+            .collect();
+        listeners.extend(
+            self.host
+                .mapped_listeners()
+                .into_iter()
+                .filter(|url| url.scheme() == "udp"),
+        );
+        listeners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        listeners.dedup();
+        listeners
+    }
+
+    fn sync_reflector_degraded(&self, degraded: bool) {
+        if self.peer_source.p2p_policy().serves_reflector() {
+            self.peer_source.set_reflector_degraded(degraded);
+        }
     }
 
     async fn validate_socket_route(
@@ -761,46 +1161,91 @@ where
     }
 
     async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<Ipv4Addr>) {
+        let listeners = self.collect_reflector_listeners();
+        // A listener bound to a concrete public IPv4 is already the
+        // authoritative reachable endpoint: no peer query, no learned cache,
+        // and no URL hint is needed.
+        if let Some(public_ip) = concrete_public_listener_ipv4(&listeners) {
+            return (listeners, vec![public_ip]);
+        }
+
+        // If no peer has told us our endpoint yet, ask direct peers what source
+        // IPv4 they observe for us. Covers relay-only topologies where nobody
+        // dials this reflector directly (e.g. it dials a public server).
+        self.learn_reflect_endpoint_from_direct_peers().await;
         let ip_list = self
             .host
             .collect_ip_addrs(&self.socket_context.clone().with_ip_version(IpVersion::V4))
             .await;
-        let mut interface_ipv4s: Vec<Ipv4Addr> = ip_list
+        // Order matters: the caller probes these in order and caps the target
+        // list, so verified reachable endpoints (learned from peers that
+        // actually dialed this node, then any host-reported public IPv4, then
+        // configured URL hints) go before local interface addresses.
+        let mut interface_ipv4s: Vec<Ipv4Addr> = self.learned_reflect_ipv4s.snapshot();
+        if let Some(public_ipv4) = ip_list.public_ipv4 {
+            let public_ipv4 = Ipv4Addr::from(public_ipv4);
+            if usable_reflect_endpoint_ipv4(public_ipv4) && !interface_ipv4s.contains(&public_ipv4)
+            {
+                interface_ipv4s.push(public_ipv4);
+            }
+        }
+        for ip in self.url_reflect_ipv4s.snapshot() {
+            if usable_reflect_endpoint_ipv4(ip) && !interface_ipv4s.contains(&ip) {
+                interface_ipv4s.push(ip);
+            }
+        }
+        let mut host_ipv4s: Vec<Ipv4Addr> = ip_list
             .interface_ipv4s
             .into_iter()
             .map(Ipv4Addr::from)
             .collect();
-        if let Some(public_ipv4) = ip_list.public_ipv4 {
-            let public_ipv4 = Ipv4Addr::from(public_ipv4);
-            if !public_ipv4.is_unspecified() {
-                interface_ipv4s.push(public_ipv4);
+        host_ipv4s.sort_unstable();
+        host_ipv4s.dedup();
+        for ip in host_ipv4s {
+            if !interface_ipv4s.contains(&ip) {
+                interface_ipv4s.push(ip);
             }
         }
-        interface_ipv4s.sort_unstable();
-        interface_ipv4s.dedup();
-
-        let mut listeners: Vec<url::Url> = self
-            .local_listeners
-            .local_listener_urls()
-            .into_iter()
-            .filter(|url| url.scheme() == "udp")
-            .collect();
-        listeners.extend(
-            self.host
-                .mapped_listeners()
-                .into_iter()
-                .filter(|url| url.scheme() == "udp"),
-        );
-        listeners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        listeners.dedup();
 
         (listeners, interface_ipv4s)
+    }
+
+    fn record_reflect_endpoint_ipv4s(&self, ipv4s: &[Ipv4Addr]) {
+        // Public listeners are authoritative; ignore peer-reported hints so a
+        // stale/malicious hint cannot outrank the real bound address.
+        if concrete_public_listener_ipv4(&self.collect_reflector_listeners()).is_some() {
+            return;
+        }
+        self.learned_reflect_ipv4s.record(ipv4s.iter().copied());
+    }
+
+    fn record_reflector_url_ipv4(&self, ip: Ipv4Addr) {
+        if usable_reflect_endpoint_ipv4(ip) {
+            self.url_reflect_ipv4s.record([ip]);
+        }
+    }
+
+    fn reflector_probe_health(&self) -> ReflectorHealthView {
+        let view = self.reflector_health.view(Instant::now());
+        self.sync_reflector_degraded(view.degraded);
+        view
+    }
+
+    fn note_reflector_probe_failure(&self, reason: &str) -> ReflectorHealthView {
+        let view = self.reflector_health.record_failure(Instant::now(), reason);
+        self.sync_reflector_degraded(view.degraded);
+        view
+    }
+
+    fn note_reflector_probe_success(&self) -> ReflectorHealthView {
+        let view = self.reflector_health.record_success(Instant::now());
+        self.sync_reflector_degraded(view.degraded);
+        view
     }
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
         self.host.bind_udp(options).await
     }
-
     async fn bind_direct_connect_udp(&self) -> anyhow::Result<Arc<Self::Socket>> {
         self.host
             .bind_udp(
@@ -887,7 +1332,9 @@ where
 
         let signaling = PeerRpcUdpHolePunchSignaling::new(self.peer_source.clone());
         let reflectors = self.peer_source.inband_reflect_candidates().await;
-        let observations = collect_inband_observations(&socket, &signaling, reflectors).await;
+        let observations = self
+            .collect_inband_observations(&socket, &signaling, reflectors)
+            .await;
 
         let mut candidates =
             host_candidates(self.host.as_ref(), &self.socket_context, local_port).await;
@@ -1312,6 +1759,21 @@ mod tests {
         assert_eq!(targets.len(), INBAND_REFLECT_MAX_TARGETS);
     }
 
+    #[test]
+    fn inband_probe_targets_keep_leading_learned_endpoint_under_cap() {
+        let listeners: Vec<url::Url> = ["udp://0.0.0.0:41990"]
+            .into_iter()
+            .map(|url| url.parse().unwrap())
+            .collect();
+        // Reflector reports its learned public endpoint first, then its
+        // container/private interfaces.
+        let mut interfaces = vec![Ipv4Addr::new(203, 0, 113, 10)];
+        interfaces.extend((0..32).map(|index| Ipv4Addr::new(172, 17, 0, index as u8 + 1)));
+        let targets = inband_probe_targets(&listeners, &interfaces);
+        assert_eq!(targets.len(), INBAND_REFLECT_MAX_TARGETS);
+        assert_eq!(targets[0], "203.0.113.10:41990".parse().unwrap());
+    }
+
     #[tokio::test]
     async fn inband_observation_bypasses_stun_mapping() {
         let observed = "198.51.100.20:40126".parse().unwrap();
@@ -1332,6 +1794,46 @@ mod tests {
         assert_eq!(resolved.mapped_addr, observed);
         assert!(resolved.port_mapping_lease.is_none());
         assert_eq!(stun.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn public_listener_short_circuits_reflector_address_discovery() {
+        let public_listener: url::Url = "udp://203.0.113.7:41990".parse().unwrap();
+        assert_eq!(
+            concrete_public_listener_ipv4(&[public_listener]),
+            Some(Ipv4Addr::new(203, 0, 113, 7))
+        );
+
+        // Wildcard, private, CGNAT and link-local listeners still need learning.
+        for url in [
+            "udp://0.0.0.0:41990",
+            "udp://192.168.1.5:41990",
+            "udp://10.0.0.2:41990",
+            "udp://100.64.1.2:41990",
+            "udp://169.254.1.2:41990",
+            "udp://reflector.example.com:41990",
+        ] {
+            let url: url::Url = url.parse().unwrap();
+            assert_eq!(
+                concrete_public_listener_ipv4(&[url.clone()]),
+                None,
+                "unexpected short circuit for {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn inband_probe_targets_put_public_listener_first() {
+        let listeners = vec![
+            "udp://0.0.0.0:41990".parse::<url::Url>().unwrap(),
+            "udp://203.0.113.7:41990".parse::<url::Url>().unwrap(),
+        ];
+        // local_reflect_addrs() short-circuits to the public listener IPv4,
+        // so that address is the first probe target and deduplicates the
+        // concrete listener entry.
+        let targets = inband_probe_targets(&listeners, &[Ipv4Addr::new(203, 0, 113, 7)]);
+        assert_eq!(targets[0], SocketAddr::from(([203, 0, 113, 7], 41990)));
+        assert_eq!(targets.len(), 1);
     }
 
     #[tokio::test]

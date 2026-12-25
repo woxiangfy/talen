@@ -12,13 +12,15 @@ use crate::{
     config::PeerId,
     connectivity::hole_punch::udp::{
         DirectCandidate, DirectCandidateKind, ExchangeDirectCandidates,
-        ExchangeDirectCandidatesResult, ReflectProbe, ReflectProbeResult, SelectPunchListener,
+        ExchangeDirectCandidatesResult, ReflectProbe, ReflectProbeFailureReport,
+        ReflectProbeResult, SelectPunchListener,
         SelectPunchListenerResponse as CoreSelectPunchListenerResponse, SendPunchPacketBothEasySym,
         SendPunchPacketBothEasySymResponse as CoreSendPunchPacketBothEasySymResponse,
         SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
         SendPunchPacketHardSymResponse as CoreSendPunchPacketHardSymResponse, UdpHolePunchInbound,
         UdpHolePunchRuntime, UdpHolePunchServer as CoreUdpHolePunchServer, UdpHolePunchSignalError,
         UdpHolePunchSignaling, UdpHolePunchTransportSink, UdpSymPunchLock,
+        usable_reflect_endpoint_ipv4,
     },
     connectivity::stun::StunInfoProvider,
     proto::{
@@ -26,6 +28,7 @@ use crate::{
         peer_rpc::{
             DirectCandidate as RpcDirectCandidate, ExchangeDirectCandidatesRequest,
             ExchangeDirectCandidatesResponse, ReflectProbeRequest, ReflectProbeResponse,
+            ReportReflectProbeFailureRequest, ReportReflectProbeFailureResponse,
             SelectPunchListenerRequest, SelectPunchListenerResponse,
             SendPunchPacketBothEasySymRequest, SendPunchPacketBothEasySymResponse,
             SendPunchPacketConeRequest, SendPunchPacketEasySymRequest,
@@ -281,6 +284,7 @@ fn both_easy_symmetric_response_to_rpc(
 /// Narrow source of peer-scoped UDP hole-punch RPC stubs.
 ///
 /// Implemented only by the sealed peer adapter in `super::peer_adapters`.
+#[async_trait]
 pub trait UdpHolePunchRpcSource: Send + Sync + 'static {
     fn local_peer_id(&self) -> PeerId;
 
@@ -288,6 +292,23 @@ pub trait UdpHolePunchRpcSource: Send + Sync + 'static {
         &self,
         dst_peer_id: PeerId,
     ) -> Box<dyn UdpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static>;
+
+    /// IPv4 endpoints this node already dials to reach `dst_peer_id` over
+    /// direct tunnels. A reflector behind 1:1 NAT / EIP / port forwarding does
+    /// not know its own public IPv4 (its interface addresses are private), so
+    /// the addresses reported by the reflector itself are not reachable; the
+    /// endpoint proven reachable by an existing direct connection is.
+    async fn reflector_endpoint_ipv4s(&self, _dst_peer_id: PeerId) -> Vec<Ipv4Addr> {
+        Vec::new()
+    }
+
+    /// Ask `peer_id` which IPv4 endpoints it currently uses to reach this
+    /// node (its dialed URL or the source address it observed for our
+    /// connection). Lets a reflector with only outbound direct connections
+    /// learn the public IPv4 that peers see.
+    async fn observed_self_ipv4s_via_peer(&self, _peer_id: PeerId) -> Vec<Ipv4Addr> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone)]
@@ -337,6 +358,18 @@ fn map_rpc_error(error: rpc_types::error::Error) -> UdpHolePunchSignalError {
         }
         other => UdpHolePunchSignalError::Transport(other.to_string()),
     }
+}
+
+/// Merge dialed reflector endpoint hints ahead of addresses already in
+/// `interface_ipv4s`, skipping unusable and duplicate entries.
+fn merge_reflector_endpoint_hints(interface_ipv4s: &mut Vec<Ipv4Addr>, hints: &[Ipv4Addr]) {
+    let mut merged = Vec::with_capacity(hints.len() + interface_ipv4s.len());
+    for ip in hints.iter().chain(interface_ipv4s.iter()) {
+        if usable_reflect_endpoint_ipv4(*ip) && !merged.contains(ip) {
+            merged.push(*ip);
+        }
+    }
+    *interface_ipv4s = merged;
 }
 
 fn missing_field(field: &str) -> UdpHolePunchSignalError {
@@ -431,6 +464,16 @@ where
         dst_peer_id: PeerId,
         request: ReflectProbe,
     ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
+        // Report the endpoints this node already dialed the reflector at. The
+        // reflector caches them as its own reachable IPv4s, so peers that can
+        // only reach it through relays still learn where to aim UDP probes.
+        let endpoint_hints: Vec<Ipv4Addr> = self
+            .rpc_source
+            .reflector_endpoint_ipv4s(dst_peer_id)
+            .await
+            .into_iter()
+            .filter(|ip| usable_reflect_endpoint_ipv4(*ip))
+            .collect();
         let response = self
             .rpc_stub(dst_peer_id)
             .reflect_probe(
@@ -438,6 +481,10 @@ where
                 ReflectProbeRequest {
                     nonce: request.nonce.to_vec(),
                     timeout_ms: request.timeout_ms,
+                    reflector_endpoint_ipv4s: endpoint_hints
+                        .iter()
+                        .map(|ip| (*ip).into())
+                        .collect(),
                 },
             )
             .await
@@ -448,15 +495,43 @@ where
                 "reflect probe response nonce mismatch".into(),
             ));
         }
+        let mut interface_ipv4s: Vec<Ipv4Addr> = Vec::new();
+        merge_reflector_endpoint_hints(&mut interface_ipv4s, &endpoint_hints);
+        for ip in response.interface_ipv4s.into_iter().map(Ipv4Addr::from) {
+            if usable_reflect_endpoint_ipv4(ip) && !interface_ipv4s.contains(&ip) {
+                interface_ipv4s.push(ip);
+            }
+        }
         Ok(ReflectProbeResult {
             udp_listeners: response.udp_listeners.into_iter().map(Into::into).collect(),
-            interface_ipv4s: response
-                .interface_ipv4s
-                .into_iter()
-                .map(Ipv4Addr::from)
-                .collect(),
+            interface_ipv4s,
             observed: response.observed.map(SocketAddr::from),
+            udp_probe_degraded: response.udp_probe_degraded,
+            degraded_reason: response.unstable_reason,
         })
+    }
+
+    async fn report_reflect_probe_failure(
+        &self,
+        dst_peer_id: PeerId,
+        report: ReflectProbeFailureReport,
+    ) -> Result<(), UdpHolePunchSignalError> {
+        let controller = BaseController {
+            timeout_ms: 800,
+            ..Default::default()
+        };
+        self.rpc_stub(dst_peer_id)
+            .report_reflect_probe_failure(
+                controller,
+                ReportReflectProbeFailureRequest {
+                    nonce: report.nonce.to_vec(),
+                    reason: report.reason,
+                    probed_targets: report.probed_targets.into_iter().map(Into::into).collect(),
+                },
+            )
+            .await
+            .map_err(map_rpc_error)?;
+        Ok(())
     }
 
     async fn exchange_direct_candidates(
@@ -510,6 +585,10 @@ where
     R: UdpHolePunchRuntime,
     T: UdpHolePunchTransportSink + 'static,
 {
+    pub(super) fn runtime(&self) -> &Arc<R> {
+        self.inner.runtime()
+    }
+
     pub(super) fn new(
         stun: Arc<dyn StunInfoProvider>,
         transport_sink: Arc<T>,
@@ -675,6 +754,14 @@ where
         self.inner.reflect_probe(owner, request).await
     }
 
+    async fn report_reflect_probe_failure(
+        &self,
+        owner: u32,
+        report: ReflectProbeFailureReport,
+    ) -> Result<super::ReflectorHealthView, UdpHolePunchSignalError> {
+        self.inner.report_reflect_probe_failure(owner, report).await
+    }
+
     async fn exchange_direct_candidates(
         &self,
         owner: u32,
@@ -784,6 +871,11 @@ where
             ReflectProbe {
                 nonce,
                 timeout_ms: input.timeout_ms,
+                reflector_endpoint_ipv4s: input
+                    .reflector_endpoint_ipv4s
+                    .into_iter()
+                    .map(Ipv4Addr::from)
+                    .collect(),
             },
         )
         .await
@@ -794,6 +886,38 @@ where
             udp_listeners: result.udp_listeners.into_iter().map(Into::into).collect(),
             interface_ipv4s: result.interface_ipv4s.into_iter().map(Into::into).collect(),
             observed: result.observed.map(Into::into),
+            udp_probe_degraded: result.udp_probe_degraded,
+            unstable_reason: result.degraded_reason,
+        })
+    }
+
+    async fn report_reflect_probe_failure(
+        &self,
+        controller: Self::Controller,
+        input: ReportReflectProbeFailureRequest,
+    ) -> rpc_types::error::Result<ReportReflectProbeFailureResponse> {
+        self.allow_rpc_request(&controller)?;
+        let owner = input_non_owner_error(&controller)?;
+        let nonce = parse_inband_probe_nonce(&input.nonce)
+            .ok_or(anyhow::anyhow!("reflect probe nonce must be 16 bytes"))?;
+        let view = UdpHolePunchInbound::report_reflect_probe_failure(
+            self,
+            owner,
+            ReflectProbeFailureReport {
+                nonce,
+                reason: input.reason,
+                probed_targets: input
+                    .probed_targets
+                    .into_iter()
+                    .map(SocketAddr::from)
+                    .collect(),
+            },
+        )
+        .await
+        .map_err(signal_error_to_rpc_error)?;
+        Ok(ReportReflectProbeFailureResponse {
+            degraded: view.degraded,
+            unstable_reason: view.degraded_reason,
         })
     }
 
@@ -1275,5 +1399,55 @@ mod tests {
             };
             assert_eq!(error.to_string(), expected_message);
         }
+    }
+
+    struct HintingRpcSource {
+        hints: Vec<Ipv4Addr>,
+    }
+
+    #[async_trait]
+    impl UdpHolePunchRpcSource for HintingRpcSource {
+        fn local_peer_id(&self) -> PeerId {
+            1
+        }
+
+        fn rpc_stub(
+            &self,
+            _dst_peer_id: PeerId,
+        ) -> Box<dyn UdpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static> {
+            unreachable!("hint source is only queried through reflector_endpoint_ipv4s")
+        }
+
+        async fn reflector_endpoint_ipv4s(&self, _dst_peer_id: PeerId) -> Vec<Ipv4Addr> {
+            self.hints.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn reflector_endpoint_hints_merge_into_reported_addresses() {
+        let source = HintingRpcSource {
+            hints: vec![
+                Ipv4Addr::new(10, 0, 0, 5),
+                Ipv4Addr::new(203, 0, 113, 10),
+                Ipv4Addr::new(127, 0, 0, 1),
+                Ipv4Addr::new(203, 0, 113, 10),
+            ],
+        };
+        let hints: Vec<Ipv4Addr> = source
+            .reflector_endpoint_ipv4s(7)
+            .await
+            .into_iter()
+            .filter(|ip| usable_reflect_endpoint_ipv4(*ip))
+            .collect();
+        let mut reported = vec![Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(192, 168, 1, 5)];
+        merge_reflector_endpoint_hints(&mut reported, &hints);
+        assert_eq!(
+            reported,
+            vec![
+                Ipv4Addr::new(10, 0, 0, 5),
+                Ipv4Addr::new(203, 0, 113, 10),
+                Ipv4Addr::new(192, 168, 1, 5),
+            ]
+        );
     }
 }

@@ -94,6 +94,10 @@ pub struct P2pConfig {
     pub fallback: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_port_mapping: Option<bool>,
+    /// Optional HTTP(S) endpoints queried by a reflector to obtain its own
+    /// public IPv4 as a low-priority hint (only valid with mode reflector/both).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflector_public_ip_urls: Option<Vec<String>>,
 }
 
 impl P2pConfig {
@@ -121,6 +125,9 @@ impl P2pConfig {
         }
         if self.udp_port_mapping == Some(false) {
             out.udp_port_mapping = Some(false);
+        }
+        if self.mode.map(P2pMode::serves_reflector).unwrap_or(false) {
+            out.reflector_public_ip_urls = self.reflector_public_ip_urls.clone();
         }
         out
     }
@@ -246,6 +253,8 @@ impl P2pPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct P2pResolution {
     pub policy: P2pPolicy,
+    /// Validated HTTPS URLs a reflector may query for its own public IPv4.
+    pub reflector_public_ip_urls: Vec<String>,
     /// Human-readable diagnostics to log at `warn` level (legacy downgrades).
     pub warnings: Vec<String>,
     /// Whether the policy was derived from legacy flags instead of `[p2p]`.
@@ -290,9 +299,11 @@ pub fn resolve_p2p_policy(
     let legacy_present = legacy_p2p_flags_present(raw_patch);
 
     if let Some(cfg) = p2p {
-        let policy = resolve_explicit(cfg, has_udp_listener, tcp_build_supported, upnp_supported)?;
+        let (policy, reflector_public_ip_urls) =
+            resolve_explicit(cfg, has_udp_listener, tcp_build_supported, upnp_supported)?;
         return Ok(P2pResolution {
             policy,
+            reflector_public_ip_urls,
             warnings: Vec::new(),
             legacy_mapped: false,
             legacy_ignored: legacy_present,
@@ -350,6 +361,7 @@ pub fn resolve_p2p_policy(
     let udp_port_mapping = !raw_flags.disable_upnp;
 
     Ok(P2pResolution {
+        reflector_public_ip_urls: Vec::new(),
         policy: P2pPolicy {
             mode,
             udp_method,
@@ -365,12 +377,48 @@ pub fn resolve_p2p_policy(
     })
 }
 
+const MAX_REFLECTOR_PUBLIC_IP_URLS: usize = 4;
+
+fn resolve_reflector_public_ip_urls(cfg: &P2pConfig, mode: P2pMode) -> anyhow::Result<Vec<String>> {
+    let Some(urls) = cfg.reflector_public_ip_urls.as_ref() else {
+        return Ok(Vec::new());
+    };
+    if !mode.serves_reflector() {
+        bail!(
+            "reflector_public_ip_urls requires mode \"reflector\" or \"both\"; \
+             remove the field or change mode"
+        );
+    }
+    let mut normalized = Vec::new();
+    for raw in urls {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            bail!("reflector_public_ip_urls must not contain empty entries");
+        }
+        let url = url::Url::parse(raw)
+            .map_err(|error| anyhow!("invalid reflector_public_ip_urls entry `{raw}`: {error}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            bail!("reflector_public_ip_urls entry `{raw}` must be an http or https URL");
+        }
+        if url.host_str().is_none() {
+            bail!("reflector_public_ip_urls entry `{raw}` is missing a host");
+        }
+        if !normalized.iter().any(|existing| existing == raw) {
+            normalized.push(raw.to_owned());
+        }
+    }
+    if normalized.len() > MAX_REFLECTOR_PUBLIC_IP_URLS {
+        bail!("reflector_public_ip_urls accepts at most {MAX_REFLECTOR_PUBLIC_IP_URLS} entries");
+    }
+    Ok(normalized)
+}
+
 fn resolve_explicit(
     cfg: &P2pConfig,
     has_udp_listener: bool,
     tcp_build_supported: bool,
     upnp_supported: bool,
-) -> anyhow::Result<P2pPolicy> {
+) -> anyhow::Result<(P2pPolicy, Vec<String>)> {
     let mode = cfg.mode.unwrap_or(P2pMode::Off);
     let allows_direct = mode.allows_direct();
 
@@ -426,15 +474,20 @@ fn resolve_explicit(
         );
     }
 
-    Ok(P2pPolicy {
-        mode,
-        udp_method,
-        tcp_method,
-        preconnect,
-        fallback,
-        // Host capability is an upper bound; legacy `disable_upnp` stays ignored.
-        udp_port_mapping: upnp_supported && cfg.udp_port_mapping.unwrap_or(true),
-    })
+    let reflector_public_ip_urls = resolve_reflector_public_ip_urls(cfg, mode)?;
+
+    Ok((
+        P2pPolicy {
+            mode,
+            udp_method,
+            tcp_method,
+            preconnect,
+            fallback,
+            // Host capability is an upper bound; legacy `disable_upnp` stays ignored.
+            udp_port_mapping: upnp_supported && cfg.udp_port_mapping.unwrap_or(true),
+        },
+        reflector_public_ip_urls,
+    ))
 }
 
 #[cfg(test)]
@@ -790,6 +843,7 @@ udp_port_mapping = false
             preconnect: Some(false),
             fallback: Some(true),
             udp_port_mapping: Some(true),
+            ..Default::default()
         };
         assert_eq!(
             noisy.normalized_for_dump(),
@@ -806,6 +860,7 @@ udp_port_mapping = false
             preconnect: Some(false),
             fallback: Some(true),
             udp_port_mapping: Some(true),
+            ..Default::default()
         };
         assert_eq!(
             direct_defaults.normalized_for_dump(),
@@ -822,8 +877,96 @@ udp_port_mapping = false
             preconnect: Some(true),
             fallback: Some(false),
             udp_port_mapping: Some(false),
+            ..Default::default()
         };
         assert_eq!(explicit.normalized_for_dump(), explicit);
+    }
+
+    #[test]
+    fn reflector_public_ip_urls_accept_both_schemes_and_require_reflector_mode() {
+        let mut cfg = config(P2pMode::Reflector);
+        cfg.reflector_public_ip_urls = Some(vec![
+            "https://api.example.com/ip".to_owned(),
+            "http://api.example.com/ip".to_owned(),
+            "https://api.example.com/ip".to_owned(),
+            "https://backup.example.com/ip".to_owned(),
+        ]);
+        let resolved = resolve(
+            Some(&cfg),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.reflector_public_ip_urls,
+            vec![
+                "https://api.example.com/ip".to_owned(),
+                "http://api.example.com/ip".to_owned(),
+                "https://backup.example.com/ip".to_owned()
+            ]
+        );
+
+        let mut direct = config(P2pMode::Direct);
+        direct.reflector_public_ip_urls = Some(vec!["https://api.example.com/ip".to_owned()]);
+        assert!(
+            resolve(
+                Some(&direct),
+                &Flags::default(),
+                &FlagsPatch::default(),
+                true,
+                false
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("requires mode")
+        );
+
+        let mut bad_scheme = config(P2pMode::Both);
+        bad_scheme.reflector_public_ip_urls = Some(vec!["ftp://api.example.com/ip".to_owned()]);
+        assert!(
+            resolve(
+                Some(&bad_scheme),
+                &Flags::default(),
+                &FlagsPatch::default(),
+                true,
+                false
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("http")
+        );
+
+        let mut empty = config(P2pMode::Reflector);
+        empty.reflector_public_ip_urls = Some(vec!["  ".to_owned()]);
+        assert!(
+            resolve(
+                Some(&empty),
+                &Flags::default(),
+                &FlagsPatch::default(),
+                true,
+                false
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("empty")
+        );
+    }
+
+    #[test]
+    fn normalized_dump_keeps_reflector_public_ip_urls_only_for_reflector() {
+        let mut cfg = config(P2pMode::Reflector);
+        cfg.reflector_public_ip_urls = Some(vec!["https://api.example.com/ip".to_owned()]);
+        let dumped = cfg.normalized_for_dump();
+        assert_eq!(
+            dumped.reflector_public_ip_urls,
+            cfg.reflector_public_ip_urls
+        );
+
+        let mut off = config(P2pMode::Off);
+        off.reflector_public_ip_urls = Some(vec!["https://api.example.com/ip".to_owned()]);
+        assert!(off.normalized_for_dump().reflector_public_ip_urls.is_none());
     }
 
     #[test]

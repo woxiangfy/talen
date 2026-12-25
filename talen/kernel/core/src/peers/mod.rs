@@ -6,6 +6,7 @@ pub(crate) mod conn;
 pub mod context;
 pub mod error;
 pub mod foreign_network;
+pub(crate) mod observed_endpoint;
 pub mod peer_center;
 pub mod peer_manager;
 pub(crate) mod peer_rpc;

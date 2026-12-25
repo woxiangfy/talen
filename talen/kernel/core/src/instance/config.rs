@@ -330,6 +330,7 @@ impl CoreInstanceConfig {
                 access_control: access_control.clone(),
                 e2e: e2e.clone(),
                 p2p,
+                reflector_public_ip_urls: p2p_resolution.reflector_public_ip_urls.clone(),
             });
         if let Some(access_control) = &access_control {
             let policy_enabled =

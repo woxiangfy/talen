@@ -80,6 +80,7 @@ pub struct PeerRuntimeSnapshotInput {
     pub access_control: Option<crate::config::AccessControlConfig>,
     pub e2e: crate::config::E2eConfig,
     pub p2p: crate::config::P2pPolicy,
+    pub reflector_public_ip_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -130,6 +131,7 @@ impl PeerRuntimeSnapshot {
             access_control,
             e2e,
             p2p,
+            reflector_public_ip_urls,
         } = input;
         let feature_flags = PeerFeatureFlag {
             kcp_input: !flags.disable_kcp_input,
@@ -193,6 +195,7 @@ impl PeerRuntimeSnapshot {
             hmac_secret_digest,
             access_control,
             p2p,
+            reflector_public_ip_urls,
             e2e,
         }
     }
@@ -269,6 +272,7 @@ pub(crate) struct CorePeerContextAdapters {
 pub(crate) struct CorePeerContext {
     config: CoreRuntimeConfigStore,
     avoid_relay_data_preference: AtomicBool,
+    inband_reflector_degraded: AtomicBool,
     stun_info_source: Option<Arc<dyn PeerStunInfoSource>>,
     public_ipv6_state: Arc<dyn PeerPublicIpv6State>,
     limiter_state: Mutex<CoreLimiterState>,
@@ -344,6 +348,7 @@ impl CorePeerContext {
         Self {
             config,
             avoid_relay_data_preference,
+            inband_reflector_degraded: AtomicBool::new(false),
             stun_info_source: adapters.stun_info_source,
             public_ipv6_state,
             limiter_state: Mutex::new(CoreLimiterState::default()),
@@ -622,6 +627,14 @@ pub(crate) trait PeerContext: Send + Sync {
         PeerFeatureFlag::default()
     }
 
+    fn reflector_public_ip_urls(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn set_inband_reflector_degraded(&self, _degraded: bool) -> bool {
+        false
+    }
+
     fn set_avoid_relay_data_preference(&self, _avoid_relay_data: bool) -> bool {
         false
     }
@@ -840,7 +853,19 @@ impl PeerContext for CorePeerContext {
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
         flags.require_e2e = snapshot.e2e.require;
+        flags.inband_reflector_degraded = self.inband_reflector_degraded.load(Ordering::Acquire);
         flags
+    }
+
+    fn reflector_public_ip_urls(&self) -> Vec<String> {
+        self.snapshot().reflector_public_ip_urls.clone()
+    }
+
+    fn set_inband_reflector_degraded(&self, degraded: bool) -> bool {
+        let before = self
+            .inband_reflector_degraded
+            .swap(degraded, Ordering::AcqRel);
+        before != degraded
     }
 
     fn set_avoid_relay_data_preference(&self, avoid_relay_data: bool) -> bool {
@@ -1100,6 +1125,7 @@ pub(crate) mod tests {
             max_direct_conns_per_peer_in_foreign_network: 5,
             hmac_secret_digest: true,
             e2e: crate::config::E2eConfig::default(),
+            reflector_public_ip_urls: Vec::new(),
         }
     }
 
@@ -1221,6 +1247,30 @@ pub(crate) mod tests {
         assert!(context.require_e2e());
         assert!(context.e2e_config().require);
         assert!(context.feature_flags().require_e2e);
+    }
+
+    #[test]
+    fn reflector_degraded_flag_and_public_ip_urls_are_projected() {
+        let mut input = host_snapshot_input(Flags::default(), None);
+        input.reflector_public_ip_urls = vec!["https://api.example.com/ip".to_owned()];
+        let snapshot = PeerRuntimeSnapshot::from_host_input(input);
+        let context = CorePeerContext::new(
+            CoreRuntimeConfigStore::new(CoreRuntimeConfig::default(), Arc::new(snapshot.clone())),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+        assert_eq!(
+            context.reflector_public_ip_urls(),
+            vec!["https://api.example.com/ip".to_owned()]
+        );
+        assert_eq!(snapshot.reflector_public_ip_urls.len(), 1);
+
+        assert!(!context.feature_flags().inband_reflector_degraded);
+        assert!(PeerContext::set_inband_reflector_degraded(&context, true));
+        assert!(context.feature_flags().inband_reflector_degraded);
+        assert!(!PeerContext::set_inband_reflector_degraded(&context, true));
+        assert!(PeerContext::set_inband_reflector_degraded(&context, false));
+        assert!(!context.feature_flags().inband_reflector_degraded);
     }
 
     #[test]

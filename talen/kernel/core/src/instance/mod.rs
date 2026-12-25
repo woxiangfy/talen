@@ -378,6 +378,35 @@ where
     }
 }
 
+#[cfg(feature = "endpoint-discovery")]
+struct HttpReflectorPublicIpFetcher<H> {
+    host: Arc<H>,
+    dns: Arc<dyn DnsResolver>,
+}
+
+#[cfg(feature = "endpoint-discovery")]
+#[async_trait::async_trait]
+impl<H> crate::connectivity::hole_punch::udp::ReflectorPublicIpFetcher
+    for HttpReflectorPublicIpFetcher<H>
+where
+    H: crate::socket::tcp::VirtualTcpSocketFactory + Send + Sync + 'static,
+{
+    async fn fetch_ipv4(&self, url: &Url) -> anyhow::Result<std::net::Ipv4Addr> {
+        let body = crate::connectivity::manual::discovery::fetch_url_text(
+            self.host.clone(),
+            self.dns.clone(),
+            url.clone(),
+            std::time::Duration::from_secs(2),
+            String::new(),
+            crate::socket::SocketContext::default(),
+        )
+        .await?;
+        body.trim()
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| anyhow::anyhow!("public IP probe URL did not return a bare IPv4 address"))
+    }
+}
+
 struct CoreStunPeerInfoSource(Arc<dyn StunInfoProvider>);
 
 impl PeerStunInfoSource for CoreStunPeerInfoSource {
@@ -706,6 +735,17 @@ where
         } else {
             None
         };
+        #[cfg(feature = "endpoint-discovery")]
+        let reflector_public_ip_fetcher: Option<
+            Arc<dyn crate::connectivity::hole_punch::udp::ReflectorPublicIpFetcher>,
+        > = Some(Arc::new(HttpReflectorPublicIpFetcher {
+            host: host.clone(),
+            dns: dns.clone(),
+        }));
+        #[cfg(not(feature = "endpoint-discovery"))]
+        let reflector_public_ip_fetcher: Option<
+            Arc<dyn crate::connectivity::hole_punch::udp::ReflectorPublicIpFetcher>,
+        > = None;
         let udp_hole_punch = stun
             .as_ref()
             .zip(protocol.as_ref())
@@ -720,6 +760,7 @@ where
                     protocol.clone(),
                     inband_reflect.clone(),
                     running_listeners.clone(),
+                    reflector_public_ip_fetcher.clone(),
                 )
             });
         let proxy_cidr_table = Arc::new(ProxyCidrTable::from_snapshot(proxy_cidr_snapshot(

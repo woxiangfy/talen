@@ -237,6 +237,10 @@ pub struct PeerRuntimeSnapshot {
     /// Effective P2P / direct-connect policy for this network context.
     #[serde(default)]
     pub p2p: P2pPolicy,
+    /// Validated HTTP(S) URLs a reflector may query for its own public IPv4
+    /// (low-priority hint only; empty disables URL probing).
+    #[serde(default)]
+    pub reflector_public_ip_urls: Vec<String>,
     /// E2E policy for this network context. Foreign contexts always carry the
     /// default (disabled) configuration.
     pub e2e: E2eConfig,
@@ -258,6 +262,7 @@ impl PeerRuntimeSnapshot {
             hmac_secret_digest: false,
             access_control: None,
             p2p,
+            reflector_public_ip_urls: Vec::new(),
             e2e: E2eConfig::default(),
         }
     }

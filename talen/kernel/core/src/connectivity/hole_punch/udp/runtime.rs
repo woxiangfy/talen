@@ -1,12 +1,14 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use tokio::sync::watch;
 
 use super::super::{HolePunchTunnelSink, port_mapping::UdpPortMappingLease};
+use super::reflector_health::ReflectorHealthView;
 
 use crate::{
     config::P2pPolicy,
@@ -242,6 +244,98 @@ pub enum UdpHolePunchSignalError {
 pub struct ReflectProbe {
     pub nonce: InbandProbeNonce,
     pub timeout_ms: u32,
+    /// IPv4 endpoints the caller already reached this node at (dialed direct
+    /// tunnel endpoints). The reflector records them as its own reachable
+    /// addresses; see `UdpHolePunchRuntime::record_reflect_endpoint_ipv4s`.
+    pub reflector_endpoint_ipv4s: Vec<Ipv4Addr>,
+}
+
+/// Maximum number of learned self endpoint IPv4s a runtime remembers.
+pub const MAX_LEARNED_REFLECT_ENDPOINT_IPV4S: usize = 4;
+
+/// Whether `ip` can be handed out / probed as a reflector endpoint: rejects
+/// unspecified, loopback, multicast and broadcast addresses.
+pub fn usable_reflect_endpoint_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast()
+}
+
+/// How long a learned reflector endpoint hint stays usable before it is
+/// forgotten. A public node whose IP changes is re-learned from fresh peer
+/// reports / hints well before this window expires.
+pub(crate) const LEARNED_REFLECT_ENDPOINT_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Copy)]
+struct LearnedReflectEndpoint {
+    ip: Ipv4Addr,
+    recorded_at: Instant,
+}
+
+/// Bounded set of IPv4 endpoints that authenticated peers reported they
+/// reached this node at, most recently reported first.
+///
+/// A reflector behind 1:1 NAT / EIP / port forwarding only sees private
+/// interface addresses locally. Any authenticated peer that dialed its public
+/// endpoint knows the reachable IPv4 and reports it with `ReflectProbe`; the
+/// reflector keeps it here and returns it from `local_reflect_addrs()` so
+/// peers without a direct path to it can still aim UDP probes at its listener.
+/// Entries also expire (see [`LEARNED_REFLECT_ENDPOINT_TTL`]) so a rotated
+/// public IP is not probed forever.
+#[derive(Debug, Default)]
+pub struct LearnedReflectEndpointIpv4s {
+    inner: parking_lot::RwLock<Vec<LearnedReflectEndpoint>>,
+}
+
+impl LearnedReflectEndpointIpv4s {
+    pub fn record(&self, ipv4s: impl IntoIterator<Item = Ipv4Addr>) {
+        let usable: Vec<Ipv4Addr> = ipv4s
+            .into_iter()
+            .filter(|ip| usable_reflect_endpoint_ipv4(*ip))
+            .collect();
+        if usable.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self.inner.write();
+        // Iterate in reverse so the first hint ends up at index 0.
+        for ip in usable.into_iter().rev() {
+            guard.retain(|existing| existing.ip != ip);
+            guard.insert(
+                0,
+                LearnedReflectEndpoint {
+                    ip,
+                    recorded_at: now,
+                },
+            );
+        }
+        guard.truncate(MAX_LEARNED_REFLECT_ENDPOINT_IPV4S);
+    }
+
+    pub fn snapshot(&self) -> Vec<Ipv4Addr> {
+        self.snapshot_at(Instant::now())
+    }
+
+    pub(crate) fn snapshot_at(&self, now: Instant) -> Vec<Ipv4Addr> {
+        let mut guard = self.inner.write();
+        guard.retain(|entry| now.duration_since(entry.recorded_at) < LEARNED_REFLECT_ENDPOINT_TTL);
+        guard.iter().map(|entry| entry.ip).collect()
+    }
+}
+
+/// Fetches this reflector's public IPv4 from a configured HTTP(S) URL
+/// (implemented by the host-facing instance layer, which owns the TCP socket
+/// factory and DNS resolver).
+#[async_trait]
+pub trait ReflectorPublicIpFetcher: Send + Sync + 'static {
+    async fn fetch_ipv4(&self, url: &url::Url) -> anyhow::Result<Ipv4Addr>;
+}
+
+/// Caller feedback sent to a reflector after a registered probe was never
+/// observed over UDP.
+#[derive(Debug, Clone)]
+pub struct ReflectProbeFailureReport {
+    pub nonce: InbandProbeNonce,
+    pub reason: String,
+    pub probed_targets: Vec<SocketAddr>,
 }
 
 /// Reply to [`ReflectProbe`]: the responder's UDP listener ports / interface
@@ -251,6 +345,10 @@ pub struct ReflectProbeResult {
     pub udp_listeners: Vec<url::Url>,
     pub interface_ipv4s: Vec<Ipv4Addr>,
     pub observed: Option<SocketAddr>,
+    /// Responder declares it is temporarily not offering the UDP probe
+    /// service (sustained inbound probe failures). Callers should skip it.
+    pub udp_probe_degraded: bool,
+    pub degraded_reason: String,
 }
 
 pub fn should_blacklist_signal_error(error: &UdpHolePunchSignalError) -> bool {
@@ -299,6 +397,15 @@ pub trait UdpHolePunchSignaling: Send + Sync {
         ))
     }
 
+    /// Best-effort feedback: the registered probe was never observed over UDP.
+    async fn report_reflect_probe_failure(
+        &self,
+        _dst_peer_id: crate::config::PeerId,
+        _report: ReflectProbeFailureReport,
+    ) -> Result<(), UdpHolePunchSignalError> {
+        Ok(())
+    }
+
     /// Exchange direct candidate lists and check credentials (Phase 2).
     async fn exchange_direct_candidates(
         &self,
@@ -345,6 +452,18 @@ pub trait UdpHolePunchInbound: Send + Sync {
         _owner: u32,
         _request: ReflectProbe,
     ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
+        Err(UdpHolePunchSignalError::RemoteRejected(
+            "in-band reflection not supported".into(),
+        ))
+    }
+
+    /// Handle a caller's probe failure report for `owner`: aggregate it and
+    /// return the resulting health view so the RPC layer can reply.
+    async fn report_reflect_probe_failure(
+        &self,
+        _owner: u32,
+        _report: ReflectProbeFailureReport,
+    ) -> Result<ReflectorHealthView, UdpHolePunchSignalError> {
         Err(UdpHolePunchSignalError::RemoteRejected(
             "in-band reflection not supported".into(),
         ))
@@ -451,6 +570,15 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
     async fn inband_reflect_candidates(&self) -> Vec<crate::config::PeerId> {
         Vec::new()
     }
+
+    /// Reflector health declaration: `true` when this node has detected
+    /// sustained inbound UDP probe failures and temporarily stops serving.
+    fn set_reflector_degraded(&self, _degraded: bool) {}
+
+    /// Optional HTTPS endpoints queried for this reflector's own public IPv4.
+    fn reflector_public_ip_urls(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[async_trait]
@@ -477,6 +605,30 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
     /// reflecting for this node, so it can aim probes back here.
     async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<Ipv4Addr>) {
         (Vec::new(), Vec::new())
+    }
+
+    /// Remember IPv4 endpoints an authenticated peer reported it reached this
+    /// node at. Later [`Self::local_reflect_addrs`] replies include them so
+    /// relay-only callers can aim probes at this reflector's real endpoint.
+    fn record_reflect_endpoint_ipv4s(&self, _ipv4s: &[Ipv4Addr]) {}
+
+    /// Remember a low-priority public IPv4 hint obtained from a configured
+    /// public-IP probe URL (reflector role only).
+    fn record_reflector_url_ipv4(&self, _ip: Ipv4Addr) {}
+
+    /// Current reflector health declaration (default: healthy).
+    fn reflector_probe_health(&self) -> ReflectorHealthView {
+        ReflectorHealthView::default()
+    }
+
+    /// Record an inbound-UDP-probe failure report and return the new view.
+    fn note_reflector_probe_failure(&self, _reason: &str) -> ReflectorHealthView {
+        ReflectorHealthView::default()
+    }
+
+    /// Record a successful UDP observation, clearing failures/degradation.
+    fn note_reflector_probe_success(&self) -> ReflectorHealthView {
+        ReflectorHealthView::default()
     }
 
     /// Bind a candidate check socket for `local` and derive the local
@@ -698,5 +850,51 @@ mod tests {
         assert!(!guard_dropped.load(Ordering::Relaxed));
         drop(tunnel);
         assert!(guard_dropped.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn learned_reflect_endpoints_keep_newest_usable_hints_first() {
+        let learned = LearnedReflectEndpointIpv4s::default();
+        assert!(learned.snapshot().is_empty());
+
+        learned.record([
+            Ipv4Addr::new(203, 0, 113, 10),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(0, 0, 0, 0),
+            Ipv4Addr::new(255, 255, 255, 255),
+            Ipv4Addr::new(203, 0, 113, 10),
+        ]);
+        assert_eq!(learned.snapshot(), vec![Ipv4Addr::new(203, 0, 113, 10)]);
+
+        // Re-reporting an existing hint refreshes it to the front.
+        learned.record([Ipv4Addr::new(198, 51, 100, 7)]);
+        learned.record([Ipv4Addr::new(203, 0, 113, 10)]);
+        assert_eq!(
+            learned.snapshot(),
+            vec![
+                Ipv4Addr::new(203, 0, 113, 10),
+                Ipv4Addr::new(198, 51, 100, 7)
+            ]
+        );
+
+        // The set stays bounded, evicting the oldest entries.
+        for index in 0..(MAX_LEARNED_REFLECT_ENDPOINT_IPV4S + 2) {
+            learned.record([Ipv4Addr::new(192, 0, 2, index as u8 + 1)]);
+        }
+        let snapshot = learned.snapshot();
+        assert_eq!(snapshot.len(), MAX_LEARNED_REFLECT_ENDPOINT_IPV4S);
+        assert_eq!(snapshot[0], Ipv4Addr::new(192, 0, 2, 6));
+        assert!(!snapshot.contains(&Ipv4Addr::new(203, 0, 113, 10)));
+
+        // Hints expire so a rotated public IP is not probed forever.
+        let now = Instant::now();
+        let fresh = LearnedReflectEndpointIpv4s::default();
+        fresh.record([Ipv4Addr::new(203, 0, 113, 20)]);
+        assert_eq!(fresh.snapshot_at(now), vec![Ipv4Addr::new(203, 0, 113, 20)]);
+        assert!(
+            fresh
+                .snapshot_at(now + LEARNED_REFLECT_ENDPOINT_TTL + Duration::from_secs(1))
+                .is_empty()
+        );
     }
 }

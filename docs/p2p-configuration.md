@@ -30,6 +30,7 @@
 | `preconnect` | `false` | `false`：只有本机向某对端发过业务数据后 30 秒内才为该对端打洞（握手、保活、入站不算）；`true`：后台每 5 秒扫描，为所有可用对端提前打洞 |
 | `fallback` | `true` | `true`：直连不可用时照常经中继发送；`false`：该消息直接丢弃、不回落中继（慎用） |
 | `udp_port_mapping` | `true` | 是否允许向本地网关自动申请 UDP 端口映射（UPnP-IGD / NAT-PMP）；仅 `mode` 含 `direct` 且 `udp_method = true` 时生效 |
+| `reflector_public_ip_urls` | 空（关闭） | 仅 `mode` 含 `reflector` 可用。最多 4 个 HTTP(S) URL（`http://` 与 `https://` 均可，由用户自行选择），反射点每 5 分钟 GET 一次、要求响应体是单个公网 IPv4，用作自身公网地址的**低优先级兜底提示**（排在直连 peer 行为观测和 `public_ipv4` 之后、网卡地址之前）。非 reflector 模式配置或非法 URL 会启动失败。启用即表示本机主动访问该 URL，可能向对方暴露自身出口 IP |
 
 ## 4. 示例
 
@@ -44,6 +45,8 @@ mode = "direct"
 listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
 [p2p]
 mode = "reflector"
+# 可选：反射点自身公网 IP 兜底探测（http/https 均可，返回单个 IPv4），仅纯中继拓扑且无直连 peer 时需要
+# reflector_public_ip_urls = ["https://api.example.com/ip"]
 
 # 两者兼有；例如关闭自动端口映射、并后台预建连
 [p2p]
@@ -76,6 +79,9 @@ p2p: mode=direct udp_method=true tcp_method=false preconnect=false fallback=true
 ```
 
 - 没直连：两端 `mode` 是否都含 `direct`、同一手段是否都启用、网内是否有公网 `mode` 含 `reflector` 的节点且有可达的 `udp://` listener。
+- 反射点在 NAT / EIP 后自己不知道公网 IP 时，会从能直连到它的成员上报的拨通端点学习（`ReflectProbe` 请求携带端点提示，缓存 10 分钟过期，公网 IP 变更会自动收敛），也会主动向自己直连的 peer 查询对方观测到的本机连接源地址（`PeerEndpointObservationRpc`）；因此只需反射点与网内任意 peer 有一条直连隧道（包括反射点主动拨出连到公网服务器），纯中继访问反射点的成员也能拿到可达公网目标。也可配置 `reflector_public_ip_urls` 让反射点周期性请求 HTTP(S) 探测网址获取自身出口 IPv4 作为低优先级兜底。
+- 如果 `udp://` listener 直接监听的是具体公网 IPv4（如 `udp://203.0.113.5:41990`），反射点直接以该地址为准，不再向 peer 查询或使用任何缓存/URL 提示；调用方仍会发 UDP 探测包，因为那是测调用方自己的 NAT 映射。
+- 探测故障闭环：调用方登记成功但多轮内未收到 UDP 探测（超时）时，会向反射点上报 `ReportReflectProbeFailure`，并在本地记 warning、连续失败 3 次后熔断跳过该反射点 120s；反射点 60s 内累计 3 次失败上报后临时声明 `inband_reflector_degraded=true` / `ReflectProbeResponse.udp_probe_degraded=true` 且不再被其他节点选中，60s 后允许重试探，收到成功观测即恢复。RPC 本身不可达时无法回报，由调用方本地熔断兜底。日志关键字：调用方 `in-band reflector probe timed out` / `in-band reflector probe failed at RPC layer`，反射点 `caller reported UDP probe timeout`。
 - `mode` 含 `reflector` 但没有 `udp://` listener、`mode` 不含 `direct` 却写手段字段、两种手段都关、`fallback = false`/`preconnect = true` 与 `mode` 冲突等都会**启动失败**并给出修复提示。
 - 网内没有反射点不阻断启动，但运行期无法测得公网地址，直连会回落到中继。
 

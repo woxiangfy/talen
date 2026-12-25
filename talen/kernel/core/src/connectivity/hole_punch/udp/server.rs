@@ -28,12 +28,12 @@ use crate::{
 
 use super::{
     ExchangeDirectCandidates, ExchangeDirectCandidatesResult, MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
-    ReflectProbe, ReflectProbeResult, ReusableUdpPunchListener, SelectPunchListener,
-    SelectPunchListenerResponse, SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse,
-    SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
-    SendPunchPacketHardSymResponse, UdpHolePunchInbound, UdpHolePunchRuntime,
-    UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpPunchListener, UdpSocketArray,
-    UdpSymPunchLock, can_reuse_port_mapping_listener, can_reuse_public_listener,
+    ReflectProbe, ReflectProbeFailureReport, ReflectProbeResult, ReusableUdpPunchListener,
+    SelectPunchListener, SelectPunchListenerResponse, SendPunchPacketBothEasySym,
+    SendPunchPacketBothEasySymResponse, SendPunchPacketCone, SendPunchPacketEasySym,
+    SendPunchPacketHardSym, SendPunchPacketHardSymResponse, UdpHolePunchInbound,
+    UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpPunchListener,
+    UdpSocketArray, UdpSymPunchLock, can_reuse_port_mapping_listener, can_reuse_public_listener,
     direct::{run_direct_attempt, sanitize_direct_candidates},
     select_reusable_port_mapping_listener_idx, select_reusable_public_listener_idx,
     should_create_public_listener, should_retry_public_listener_selection,
@@ -76,6 +76,10 @@ where
     R: UdpHolePunchRuntime,
     T: UdpHolePunchTransportSink + 'static,
 {
+    pub(super) fn runtime(&self) -> &Arc<R> {
+        &self.common.runtime
+    }
+
     pub fn new(
         runtime: Arc<R>,
         stun: Arc<dyn StunInfoProvider>,
@@ -388,6 +392,22 @@ where
                 UdpHolePunchSignalError::RemoteRejected("in-band reflection disabled".into())
             })?;
 
+        // Degraded declaration: callers reachable over RPC are told not to aim
+        // UDP probes at this reflector until it re-proves reachability.
+        let health = self.common.runtime.reflector_probe_health();
+        if health.degraded {
+            tracing::debug!(
+                %owner,
+                reason = %health.degraded_reason,
+                "in-band reflector: probe request answered with degraded declaration"
+            );
+            return Ok(ReflectProbeResult {
+                udp_probe_degraded: true,
+                degraded_reason: health.degraded_reason,
+                ..Default::default()
+            });
+        }
+
         // The claim is owned by the authenticated RPC caller; a nonce already
         // owned by someone else or a full table rejects the probe instead of
         // growing the table or hijacking the observation.
@@ -396,13 +416,60 @@ where
                 "reflect probe rejected".into(),
             ));
         }
+        // Learn our own reachable IPv4s from the authenticated caller's dialed
+        // endpoints before replying, so this and later replies advertise them
+        // to callers that only reach this reflector indirectly (e.g. relays).
+        self.common
+            .runtime
+            .record_reflect_endpoint_ipv4s(&request.reflector_endpoint_ipv4s);
         let (udp_listeners, interface_ipv4s) = self.common.runtime.local_reflect_addrs().await;
         let observed = registry.lookup(&request.nonce, owner);
+        if observed.is_some() {
+            let recovered = self.common.runtime.note_reflector_probe_success();
+            if recovered.state_changed {
+                tracing::info!(
+                    %owner,
+                    "in-band reflector: UDP probe observed again, clearing degraded state"
+                );
+            }
+        }
         Ok(ReflectProbeResult {
             udp_listeners,
             interface_ipv4s,
             observed,
+            udp_probe_degraded: false,
+            degraded_reason: String::new(),
         })
+    }
+
+    async fn report_reflect_probe_failure(
+        &self,
+        owner: u32,
+        report: ReflectProbeFailureReport,
+    ) -> Result<super::ReflectorHealthView, UdpHolePunchSignalError> {
+        let _admission = self.admit().await?;
+        // Only report against a reflector that actually serves the role.
+        if self.common.runtime.inband_reflect_registry().is_none() {
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "in-band reflection disabled".into(),
+            ));
+        }
+        let view = self
+            .common
+            .runtime
+            .note_reflector_probe_failure(&report.reason);
+        if view.warn_now {
+            tracing::warn!(
+                %owner,
+                nonce = ?report.nonce,
+                reason = %report.reason,
+                targets = ?report.probed_targets,
+                failures_in_window = view.failures_in_window,
+                degraded = view.degraded,
+                "in-band reflector: caller reported UDP probe timeout (probe registered but never observed);                  reflector UDP listener may be unreachable"
+            );
+        }
+        Ok(view)
     }
 
     async fn exchange_direct_candidates(
@@ -1148,7 +1215,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        connectivity::hole_punch::udp::{UdpPunchAcceptor, UdpPunchSocket, UdpResolvedPublicAddr},
+        connectivity::hole_punch::udp::{
+            LearnedReflectEndpointIpv4s, UdpPunchAcceptor, UdpPunchSocket, UdpResolvedPublicAddr,
+        },
         proto::common::StunInfo,
         socket::udp::{InbandReflectRegistry, UdpBindOptions, UdpSession, UdpSessionKind},
     };
@@ -1217,6 +1286,9 @@ mod tests {
     struct MockRuntime {
         listeners: StdMutex<VecDeque<UdpPunchListener<MockSocket>>>,
         reflect: Option<Arc<InbandReflectRegistry>>,
+        learned_reflect_ipv4s: LearnedReflectEndpointIpv4s,
+        reflector_health:
+            Option<Arc<crate::connectivity::hole_punch::udp::ReflectorProbeHealthState>>,
     }
 
     impl MockRuntime {
@@ -1224,6 +1296,8 @@ mod tests {
             Self {
                 listeners: StdMutex::new(listeners.into()),
                 reflect: None,
+                learned_reflect_ipv4s: Default::default(),
+                reflector_health: None,
             }
         }
 
@@ -1234,6 +1308,22 @@ mod tests {
             Self {
                 listeners: StdMutex::new(listeners.into()),
                 reflect: Some(registry),
+                learned_reflect_ipv4s: Default::default(),
+                reflector_health: None,
+            }
+        }
+
+        fn with_reflect_health(
+            listeners: Vec<UdpPunchListener<MockSocket>>,
+            registry: Arc<InbandReflectRegistry>,
+        ) -> Self {
+            Self {
+                listeners: StdMutex::new(listeners.into()),
+                reflect: Some(registry),
+                learned_reflect_ipv4s: Default::default(),
+                reflector_health: Some(Arc::new(
+                    crate::connectivity::hole_punch::udp::ReflectorProbeHealthState::new(),
+                )),
             }
         }
     }
@@ -1248,12 +1338,46 @@ mod tests {
 
         async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<std::net::Ipv4Addr>) {
             if self.reflect.is_some() {
+                let mut interface_ipv4s = self.learned_reflect_ipv4s.snapshot();
+                interface_ipv4s.push(std::net::Ipv4Addr::new(198, 51, 100, 2));
                 (
                     vec!["udp://198.51.100.2:11010".parse().unwrap()],
-                    vec![std::net::Ipv4Addr::new(198, 51, 100, 2)],
+                    interface_ipv4s,
                 )
             } else {
                 (Vec::new(), Vec::new())
+            }
+        }
+
+        fn record_reflect_endpoint_ipv4s(&self, ipv4s: &[std::net::Ipv4Addr]) {
+            self.learned_reflect_ipv4s.record(ipv4s.iter().copied());
+        }
+
+        fn reflector_probe_health(
+            &self,
+        ) -> crate::connectivity::hole_punch::udp::ReflectorHealthView {
+            match &self.reflector_health {
+                Some(health) => health.view(std::time::Instant::now()),
+                None => Default::default(),
+            }
+        }
+
+        fn note_reflector_probe_failure(
+            &self,
+            reason: &str,
+        ) -> crate::connectivity::hole_punch::udp::ReflectorHealthView {
+            match &self.reflector_health {
+                Some(health) => health.record_failure(std::time::Instant::now(), reason),
+                None => Default::default(),
+            }
+        }
+
+        fn note_reflector_probe_success(
+            &self,
+        ) -> crate::connectivity::hole_punch::udp::ReflectorHealthView {
+            match &self.reflector_health {
+                Some(health) => health.record_success(std::time::Instant::now()),
+                None => Default::default(),
             }
         }
 
@@ -1970,6 +2094,7 @@ mod tests {
         let request = ReflectProbe {
             nonce,
             timeout_ms: 800,
+            reflector_endpoint_ipv4s: Vec::new(),
         };
 
         let reply = UdpHolePunchInbound::reflect_probe(&server, 7, request.clone())
@@ -2013,6 +2138,7 @@ mod tests {
             ReflectProbe {
                 nonce: [0u8; 16],
                 timeout_ms: 500,
+                reflector_endpoint_ipv4s: Vec::new(),
             },
         )
         .await;
@@ -2020,6 +2146,108 @@ mod tests {
             result,
             Err(UdpHolePunchSignalError::RemoteRejected(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn sustained_probe_failures_degrade_reflector_and_declare_unavailable() {
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let runtime = Arc::new(MockRuntime::with_reflect_health(Vec::new(), registry));
+        let server = UdpHolePunchServer::new(
+            runtime,
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        server.start().await;
+        let report = ReflectProbeFailureReport {
+            nonce: [5u8; 16],
+            reason: "udp_probe_no_observation".to_owned(),
+            probed_targets: vec![SocketAddr::from(([203, 0, 113, 1], 41990))],
+        };
+
+        for _ in 0..2 {
+            let view =
+                UdpHolePunchInbound::report_reflect_probe_failure(&server, 7, report.clone())
+                    .await
+                    .unwrap();
+            assert!(!view.degraded);
+        }
+        let view = UdpHolePunchInbound::report_reflect_probe_failure(&server, 7, report)
+            .await
+            .unwrap();
+        assert!(view.degraded);
+
+        // Subsequent probe requests declare degraded without exposing targets.
+        let reply = UdpHolePunchInbound::reflect_probe(
+            &server,
+            7,
+            ReflectProbe {
+                nonce: [6u8; 16],
+                timeout_ms: 800,
+                reflector_endpoint_ipv4s: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(reply.udp_probe_degraded);
+        assert!(reply.udp_listeners.is_empty());
+        assert!(reply.interface_ipv4s.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reflect_probe_learns_own_endpoint_for_relayed_callers() {
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let runtime = Arc::new(MockRuntime::with_reflect(Vec::new(), registry.clone()));
+        let sink = Arc::new(MockSink::default());
+        let server =
+            UdpHolePunchServer::new(runtime, mock_stun(), sink, UdpSymPunchLock::default());
+        server.start().await;
+
+        // Peer 7 reaches the reflector directly and reports the dialed
+        // endpoint; unusable addresses in the hint list are ignored.
+        let reply = UdpHolePunchInbound::reflect_probe(
+            &server,
+            7,
+            ReflectProbe {
+                nonce: [7u8; 16],
+                timeout_ms: 800,
+                reflector_endpoint_ipv4s: vec![
+                    Ipv4Addr::new(203, 0, 113, 10),
+                    Ipv4Addr::new(127, 0, 0, 1),
+                    Ipv4Addr::new(203, 0, 113, 10),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply.interface_ipv4s,
+            vec![
+                Ipv4Addr::new(203, 0, 113, 10),
+                Ipv4Addr::new(198, 51, 100, 2)
+            ]
+        );
+
+        // Peer 8 only has a relayed path and no endpoint knowledge of its
+        // own, yet the reflector now advertises the learned endpoint to it.
+        let relayed = UdpHolePunchInbound::reflect_probe(
+            &server,
+            8,
+            ReflectProbe {
+                nonce: [8u8; 16],
+                timeout_ms: 800,
+                reflector_endpoint_ipv4s: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            relayed.interface_ipv4s,
+            vec![
+                Ipv4Addr::new(203, 0, 113, 10),
+                Ipv4Addr::new(198, 51, 100, 2)
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2039,6 +2267,7 @@ mod tests {
         let request = ReflectProbe {
             nonce,
             timeout_ms: 800,
+            reflector_endpoint_ipv4s: Vec::new(),
         };
         let reply = UdpHolePunchInbound::reflect_probe(endpoint.as_ref(), 7, request.clone())
             .await

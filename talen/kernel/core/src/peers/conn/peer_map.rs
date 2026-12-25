@@ -337,6 +337,22 @@ impl PeerMap {
         }
     }
 
+    /// IPv4 endpoints this node currently uses to reach / observes for
+    /// `peer_id` over live direct peer connections (dialed URL or accepted
+    /// socket source address). Relayed and in-process transports yield none.
+    pub(crate) async fn peer_endpoint_ipv4s(&self, peer_id: PeerId) -> Vec<Ipv4Addr> {
+        let Some(conns) = self.list_peer_conns(peer_id).await else {
+            return Vec::new();
+        };
+        let mut ipv4s: Vec<Ipv4Addr> = conns
+            .into_iter()
+            .filter_map(|conn| conn.tunnel.as_ref().and_then(peer_endpoint_ipv4))
+            .collect();
+        ipv4s.sort_unstable();
+        ipv4s.dedup();
+        ipv4s
+    }
+
     pub async fn get_peer_default_conn_id(&self, peer_id: PeerId) -> Option<PeerConnId> {
         self.get_peer_by_id(peer_id)
             .map(|p| p.get_default_conn_id())
@@ -503,6 +519,39 @@ fn min_measured_latency_us(latencies_us: impl IntoIterator<Item = u64>) -> Optio
     latencies_us.into_iter().filter(|lat| *lat > 0).min()
 }
 
+/// Reachable IPv4 of the peer endpoint behind a direct tunnel (the concrete
+/// socket peer for direct transports or the configured remote URL). Relayed
+/// and in-process tunnels carry no dialed IPv4 and yield `None`.
+pub(crate) fn peer_endpoint_ipv4(tunnel: &crate::proto::common::TunnelInfo) -> Option<Ipv4Addr> {
+    // Proxy/relay internal transports (`ring`, `mpsc`) have no direct remote
+    // host; their URL hosts are ids, not dialable IPv4 anyway.
+    for url in [
+        tunnel.resolved_remote_addr.as_ref(),
+        tunnel.remote_addr.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Ok(parsed) = url::Url::try_from(url) else {
+            continue;
+        };
+        let ip = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => Some(ip),
+            Some(url::Host::Domain(domain)) => domain.parse::<Ipv4Addr>().ok(),
+            None | Some(url::Host::Ipv6(_)) => None,
+        };
+        if let Some(ip) = ip
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+        {
+            return Some(ip);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,6 +609,45 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_endpoint_ipv4s_reports_direct_tunnel_remote() {
+        use crate::tunnel::ring::{RING_TUNNEL_CAP, RingTunnel, create_ring_socket_pair};
+
+        let (left_socket, right_socket) = create_ring_socket_pair(RING_TUNNEL_CAP);
+        let remote: crate::proto::common::Url = "tcp://203.0.113.5:41515"
+            .parse::<url::Url>()
+            .unwrap()
+            .into();
+        let client_tunnel = RingTunnel::new(
+            left_socket,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: "tcp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(remote.clone()),
+                resolved_remote_addr: Some(remote),
+            }),
+        );
+        let server_tunnel = RingTunnel::new(right_socket, None);
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let mut client = PeerConn::new(1, context.clone(), Box::new(client_tunnel));
+        let mut server = PeerConn::new(2, context, Box::new(server_tunnel));
+        let (sent, received) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        sent.unwrap();
+        received.unwrap();
+
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = PeerMap::new(sender, Arc::new(PeerEvents::default()), 1);
+        peers.add_new_peer_conn(client).await.unwrap();
+        assert_eq!(
+            peers.peer_endpoint_ipv4s(2).await,
+            vec![Ipv4Addr::new(203, 0, 113, 5)]
+        );
+        assert!(peers.peer_endpoint_ipv4s(99).await.is_empty());
     }
 
     #[tokio::test]
@@ -763,5 +851,73 @@ mod tests {
     #[test]
     fn sub_millisecond_lan_latency_is_still_reported() {
         assert_eq!(min_measured_latency_us([400]), Some(400));
+    }
+
+    mod endpoint_ipv4 {
+        use super::super::*;
+        use crate::proto::common::{TunnelInfo, Url as ProtoUrl};
+
+        fn proto_url(url: &str) -> ProtoUrl {
+            url.parse::<url::Url>().unwrap().into()
+        }
+
+        fn tunnel(
+            tunnel_type: &str,
+            remote_addr: Option<&str>,
+            resolved_remote_addr: Option<&str>,
+        ) -> TunnelInfo {
+            TunnelInfo {
+                tunnel_type: tunnel_type.to_owned(),
+                local_addr: None,
+                remote_addr: remote_addr.map(proto_url),
+                resolved_remote_addr: resolved_remote_addr.map(proto_url),
+            }
+        }
+
+        #[test]
+        fn prefers_resolved_socket_peer() {
+            let tcp = tunnel(
+                "tcp",
+                Some("tcp://reflector.example.com:41515"),
+                Some("tcp://203.0.113.10:41515"),
+            );
+            assert_eq!(
+                peer_endpoint_ipv4(&tcp),
+                Some(Ipv4Addr::new(203, 0, 113, 10))
+            );
+
+            let domain_only = tunnel("tcp", Some("tcp://reflector.example.com:41515"), None);
+            assert_eq!(peer_endpoint_ipv4(&domain_only), None);
+
+            let literal = tunnel("udp", Some("udp://198.51.100.7:41990"), None);
+            assert_eq!(
+                peer_endpoint_ipv4(&literal),
+                Some(Ipv4Addr::new(198, 51, 100, 7))
+            );
+        }
+
+        #[test]
+        fn skips_non_dialable_transports() {
+            assert_eq!(
+                peer_endpoint_ipv4(&tunnel("ring", Some("ring://7"), Some("ring://7"))),
+                None
+            );
+            assert_eq!(
+                peer_endpoint_ipv4(&tunnel(
+                    "tcp",
+                    Some("tcp://127.0.0.1:41515"),
+                    Some("tcp://127.0.0.1:41515")
+                )),
+                None
+            );
+            assert_eq!(
+                peer_endpoint_ipv4(&tunnel("tcp", None, Some("tcp://[2001:db8::1]:41515"))),
+                None
+            );
+            assert_eq!(
+                peer_endpoint_ipv4(&tunnel("tcp", None, Some("tcp://255.255.255.255:41515"))),
+                None
+            );
+        }
     }
 }
