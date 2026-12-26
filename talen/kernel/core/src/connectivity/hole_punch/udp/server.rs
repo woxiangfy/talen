@@ -2644,7 +2644,7 @@ mod tests {
 
     fn exchange_runtime() -> Arc<DirectExchangeRuntime> {
         Arc::new(DirectExchangeRuntime {
-            coordinator: Arc::new(super::super::direct::DirectCheckCoordinator::new()),
+            coordinator: Arc::new(super::super::direct::DirectCheckCoordinator::new(0)),
             prepare_delay: Duration::ZERO,
             prepare_calls: AtomicUsize::new(0),
             already_connected: AtomicBool::new(false),

@@ -36,6 +36,10 @@ pub(crate) const DIRECT_MAX_CANDIDATES: usize = 8;
 pub(crate) const DIRECT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Interval between probe rounds.
 pub(crate) const DIRECT_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+/// Grace window a client-preferred check gives its own verified connect path
+/// before accepting an inbound punched session as server.
+pub(crate) const DIRECT_CLIENT_PREFERRED_ACCEPT_GRACE: std::time::Duration =
+    std::time::Duration::from_millis(350);
 
 fn kind_rank(kind: DirectCandidateKind) -> u32 {
     match kind {
@@ -334,11 +338,30 @@ where
     let probe = build_direct_probe_packet(&DirectProbePacket::probe(remote, local));
     let mut verified = socket.verified_addr();
 
+    // Both endpoints run a client-initiated check and an RPC responder check
+    // at the same time. If both sides take the accept path first they both
+    // wait for a client handshake that never comes (server/server deadlock).
+    // The lower peer id therefore prefers opening the client transport: when
+    // an accept resolves, it yields a short grace window to the verified
+    // connect path and only accepts as server if no verified address arrives
+    // (e.g. the peer's NAT is symmetric and only our inbound punch got
+    // through). The higher peer id accepts immediately. Both paths stay
+    // enabled so NAT-topology-forced roles still work.
+    let role = check_guard.as_ref().map(PeerCheckGuard::role);
+    let prefers_client = role == Some(DirectCheckRole::Client);
+    tracing::debug!(
+        local_attempt = local.attempt_id,
+        remote_attempt = remote.attempt_id,
+        role = ?role,
+        "in-band direct: check role resolved"
+    );
+
     let accept_task: JoinHandle<anyhow::Result<bool>> = {
         let socket = socket.clone();
         let transport_sink = transport_sink.clone();
         let cancel = cancel.clone();
         let check_guard = check_guard.clone();
+        let accept_verified = socket.verified_addr();
         tokio::spawn(async move {
             let punched = tokio::select! {
                 biased;
@@ -347,6 +370,21 @@ where
             };
             if cancel.is_cancelled() {
                 return Ok(false);
+            }
+            if prefers_client {
+                let grace = sleep(DIRECT_CLIENT_PREFERRED_ACCEPT_GRACE);
+                tokio::pin!(grace);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(false),
+                    _ = &mut grace => {}
+                }
+                if accept_verified.borrow().is_some() {
+                    // A direct reply verified the peer while we waited: let
+                    // the connect path open the client transport instead.
+                    cancel.cancelled().await;
+                    return Ok(false);
+                }
             }
             let claimed = check_guard
                 .as_ref()
@@ -446,7 +484,14 @@ where
 /// - `checks` tracks live checks for a peer; admission is claimed atomically
 ///   before a tunnel handshake starts, cancelling all sibling checks so they
 ///   neither open duplicate sessions nor cross packets into an active handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectCheckRole {
+    Client,
+    Server,
+}
+
 pub(crate) struct DirectCheckCoordinator {
+    local_peer_id: PeerId,
     inner: Mutex<DirectCheckCoordinatorInner>,
 }
 
@@ -463,17 +508,12 @@ struct PeerCheckGroup {
     tokens: Vec<(u64, CancellationToken)>,
 }
 
-impl Default for DirectCheckCoordinator {
-    fn default() -> Self {
+impl DirectCheckCoordinator {
+    pub(crate) fn new(local_peer_id: PeerId) -> Self {
         Self {
+            local_peer_id,
             inner: Mutex::new(DirectCheckCoordinatorInner::default()),
         }
-    }
-}
-
-impl DirectCheckCoordinator {
-    pub(crate) fn new() -> Self {
-        Self::default()
     }
 
     pub(crate) fn begin_check(self: &Arc<Self>, peer_id: PeerId) -> PeerCheckGuard {
@@ -487,11 +527,17 @@ impl DirectCheckCoordinator {
             .or_default()
             .tokens
             .push((seq, token.clone()));
+        let role = if self.local_peer_id > peer_id {
+            DirectCheckRole::Server
+        } else {
+            DirectCheckRole::Client
+        };
         PeerCheckGuard {
             inner: Arc::new(PeerCheckRegistration {
                 peer_id,
                 seq,
                 token,
+                role,
                 coordinator: Arc::downgrade(self),
             }),
         }
@@ -594,12 +640,17 @@ struct PeerCheckRegistration {
     peer_id: PeerId,
     seq: u64,
     token: CancellationToken,
+    role: DirectCheckRole,
     coordinator: Weak<DirectCheckCoordinator>,
 }
 
 impl PeerCheckGuard {
     pub(crate) fn cancel_token(&self) -> CancellationToken {
         self.inner.token.clone()
+    }
+
+    pub(crate) fn role(&self) -> DirectCheckRole {
+        self.inner.role
     }
 
     pub(crate) fn try_claim_admission(&self) -> bool {
@@ -1145,7 +1196,7 @@ mod tests {
 
     #[test]
     fn coordinator_admission_cancels_only_sibling_checks_of_same_peer() {
-        let coordinator = Arc::new(DirectCheckCoordinator::new());
+        let coordinator = Arc::new(DirectCheckCoordinator::new(0));
         let first = coordinator.begin_check(42);
         let sibling = coordinator.begin_check(42);
         let other_peer = coordinator.begin_check(99);
@@ -1166,8 +1217,22 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_splits_client_and_server_roles_by_peer_id() {
+        // Lower peer id connects as client; the higher peer id accepts as
+        // server. Both checks on a node share the same role, so a node never
+        // races itself into server/server (or client/client) with its peer.
+        let lower = Arc::new(DirectCheckCoordinator::new(10));
+        assert_eq!(lower.begin_check(20).role(), DirectCheckRole::Client);
+        assert_eq!(lower.begin_check(20).role(), DirectCheckRole::Client);
+
+        let higher = Arc::new(DirectCheckCoordinator::new(30));
+        assert_eq!(higher.begin_check(20).role(), DirectCheckRole::Server);
+        assert_eq!(higher.begin_check(20).role(), DirectCheckRole::Server);
+    }
+
+    #[test]
     fn admission_claim_release_lets_new_checks_claim_again() {
-        let coordinator = Arc::new(DirectCheckCoordinator::new());
+        let coordinator = Arc::new(DirectCheckCoordinator::new(0));
         let first = coordinator.begin_check(5);
         assert!(first.try_claim_admission());
         first.release_admission();
@@ -1180,7 +1245,7 @@ mod tests {
 
     #[tokio::test]
     async fn coordinator_register_responder_aborts_previous_same_peer_task() {
-        let coordinator = Arc::new(DirectCheckCoordinator::new());
+        let coordinator = Arc::new(DirectCheckCoordinator::new(0));
         let first_task = tokio::spawn(async {
             std::future::pending::<()>().await;
         });
@@ -1242,7 +1307,7 @@ mod tests {
             }
         }
 
-        let coordinator = Arc::new(DirectCheckCoordinator::new());
+        let coordinator = Arc::new(DirectCheckCoordinator::new(0));
         // Winner claims admission BEFORE loser starts, so loser's own token
         // was not cancelled at claim time; loser's admission gate must still
         // block it from entering add_client_transport.
