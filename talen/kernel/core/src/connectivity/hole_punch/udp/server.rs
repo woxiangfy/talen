@@ -35,7 +35,8 @@ use super::{
     UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpPunchListener,
     UdpSocketArray, UdpSymPunchLock, can_reuse_port_mapping_listener, can_reuse_public_listener,
     direct::{
-        filter_virtual_host_candidates, run_direct_attempt_with_guard, sanitize_direct_candidates,
+        DirectCheckMode, filter_virtual_host_candidates, run_direct_attempt_with_guard,
+        sanitize_direct_candidates,
     },
     select_reusable_port_mapping_listener_idx, select_reusable_public_listener_idx,
     should_create_public_listener, should_retry_public_listener_selection,
@@ -563,6 +564,7 @@ where
                 remote_candidates,
                 transport_sink,
                 check_guard,
+                DirectCheckMode::Accept,
             )
             .await;
             if let Some(coordinator) = &task_coordinator {
@@ -2644,7 +2646,7 @@ mod tests {
 
     fn exchange_runtime() -> Arc<DirectExchangeRuntime> {
         Arc::new(DirectExchangeRuntime {
-            coordinator: Arc::new(super::super::direct::DirectCheckCoordinator::new(0)),
+            coordinator: Arc::new(super::super::direct::DirectCheckCoordinator::new()),
             prepare_delay: Duration::ZERO,
             prepare_calls: AtomicUsize::new(0),
             already_connected: AtomicBool::new(false),

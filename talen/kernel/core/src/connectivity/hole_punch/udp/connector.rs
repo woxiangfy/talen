@@ -613,19 +613,28 @@ where
             data.sym_to_cone_client.clear_udp_array().await;
         }
 
-        if my_nat_type.is_open() {
-            return Vec::new();
-        }
+        // No `my_nat_type.is_open()` early return: in-band direct is driven by
+        // measured connectivity, and an open (public) node still has to be the
+        // initiator when it owns the lower peer id (see the filter below).
 
         data.blacklist.cleanup();
 
         let my_peer_id = data.peer_source.local_peer_id();
         let policy = data.peer_source.p2p_policy();
         let candidates = data.peer_source.candidates().await;
+        // Deterministic direct-check initiator: only the lower peer id drives
+        // ExchangeDirectCandidates (and therefore the mux session handshake).
+        // The higher peer id only answers that RPC as the acceptor. Letting
+        // both sides run a client check per peer would race two independent
+        // check sockets to open the session and could leave each side waiting
+        // on the peer's abandoned socket (see `DirectCheckMode`).
         let peers_to_connect =
             collect_udp_punch_tasks(my_peer_id, my_nat_type, policy, candidates, |peer_id| {
                 data.blacklist.contains(peer_id)
-            });
+            })
+            .into_iter()
+            .filter(|task| my_peer_id < task.dst_peer_id)
+            .collect::<Vec<_>>();
         for task in &peers_to_connect {
             tracing::debug!(
                 peer_id = task.dst_peer_id,

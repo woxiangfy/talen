@@ -887,7 +887,6 @@ where
         inband_reflect: Arc<InbandReflectRegistry>,
         local_listeners: Arc<dyn LocalListenerUrls>,
     ) -> Self {
-        let local_peer_id = UdpHolePunchPeerSource::local_peer_id(peer_source.as_ref());
         Self {
             host,
             peer_source,
@@ -906,7 +905,7 @@ where
             last_inband_fallback_log: parking_lot::Mutex::new(None),
             last_reflect_peer_discovery: parking_lot::Mutex::new(None),
             direct_check_permits: Arc::new(Semaphore::new(DIRECT_CHECK_MAX_CONCURRENT)),
-            direct_check_coordinator: Arc::new(DirectCheckCoordinator::new(local_peer_id)),
+            direct_check_coordinator: Arc::new(DirectCheckCoordinator::new()),
             inband_public_cache: parking_lot::Mutex::new(HashMap::new()),
         }
     }

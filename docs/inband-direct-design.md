@@ -170,13 +170,16 @@ message ExchangeDirectCandidatesResponse {
   - 直连检查协调（`DirectCheckCoordinator`，挂在 `UdpHolePunchRuntime` 上，client 与 server 共享）：
     - 每个远端 `owner` 只保留一个 responder check：新 `ExchangeDirectCandidates` 到达会中止并替换旧 responder 任务；按 `attempt_id` 校验归属，旧任务收尾不会误删新登记；每个 owner 若已有直连 peer 连接则直接拒绝新 responder 准备（`peer already connected`）。
     - 客户端 loop 与 `run_direct_client_attempt`、responder 任务都通过 `begin_check(peer_id)` 注册取消令牌：任一 check 在发起隧道握手准入前原子认领 `try_claim_admission()`（认领失败直接退出，不进入 `add_client_transport`/`add_server_transport`；握手失败 `release_admission()` 释放），认领成功即取消同 peer 其它在途 check；取消信号同时贯穿 `accept()`、`connect()`、admission 和主循环 `select!`，被取消的 check 不会再发起第二次握手或添加第二条隧道。
-    - 对称并发角色偏好（2026-12-26 修复）：两端同时发起 client check + responder check 时，若双方都先 `accept()` 认领准入会形成 server/server 握手死锁（双端都等对方发 client hello），`cone-cone` e2e 因此在 v0.1.19 失败。`DirectCheckCoordinator::new(local_peer_id)` 按 peer id 给出偏好：低 peer id 优先走 `connect()` 作为 client；其 `accept()` 成功后先等待 `DIRECT_CLIENT_PREFERRED_ACCEPT_GRACE`（350ms）并让位于已验证地址的 connect 路径，若期间自己的 probe 收到 Reply 则不再以 server 认领；收不到 Reply（例如对端为 symmetric NAT，只有我方收到入站探测）则在宽限期满后兜底作为 server。高 peer id 的 `accept()` 不等待直接认领，同时保留 `connect()` 兜底，保证 cone-sym 场景由 cone 侧 server、sym 侧 client 正常配对。
+    - 固定发起方与单向角色（2026-12-26 二次修复）：v0.1.19 的 `cone-cone` 超时根因不是 acceptor 抢先认领，而是同一 peer 的并发检查与双向 `connect`/`accept` 竞态：每个节点同时跑 client check 与 responder check，且同一 check 内 `verified` 一就绪主循环就 `connect()`、`accept()` 也在并行等待。cone-cone 下双方几乎同时收到 Reply 并互相 `connect()`，各自在对方的检查 socket 上创建一条独立 mux session（`A` 的 `conn_id_A`、`B` 的 `conn_id_B`），随后两端都执行 `add_client_transport` 发起握手；而本端另一条 check 认领准入时已取消/丢弃了对应 accepted session，于是两个隧道握手都对着被丢弃的会话超时（日志表现为两端同一对端口各自 `build tunnel ... waiting for handshake request` 后失败重试，v0.1.19 修复版实测常需 4~5 轮、13s 后才偶然成功）。修复改为按交换方向固定角色，彻底去掉竞争：
+      - 只有较低 peer id 主动发起 `ExchangeDirectCandidates`（`collect_peers_need_task` 过滤 `my_peer_id < dst_peer_id`），较高 peer id 只作为 RPC 响应方，不再对同一 peer 同时存在两条 client check。
+      - 角色由检查来源决定而非运行时竞争：`run_direct_attempt_with_guard(..., DirectCheckMode)`，client check 为 `Connect`（probe → verified → `connect()` → `add_client_transport`，不 spawn `accept()`），responder check 为 `Accept`（probe → `accept()` → `add_server_transport`，不调用 `connect()`）。每对 peer 每轮只有一条 mux session 和一对 client/server 隧道握手，不会再有 server/server 或 client/client 竞态；原 350ms accept 宽限与按 peer id 的角色偏好逻辑已删除。
+      - `DirectCheckCoordinator` 保留为同 peer 准入互斥与 responder 替换：认领取消其他 check；`remove_check` 在认领者被 abort 且未显式 `release_admission` 时清空 `admission_owner`，避免存活 check 被已死 seq 永久卡住。
     - `run_direct_attempt_with_guard` 内部用 RAII `FinishSocketOnDrop` 保证无论正常结束还是被取消/abort，都会调用 `socket.finish()` 释放 `DirectCheckRegistry` 登记。
   - 日志收敛与可见性：打洞包批次日志改为循环外每请求 1 条 `info`（`sending hole punching packets`）；`PeerTaskManager` 对主动 `abort` 产生的 `JoinError::is_cancelled()` 记 `debug` 而非 `error`；`PunchFailureLog` 只在 `reason` 不变时按 60s 窗口折叠，`reason` 变化立即输出（reason 限长 160 字符防噪声绕过去重），成功后 `reset()`。
 - **检查行为**：
   - A/B 各自为每个本地候选 socket 绑定一次（复用 `UdpHolePunchRuntime::bind_udp` 的 `hole_punch_candidate` 语义），向对方每个候选周期发包（节奏与现有 punch 包一致：小批量、数百毫秒间隔），持续到 `attempt` 超时（建议沿用现有 5s 量级）。
-  - **对称 NAT 的兜底**：收到携带本次 `attempt_id`/nonce 的探测包时，即使源地址不在对方候选列表里（典型是 symmetric NAT 给本次目的地临时分配的新映射），也直接回包；回包（Reply）的**源地址**即被验证地址，也就是 peer-reflexive 候选，双方各自以本地观察到的 Reply 源地址继续检查（无需额外控制面回传）。两个对称 NAT 往往仍打不通，超时后保留中继。
-  - 任一地址对收到匹配回包 → 用该 socket 走 `connect_with_socket` 建立 `UdpSession`、走既有 `upgrade_client`/`admit` 入网；其余地址对取消。
+  - **对称 NAT 的兜底**：收到携带本次 `attempt_id`/nonce 的合法探测包时，即使源地址不在对方候选列表里（典型是 symmetric NAT 给本次目的地临时分配的新映射），也直接回包；回包（Reply）的**源地址**、以及**合法 Probe 的源地址**都被记录为首个已验证地址（peer-reflexive 候选，先到先得、不再变更）。后一条对单向发起模型是必要的：若发起方在 cone NAT 后、响应方在 symmetric NAT 后，发起方发往响应方候选列表的探测会被 sym NAT 丢弃，只有响应方的探测能到达发起方；发起方以该探测源地址回连（同一 socket 的 Reply/`connect` 均沿该已建立的 sym NAT 流返回），`accept()` 即可在响应方成立。两个对称 NAT 往往仍打不通，超时后保留中继。
+  - 任一地址对收到匹配回包/探测 → 仅发起方（`Connect`）用该 socket 走 `connect_with_socket` 建立 `UdpSession`、走既有 `upgrade_client`/`admit` 入网；响应方（`Accept`）只等待并接受该 SYN 后走 `add_server_transport`。
   - 失败记入黑名单（复用现有 `BLACKLIST_TIMEOUT_SEC` 语义），退避后再试。
 - **被移除的决策**：`get_punch_hole_method`、`UdpNatType` 策略分支、`collect_udp_punch_tasks` 里按 `dst_nat_type` 筛选的逻辑不再参与“是否打、怎么打”。现有 `SendPunchPacket*` 系列 RPC 在过渡期保留给旧节点，新路径稳定后删除。
 
@@ -317,11 +320,11 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 | `peer_rpc.DirectCandidate` | `kind=1`（`HOST=0 / MAPPED=1 / REFLECTED=2`）、`addr=2`、`priority=3`、`optional source_peer_id=4`；`priority = kind_rank*100 + index`（`HOST < MAPPED < REFLECTED`） |
 | 探测/回包线格式 | `TLD1` 固定 **45 字节**：`magic(4) | kind(1) | target attempt_id(4)+token(16) | source attempt_id(4)+token(16)`；`kind=1 Probe / 2 Reply`；长度、magic 或 kind 不符即不识别（`socket/udp/direct.rs`） |
 | 检查凭证 | `DirectAttemptId { attempt_id: u32, token: [u8; 16] }`；每 attempt 随机生成，仅在已认证 RPC 中交换 |
-| attempt 表 | `DirectCheckRegistry`（每个候选检查 socket 一张）：上限 `8` 条（`DIRECT_CHECK_MAX_ATTEMPTS`），TTL `10 s`（`DIRECT_CHECK_ATTEMPT_TTL`）；`set_remote` 只能绑定一次且须匹配本地 token；仅对携带存活本地 attempt 凭证且 `source` 匹配已绑定对端凭证的 Probe 回 Reply；Reply 携带合法凭证时记录**首个**源地址为已验证地址并通知驱动；`finish` 释放条目 |
+| attempt 表 | `DirectCheckRegistry`（每个候选检查 socket 一张）：上限 `8` 条（`DIRECT_CHECK_MAX_ATTEMPTS`），TTL `10 s`（`DIRECT_CHECK_ATTEMPT_TTL`）；`set_remote` 只能绑定一次且须匹配本地 token；仅对携带存活本地 attempt 凭证且 `source` 匹配已绑定对端凭证的 Probe 回 Reply，并把该 Probe 源地址（首次）记录为已验证地址；Reply 携带合法凭证时同样记录**首个**源地址为已验证地址并通知驱动；`finish` 释放条目 |
 | 候选清洗 | `sanitize_direct_candidates`：过滤端口 0、未指定/回环/组播/广播/链路本地地址；按 `(priority, kind_rank, addr)` 排序；按地址去重（低优先级值先者胜）；截断至 `8` 条（`DIRECT_MAX_CANDIDATES`）；本地发送前与收到对端列表后各执行一次 |
-| 检查驱动 | 每 attempt 绑定一个 `hole_punch_candidate` UDP socket；周期 `200 ms` 向全部对端候选重发 Probe；`5 s` 超时；同时 spawn `accept` 任务等待对端发起的 SYN（`AbortOnDropHandle` 管理）；任一路径（本端 connect 验证地址成功 / accept 成功）即转 transport 并结束 |
+| 检查驱动 | 每 attempt 绑定一个 `hole_punch_candidate` UDP socket；周期 `200 ms` 向全部对端候选重发 Probe；`5 s` 超时；角色固定为单向：发起方（低 peer id 的 client check，`DirectCheckMode::Connect`）只对已验证地址 `connect()` 并 `add_client_transport`；响应方（responder check，`DirectCheckMode::Accept`）只 `accept()` 对端 SYN 并 `add_server_transport`（`AbortOnDropHandle` 管理）；同一 attempt 不再同时具备 connect 与 accept 路径 |
 | 并发与释放 | 节点级并发检查上限 `32`（`DIRECT_CHECK_MAX_CONCURRENT`，`Semaphore` + `OwnedSemaphorePermit`）；permit、UPnP 租约、attempt 注册随 `DirectCheckSocket` 一起释放（`finish()`） |
-| 任务筛选 | `UdpPunchTaskInfo.direct`：对端 `feature_flag.support_inband_direct == true` 且本端支持（本端普通成员恒为 true，foreign-network 强制 false）；`direct=true` 跳过 `can_punch_hole_as_client` NAT 矩阵；`my_nat_type.is_open()` 仍不生成任务、黑名单/已有直连/最近流量等原有过滤保留 |
+| 任务筛选 | `UdpPunchTaskInfo.direct`：对端 `feature_flag.support_inband_direct == true` 且本端支持（本端普通成员恒为 true，foreign-network 强制 false）；`direct=true` 跳过 `can_punch_hole_as_client` NAT 矩阵；仅较低 peer id 生成发起任务（`my_peer_id < dst_peer_id`，较高侧只响应 RPC）；不再因 `my_nat_type.is_open()` 提前返回（带内直连按实测连通性决策，公网节点在拥有较低 peer id 时同样需要发起，否则低 id 侧为 open、高 id 侧被规则过滤会导致无人发起）；黑名单/已有直连/最近流量等原有过滤保留 |
 | 重试策略 | `direct_attempt` 退避 `[1000,1000,2000,4000,4000,8000,8000,16000] ms`；`Ok(true)` 退出；Signaling 错误按 `should_blacklist_signal_error` 入黑名单；超时/未连通/普通错误按退避重试 |
 
 ### 13.2 落地路径
@@ -353,7 +356,7 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 3. **peer-reflexive 处理**：未实现控制面回传候选，改为双方各自以 Reply 源地址作为已验证地址直接 connect/accept；少一轮 RPC，对称 NAT 兜底语义不变。
 4. **黑名单范围**：检查超时/连接失败只退避重试，不入黑名单；只有 Signaling 错误按既有 `should_blacklist_signal_error` 规则入黑名单并终止该任务。与设计稿“失败记入黑名单”相比收窄，沿用旧打洞循环语义。
 5. **Mapped 候选条件**：仅在 UPnP/PCP/NAT-PMP 租约提供 gateway 外部端口且反射观测到公网 IP 时生成；无租约或无公网观测则跳过，不会用错误端口构造候选。
-6. **Open NAT 节点**：`collect_udp_punch_tasks` 仍在 `my_nat_type.is_open()` 时返回空，因此 open 节点不主动发起直连检查，但可作为 RPC 响应方执行 `ExchangeDirectCandidates` 并 accept 对端 SYN。
+6. **Open NAT 节点**：`collect_udp_punch_tasks` 仍在 `my_nat_type.is_open()` 时返回空，因此 open 节点不主动发起直连检查，但可作为 RPC 响应方执行 `ExchangeDirectCandidates` 并 accept 对端 SYN。（2026-12-26 更新：带内直连按 peer id 固定单一发起方后，若 open 节点恰为较低 peer id 会被该提前返回拦住导致无人发起，`collect_peers_need_task` 已移除该提前返回，open 节点同样按角色规则发起/响应。）
 7. **能力协商缺省**：对端 `feature_flag` 缺失或 `support_inband_direct=false` 视为不支持，继续走旧 NAT 矩阵与 `SendPunchPacket*` 路径。
 8. **模拟 NAT 端到端已验收（2026-12-24）**：Linux 单机 netns 三节点拓扑（cone↔cone、cone↔sym 直连成功且停中继仍通；sym↔sym 超时保持中继且无日志风暴）见 §15。已固化为自动化用例 `docs/lab/inband-direct/e2e.sh` 并接入 `.github/workflows/inband-direct-e2e.yml`（§16），三机手工复验步骤见 `docs/lab/inband-direct/README.md`。剩余事项：真实三机（家宽/热点/云主机）手工复验、§5.4 的 `nat` 展示降级与诊断字段、以及 Phase 3 清理（移除常驻分类器、旧 RPC 与 `SendPunchPacket*`）；现有旧路径保持可用。
 

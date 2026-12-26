@@ -36,10 +36,29 @@ pub(crate) const DIRECT_MAX_CANDIDATES: usize = 8;
 pub(crate) const DIRECT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Interval between probe rounds.
 pub(crate) const DIRECT_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
-/// Grace window a client-preferred check gives its own verified connect path
-/// before accepting an inbound punched session as server.
-pub(crate) const DIRECT_CLIENT_PREFERRED_ACCEPT_GRACE: std::time::Duration =
-    std::time::Duration::from_millis(350);
+
+/// Which half of the direct check handshake one attempt performs.
+///
+/// A direct check is an asymmetric request/response exchange: the initiator
+/// runs `ExchangeDirectCandidates` and owns the mux session handshake
+/// (`connect` + `add_client_transport`), the responder answers the RPC and
+/// owns the accepting half (`accept` + `add_server_transport`). Both halves
+/// must never run in the same attempt: if both endpoints connect at once the
+/// two sides create two distinct mux sessions (each side is the client of its
+/// own SYN) and then present the mismatched session to the tunnel handshake,
+/// which times out; if both endpoints accept at once neither ever sends the
+/// SYN and both wait forever.
+///
+/// The role is fixed by the exchange direction (who called the RPC), not by
+/// racing on `connect`/`accept`: only the lower peer id drives client checks
+/// (see `connector.rs`), so exactly one initiator exists per peer pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectCheckMode {
+    /// Initiator: probe, connect to the verified address, client handshake.
+    Connect,
+    /// Responder: probe, accept the initiator's SYN, server handshake.
+    Accept,
+}
 
 fn kind_rank(kind: DirectCandidateKind) -> u32 {
     match kind {
@@ -198,6 +217,7 @@ where
         remote_candidates,
         transport_sink,
         check_guard,
+        DirectCheckMode::Connect,
     )
     .await
     .map_err(UdpHolePunchClientError::Other)
@@ -242,6 +262,7 @@ where
         remote_candidates,
         transport_sink,
         None,
+        DirectCheckMode::Connect,
     )
     .await
 }
@@ -261,6 +282,7 @@ pub(crate) async fn run_direct_attempt_with_guard<T>(
     remote_candidates: Vec<DirectCandidate>,
     transport_sink: Arc<T>,
     check_guard: Option<PeerCheckGuard>,
+    mode: DirectCheckMode,
 ) -> anyhow::Result<bool>
 where
     T: UdpHolePunchTransportSink + 'static,
@@ -279,6 +301,7 @@ where
         transport_sink,
         cancel,
         check_guard,
+        mode,
     )
     .await
 }
@@ -297,8 +320,8 @@ where
     if cancel.is_cancelled() {
         return Ok(false);
     }
-    // Claim admission BEFORE starting the handshake so a sibling check (or
-    // our own accept half) cannot open a duplicate session in parallel.
+    // Claim admission BEFORE starting the handshake so a stale overlapping
+    // check cannot open a duplicate session in parallel.
     let claimed = check_guard
         .as_ref()
         .is_none_or(PeerCheckGuard::try_claim_admission);
@@ -321,6 +344,47 @@ where
     result
 }
 
+async fn accept_and_admit<T>(
+    socket: Arc<dyn DirectCheckSocket>,
+    transport_sink: Arc<T>,
+    cancel: CancellationToken,
+    check_guard: Option<PeerCheckGuard>,
+) -> anyhow::Result<bool>
+where
+    T: UdpHolePunchTransportSink + 'static,
+{
+    let punched = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(false),
+        result = socket.accept() => result?,
+    };
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
+    let claimed = check_guard
+        .as_ref()
+        .is_none_or(PeerCheckGuard::try_claim_admission);
+    if !claimed {
+        return Ok(false);
+    }
+    let remote_addr = punched.peer_addr();
+    let (connected, requested_url) = punched.into_connected();
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(false),
+        result = transport_sink.add_server_transport(connected, requested_url) => {
+            result.map(|_| true)
+        }
+    };
+    if matches!(result, Ok(true)) {
+        tracing::info!(%remote_addr, "in-band direct check accepted a peer session");
+    } else if let Some(guard) = &check_guard {
+        guard.release_admission();
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_direct_attempt_inner<T>(
     local: DirectAttemptId,
     remote: DirectAttemptId,
@@ -329,6 +393,7 @@ async fn run_direct_attempt_inner<T>(
     transport_sink: Arc<T>,
     cancel: CancellationToken,
     check_guard: Option<PeerCheckGuard>,
+    mode: DirectCheckMode,
 ) -> anyhow::Result<bool>
 where
     T: UdpHolePunchTransportSink + 'static,
@@ -336,143 +401,102 @@ where
     // `DirectProbePacket::probe(target, source)`: the peer's attempt is the
     // target, ours is the source that the peer's reply must carry back.
     let probe = build_direct_probe_packet(&DirectProbePacket::probe(remote, local));
-    let mut verified = socket.verified_addr();
-
-    // Both endpoints run a client-initiated check and an RPC responder check
-    // at the same time. If both sides take the accept path first they both
-    // wait for a client handshake that never comes (server/server deadlock).
-    // The lower peer id therefore prefers opening the client transport: when
-    // an accept resolves, it yields a short grace window to the verified
-    // connect path and only accepts as server if no verified address arrives
-    // (e.g. the peer's NAT is symmetric and only our inbound punch got
-    // through). The higher peer id accepts immediately. Both paths stay
-    // enabled so NAT-topology-forced roles still work.
-    let role = check_guard.as_ref().map(PeerCheckGuard::role);
-    let prefers_client = role == Some(DirectCheckRole::Client);
     tracing::debug!(
         local_attempt = local.attempt_id,
         remote_attempt = remote.attempt_id,
-        role = ?role,
-        "in-band direct: check role resolved"
+        ?mode,
+        "in-band direct: check mode resolved"
     );
-
-    let accept_task: JoinHandle<anyhow::Result<bool>> = {
-        let socket = socket.clone();
-        let transport_sink = transport_sink.clone();
-        let cancel = cancel.clone();
-        let check_guard = check_guard.clone();
-        let accept_verified = socket.verified_addr();
-        tokio::spawn(async move {
-            let punched = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(false),
-                result = socket.accept() => result?,
-            };
-            if cancel.is_cancelled() {
-                return Ok(false);
-            }
-            if prefers_client {
-                let grace = sleep(DIRECT_CLIENT_PREFERRED_ACCEPT_GRACE);
-                tokio::pin!(grace);
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Ok(false),
-                    _ = &mut grace => {}
-                }
-                if accept_verified.borrow().is_some() {
-                    // A direct reply verified the peer while we waited: let
-                    // the connect path open the client transport instead.
-                    cancel.cancelled().await;
-                    return Ok(false);
-                }
-            }
-            let claimed = check_guard
-                .as_ref()
-                .is_none_or(PeerCheckGuard::try_claim_admission);
-            if !claimed {
-                return Ok(false);
-            }
-            let remote_addr = punched.peer_addr();
-            let (connected, requested_url) = punched.into_connected();
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Ok(false),
-                result = transport_sink.add_server_transport(connected, requested_url) => {
-                    result.map(|_| true)
-                }
-            };
-            if matches!(result, Ok(true)) {
-                tracing::info!(%remote_addr, "in-band direct check accepted a peer session");
-            } else if let Some(guard) = &check_guard {
-                guard.release_admission();
-            }
-            result
-        })
-    };
-    let mut accept_task = AbortOnDropHandle::new(accept_task);
-
     send_direct_probes(socket.as_ref(), &probe, &remote_candidates).await;
     let deadline = sleep(DIRECT_ATTEMPT_TIMEOUT);
     tokio::pin!(deadline);
 
-    loop {
-        if cancel.is_cancelled() {
-            return Ok(false);
-        }
-        let confirmed = { *verified.borrow_and_update() };
-        if let Some(confirmed_addr) = confirmed {
-            let connect = connect_and_admit(
-                socket.clone(),
-                confirmed_addr,
-                transport_sink.clone(),
-                cancel.clone(),
-                check_guard.clone(),
-            );
-            tokio::pin!(connect);
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(false),
-                result = &mut connect => result,
-                _ = &mut deadline => return Ok(false),
-            };
-            return match result {
-                Ok(true) => {
-                    tracing::info!(remote_addr = %confirmed_addr, "in-band direct check connected");
-                    Ok(true)
-                }
-                Ok(false) => Ok(false),
-                Err(err) => {
-                    tracing::debug!(
-                        ?err,
-                        remote_addr = %confirmed_addr,
-                        "in-band direct: connect to verified address failed"
-                    );
-                    Ok(false)
-                }
-            };
-        }
-
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Ok(false);
-            }
-            result = &mut accept_task => {
-                return match result {
-                    Ok(Ok(accepted)) => Ok(accepted),
-                    Ok(Err(err)) => Err(err),
-                    Err(err) => Err(anyhow::anyhow!("direct check accept task failed: {err}")),
-                };
-            }
-            changed = verified.changed() => {
-                if changed.is_err() {
+    match mode {
+        DirectCheckMode::Connect => {
+            let mut verified = socket.verified_addr();
+            loop {
+                if cancel.is_cancelled() {
                     return Ok(false);
                 }
+                let confirmed = { *verified.borrow_and_update() };
+                if let Some(confirmed_addr) = confirmed {
+                    let connect = connect_and_admit(
+                        socket.clone(),
+                        confirmed_addr,
+                        transport_sink.clone(),
+                        cancel.clone(),
+                        check_guard.clone(),
+                    );
+                    tokio::pin!(connect);
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(false),
+                        result = &mut connect => result,
+                        _ = &mut deadline => return Ok(false),
+                    };
+                    return match result {
+                        Ok(true) => {
+                            tracing::info!(remote_addr = %confirmed_addr, "in-band direct check connected");
+                            Ok(true)
+                        }
+                        Ok(false) => Ok(false),
+                        Err(err) => {
+                            tracing::debug!(
+                                ?err,
+                                remote_addr = %confirmed_addr,
+                                "in-band direct: connect to verified address failed"
+                            );
+                            Ok(false)
+                        }
+                    };
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(false),
+                    changed = verified.changed() => {
+                        if changed.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                    _ = sleep(DIRECT_PROBE_INTERVAL) => {
+                        send_direct_probes(socket.as_ref(), &probe, &remote_candidates).await;
+                    }
+                    _ = &mut deadline => return Ok(false),
+                }
             }
-            _ = sleep(DIRECT_PROBE_INTERVAL) => {
-                send_direct_probes(socket.as_ref(), &probe, &remote_candidates).await;
+        }
+        DirectCheckMode::Accept => {
+            let accept_task: JoinHandle<anyhow::Result<bool>> = {
+                let socket = socket.clone();
+                let transport_sink = transport_sink.clone();
+                let cancel = cancel.clone();
+                let check_guard = check_guard.clone();
+                tokio::spawn(async move {
+                    accept_and_admit(socket, transport_sink, cancel, check_guard).await
+                })
+            };
+            let mut accept_task = AbortOnDropHandle::new(accept_task);
+            loop {
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(false),
+                    result = &mut accept_task => {
+                        return match result {
+                            Ok(Ok(accepted)) => Ok(accepted),
+                            Ok(Err(err)) => Err(err),
+                            Err(err) => Err(anyhow::anyhow!("direct check accept task failed: {err}")),
+                        };
+                    }
+                    _ = sleep(DIRECT_PROBE_INTERVAL) => {
+                        send_direct_probes(socket.as_ref(), &probe, &remote_candidates).await;
+                    }
+                    _ = &mut deadline => return Ok(false),
+                }
             }
-            _ = &mut deadline => return Ok(false),
         }
     }
 }
@@ -484,14 +508,7 @@ where
 /// - `checks` tracks live checks for a peer; admission is claimed atomically
 ///   before a tunnel handshake starts, cancelling all sibling checks so they
 ///   neither open duplicate sessions nor cross packets into an active handshake.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DirectCheckRole {
-    Client,
-    Server,
-}
-
 pub(crate) struct DirectCheckCoordinator {
-    local_peer_id: PeerId,
     inner: Mutex<DirectCheckCoordinatorInner>,
 }
 
@@ -509,9 +526,8 @@ struct PeerCheckGroup {
 }
 
 impl DirectCheckCoordinator {
-    pub(crate) fn new(local_peer_id: PeerId) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            local_peer_id,
             inner: Mutex::new(DirectCheckCoordinatorInner::default()),
         }
     }
@@ -527,17 +543,11 @@ impl DirectCheckCoordinator {
             .or_default()
             .tokens
             .push((seq, token.clone()));
-        let role = if self.local_peer_id > peer_id {
-            DirectCheckRole::Server
-        } else {
-            DirectCheckRole::Client
-        };
         PeerCheckGuard {
             inner: Arc::new(PeerCheckRegistration {
                 peer_id,
                 seq,
                 token,
-                role,
                 coordinator: Arc::downgrade(self),
             }),
         }
@@ -600,9 +610,13 @@ impl DirectCheckCoordinator {
         let mut inner = self.inner.lock().unwrap();
         if let Some(group) = inner.checks.get_mut(&peer_id) {
             group.tokens.retain(|(entry_seq, _)| *entry_seq != seq);
+            if group.admission_owner == Some(seq) {
+                // The admitted check went away without an explicit release
+                // (e.g. its task was aborted mid-handshake): clear the claim
+                // so a still-live sibling is not blocked behind a dead seq.
+                group.admission_owner = None;
+            }
             if group.tokens.is_empty() {
-                // Drops `admission_owner` together with the empty group so a
-                // later fresh round (e.g. after disconnect) starts unclaimed.
                 inner.checks.remove(&peer_id);
             }
         }
@@ -640,17 +654,12 @@ struct PeerCheckRegistration {
     peer_id: PeerId,
     seq: u64,
     token: CancellationToken,
-    role: DirectCheckRole,
     coordinator: Weak<DirectCheckCoordinator>,
 }
 
 impl PeerCheckGuard {
     pub(crate) fn cancel_token(&self) -> CancellationToken {
         self.inner.token.clone()
-    }
-
-    pub(crate) fn role(&self) -> DirectCheckRole {
-        self.inner.role
     }
 
     pub(crate) fn try_claim_admission(&self) -> bool {
@@ -826,6 +835,7 @@ mod tests {
         accepted: AtomicUsize,
         finished: AtomicUsize,
         connect: Mutex<Option<FakeConnectFn>>,
+        accept_peer: Mutex<Option<SocketAddr>>,
     }
 
     impl FakeCheckSocket {
@@ -838,7 +848,14 @@ mod tests {
                 accepted: AtomicUsize::new(0),
                 finished: AtomicUsize::new(0),
                 connect: Mutex::new(None),
+                accept_peer: Mutex::new(None),
             }
+        }
+
+        /// Make `accept()` resolve immediately with a punched session from
+        /// `peer`, mimicking an initiator SYN arriving at the check socket.
+        fn accept_from(&self, peer: SocketAddr) {
+            *self.accept_peer.lock().unwrap() = Some(peer);
         }
     }
 
@@ -866,7 +883,11 @@ mod tests {
 
         async fn accept(&self) -> anyhow::Result<UdpPunchSocket> {
             self.accepted.fetch_add(1, Ordering::SeqCst);
-            std::future::pending().await
+            let peer = *self.accept_peer.lock().unwrap();
+            match peer {
+                Some(peer) => Ok(punched(peer)),
+                None => std::future::pending().await,
+            }
         }
 
         fn set_remote_attempt(&self, _remote: DirectAttemptId) {}
@@ -1196,7 +1217,7 @@ mod tests {
 
     #[test]
     fn coordinator_admission_cancels_only_sibling_checks_of_same_peer() {
-        let coordinator = Arc::new(DirectCheckCoordinator::new(0));
+        let coordinator = Arc::new(DirectCheckCoordinator::new());
         let first = coordinator.begin_check(42);
         let sibling = coordinator.begin_check(42);
         let other_peer = coordinator.begin_check(99);
@@ -1217,22 +1238,82 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_splits_client_and_server_roles_by_peer_id() {
-        // Lower peer id connects as client; the higher peer id accepts as
-        // server. Both checks on a node share the same role, so a node never
-        // races itself into server/server (or client/client) with its peer.
-        let lower = Arc::new(DirectCheckCoordinator::new(10));
-        assert_eq!(lower.begin_check(20).role(), DirectCheckRole::Client);
-        assert_eq!(lower.begin_check(20).role(), DirectCheckRole::Client);
+    fn dropping_an_admitted_check_releases_admission_for_live_sibling() {
+        let coordinator = Arc::new(DirectCheckCoordinator::new());
+        let first = coordinator.begin_check(21);
+        let second = coordinator.begin_check(21);
+        assert!(first.try_claim_admission());
+        assert!(!second.try_claim_admission());
 
-        let higher = Arc::new(DirectCheckCoordinator::new(30));
-        assert_eq!(higher.begin_check(20).role(), DirectCheckRole::Server);
-        assert_eq!(higher.begin_check(20).role(), DirectCheckRole::Server);
+        // Aborted mid-handshake: the claim disappears with the guard instead
+        // of pinning the peer to a dead seq.
+        drop(first);
+        assert!(second.try_claim_admission());
+        drop(second);
+        assert_eq!(coordinator.active_check_count(21), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_mode_connects_and_never_accepts() {
+        let socket = Arc::new(FakeCheckSocket::new());
+        socket
+            .verified_tx
+            .send_replace(Some("203.0.113.2:40000".parse().unwrap()));
+        socket.accept_from("203.0.113.2:40000".parse().unwrap());
+        let socket_dyn: Arc<dyn DirectCheckSocket> = socket.clone();
+        let sink = Arc::new(RecordSink::default());
+        let result = run_direct_attempt_with_guard(
+            DirectAttemptId::random(),
+            DirectAttemptId::random(),
+            socket_dyn,
+            vec![candidate(DirectCandidateKind::Host, "192.168.1.5:11010", 0)],
+            sink.clone(),
+            None,
+            DirectCheckMode::Connect,
+        )
+        .await
+        .unwrap();
+        assert!(result);
+        assert_eq!(sink.clients.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.servers.load(Ordering::SeqCst), 0);
+        assert_eq!(socket.accepted.load(Ordering::SeqCst), 0);
+        assert!(socket.connect_to.lock().unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_mode_accepts_and_never_connects() {
+        let socket = Arc::new(FakeCheckSocket::new());
+        socket
+            .verified_tx
+            .send_replace(Some("203.0.113.1:40000".parse().unwrap()));
+        let peer = "203.0.113.1:40000".parse().unwrap();
+        socket.accept_from(peer);
+        let socket_dyn: Arc<dyn DirectCheckSocket> = socket.clone();
+        let sink = Arc::new(RecordSink::default());
+        let result = run_direct_attempt_with_guard(
+            DirectAttemptId::random(),
+            DirectAttemptId::random(),
+            socket_dyn,
+            vec![candidate(DirectCandidateKind::Host, "192.168.1.5:11010", 0)],
+            sink.clone(),
+            None,
+            DirectCheckMode::Accept,
+        )
+        .await
+        .unwrap();
+        assert!(result);
+        assert_eq!(sink.servers.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.clients.load(Ordering::SeqCst), 0);
+        assert!(socket.connect_to.lock().unwrap().is_none());
+        assert_eq!(socket.accepted.load(Ordering::SeqCst), 1);
+        // Responder keeps probing so the initiator can learn a working
+        // (possibly peer-reflexive) address even when its own probes are lost.
+        assert!(!socket.probes.lock().unwrap().is_empty());
     }
 
     #[test]
     fn admission_claim_release_lets_new_checks_claim_again() {
-        let coordinator = Arc::new(DirectCheckCoordinator::new(0));
+        let coordinator = Arc::new(DirectCheckCoordinator::new());
         let first = coordinator.begin_check(5);
         assert!(first.try_claim_admission());
         first.release_admission();
@@ -1245,7 +1326,7 @@ mod tests {
 
     #[tokio::test]
     async fn coordinator_register_responder_aborts_previous_same_peer_task() {
-        let coordinator = Arc::new(DirectCheckCoordinator::new(0));
+        let coordinator = Arc::new(DirectCheckCoordinator::new());
         let first_task = tokio::spawn(async {
             std::future::pending::<()>().await;
         });
@@ -1307,7 +1388,7 @@ mod tests {
             }
         }
 
-        let coordinator = Arc::new(DirectCheckCoordinator::new(0));
+        let coordinator = Arc::new(DirectCheckCoordinator::new());
         // Winner claims admission BEFORE loser starts, so loser's own token
         // was not cancelled at claim time; loser's admission gate must still
         // block it from entering add_client_transport.
@@ -1333,6 +1414,7 @@ mod tests {
                 vec![candidate(DirectCandidateKind::Host, "203.0.113.9:40000", 0)],
                 loser_sink,
                 Some(loser_guard),
+                DirectCheckMode::Connect,
             )
             .await
         });

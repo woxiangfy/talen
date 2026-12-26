@@ -276,9 +276,25 @@ impl DirectCheckRegistry {
             return None;
         }
         match packet.kind {
-            DirectProbeKind::Probe => Some(build_direct_probe_packet(
-                &DirectProbePacket::reply_to(packet),
-            )),
+            DirectProbeKind::Probe => {
+                // A valid Probe proves the peer's check socket is reachable at
+                // `src` and that our Reply (sent back to that same source) is
+                // on an established return path, so `src` is a verified
+                // (possibly peer-reflexive) address just like a Reply source.
+                // Without this, an initiator behind a cone NAT probing a
+                // symmetric-NAT responder could never learn the responder's
+                // fresh mapping because its own probes to the advertised
+                // candidates are dropped before the responder ever replies.
+                let _ = attempt.verified.send_if_modified(|verified| {
+                    if verified.is_some() {
+                        false
+                    } else {
+                        *verified = Some(src);
+                        true
+                    }
+                });
+                Some(build_direct_probe_packet(&DirectProbePacket::reply_to(packet)))
+            }
             DirectProbeKind::Reply => {
                 let _ = attempt.verified.send_if_modified(|verified| {
                     if verified.is_some() {
@@ -420,6 +436,30 @@ mod tests {
         assert!(registry.verified_receiver(attempt(10, 0x11)).is_some());
         assert!(registry.verified_receiver(attempt(10, 0x12)).is_none());
         assert!(registry.verified_receiver(attempt(11, 0x11)).is_none());
+    }
+
+    #[test]
+    fn valid_probe_source_is_recorded_as_verified_address() {
+        let registry = DirectCheckRegistry::new();
+        let local = attempt(10, 0x11);
+        let remote = attempt(20, 0x22);
+        let now = Instant::now();
+        let mut verified = registry
+            .register_at(now, local, DIRECT_CHECK_ATTEMPT_TTL)
+            .unwrap();
+        assert!(registry.set_remote(local, remote));
+        assert_eq!(*verified.borrow(), None);
+
+        // Peer's probe arrives from a peer-reflexive mapping: reply it and
+        // record that source as verified so the initiator can connect there.
+        let probe = DirectProbePacket::probe(local, remote);
+        assert!(registry.handle_packet_at(now, &probe, addr(5200)).is_some());
+        assert_eq!(*verified.borrow_and_update(), Some(addr(5200)));
+
+        // A later source (probe or reply) does not flap the first verified
+        // address.
+        assert!(registry.handle_packet_at(now, &probe, addr(5300)).is_some());
+        assert_eq!(*verified.borrow_and_update(), Some(addr(5200)));
     }
 
     #[test]
