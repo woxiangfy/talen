@@ -84,7 +84,9 @@ pub(crate) fn compact_runtime_core_host_config() -> CoreInstanceHostConfig {
     config.quic_enabled = false;
     config.udp_broadcast_enabled = false;
     config.upnp_enabled = false;
-    config.tcp_hole_punching_enabled = false;
+    // TCP in-band direct is part of the product runtime (reflector TCP
+    // observation + hole punch engine), so the compact host keeps the build's
+    // `tcp-hole-punch` capability instead of forcing it off.
     config.ignore_unsupported_config = true;
     config.endpoint_protocols = vec!["tcp".to_owned(), "udp".to_owned()];
     config
@@ -157,6 +159,23 @@ mod tests {
             cfg!(all(target_os = "linux", feature = "public-ipv6-provider"))
         );
         assert_eq!(config.easytier_version, EASYTIER_VERSION);
+    }
+
+    #[test]
+    fn compact_runtime_keeps_the_builds_tcp_hole_punch_capability() {
+        // The product runtime (`tl`/`tlm`) runs in compact mode; TCP in-band
+        // direct is supported there, so the compact host must not force the
+        // capability off when the build enables `tcp-hole-punch`.
+        let compact = compact_runtime_core_host_config();
+        let full = runtime_core_host_config();
+        assert_eq!(
+            compact.tcp_hole_punching_enabled,
+            cfg!(feature = "tcp-hole-punch")
+        );
+        assert_eq!(
+            compact.tcp_hole_punching_enabled,
+            full.tcp_hole_punching_enabled
+        );
     }
 
     #[test]

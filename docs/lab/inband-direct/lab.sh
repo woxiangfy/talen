@@ -40,18 +40,19 @@ setup_nat() { # ns wan lan cidr ext cli mode
   ip netns exec "$ns" iptables -P FORWARD DROP
   case "$mode" in
     cone)
-      # full cone：出向端口保持，入向任意 UDP 都转给内网节点（port 不变）
+      # full cone：出向端口保持，入向任意 UDP/TCP 都转给内网节点（port 不变）
       ip netns exec "$ns" iptables -t nat -A POSTROUTING -s "$cidr" -o "$wan" -j SNAT --to-source "$ext"
       ip netns exec "$ns" iptables -t nat -A PREROUTING -i "$wan" -p udp -j DNAT --to-destination "$cli"
+      ip netns exec "$ns" iptables -t nat -A PREROUTING -i "$wan" -p tcp -j DNAT --to-destination "$cli"
       ip netns exec "$ns" iptables -A FORWARD -i "$lan" -o "$wan" -j ACCEPT
       ip netns exec "$ns" iptables -A FORWARD -i "$wan" -o "$lan" -j ACCEPT
       ;;
     sym)
-      # 对称 NAT：每个目的新建映射并随机端口；仅放行 ESTABLISHED/RELATED 回包
+      # 对称 NAT：每个目的新建映射并随机端口（UDP/TCP）；仅放行 ESTABLISHED/RELATED 回包
       ip netns exec "$ns" iptables -t nat -A POSTROUTING -p udp -s "$cidr" -o "$wan" \
         -j SNAT --to-source "$ext:40000-49999" --random
       ip netns exec "$ns" iptables -t nat -A POSTROUTING -p tcp -s "$cidr" -o "$wan" \
-        -j SNAT --to-source "$ext"
+        -j SNAT --to-source "$ext:40000-49999" --random
       ip netns exec "$ns" iptables -A FORWARD -i "$lan" -o "$wan" -j ACCEPT
       ip netns exec "$ns" iptables -A FORWARD -i "$wan" -o "$lan" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
       ;;

@@ -225,7 +225,7 @@ udp_port_mapping = true  # 可选；允许自动 UDP 端口映射（UPnP-IGD / N
 | `mode` 不是 `off/direct/reflector/both` | 配置解析失败，错误信息列出 4 个合法值 |
 | `mode` 不含 `direct`，但显式写了 `udp_method` 或 `tcp_method` | **启动失败**：`udp_method/tcp_method only apply to mode "direct" or "both"; remove it or change mode`（S2） |
 | `mode` 含 `direct`，但 `udp_method = false` 且 `tcp_method = false` | **启动失败**：`at least one of udp_method / tcp_method must be true when mode allows direct` |
-| `tcp_method = true`，但当前构建未启用 `tcp-hole-punch` 特性 | **启动失败**：提示用启用该特性的构建，或把 `tcp_method` 设为 `false`（不静默降级） |
+| `tcp_method = true`，但当前构建未启用 `tcp-hole-punch` 特性 | **启动失败**：提示用启用该特性的构建，或把 `tcp_method` 设为 `false`（不静默降级）。`talen` 产品构建（`tl`/`tlm`）已默认启用该特性，且 compact runtime 不再关闭 `tcp_hole_punching_enabled` |
 | `[p2p]` 内出现未知字段（如 `tcp_stun_servers`、`methods`） | `P2pConfig` 开启 `deny_unknown_fields`，解析失败并提示合法字段；`tcp_stun_servers` 额外提示“地址观测由 `mode = "reflector"` 的成员提供” |
 | `mode` 含 `reflector`，但 `listeners` 中既没有 `udp://` 也没有 `tcp://` | **启动失败**：`mode = "reflector" requires at least one udp:// or tcp:// listener; add one to listeners or change mode to "off"/"direct"`（取代现在的 warn + 静默清 false） |
 | `fallback = false` 且 `mode` 不含 `direct` | **启动失败**：`fallback = false requires mode "direct" or "both"`（默认的 `fallback = true` 或显式写 `true` 不报错） |

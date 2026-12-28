@@ -8,13 +8,20 @@
 #   ad_node_b -- ad_nat_b --/
 #              203.0.113.2
 #
-# Cases:
+# Cases (UDP in-band direct, [p2p] mode="direct" with the default udp_method):
 #   cone-cone : direct expected; must keep working after the relay node is killed
 #   cone-sym  : direct expected via peer-reflexive (symmetric NAT picks a fresh port)
 #   sym-sym   : direct NOT expected; relay keeps working and direct retries stay bounded
 #
+# Cases (TCP in-band direct, [p2p] udp_method=false tcp_method=true on A/B; the
+# reflector R keeps tcp+udp listeners and serves both observations):
+#   tcp-cone-cone : TCP direct expected (tunnel=tcp); must survive killing the relay
+#   tcp-cone-sym  : TCP direct expected (the symmetric side dials the cone side's mapping)
+#   tcp-sym-sym   : TCP direct NOT expected; relay keeps working and retries stay bounded
+#
 # Usage:
-#   sudo BIN=/path/to/tlm bash e2e.sh [cone-cone] [cone-sym] [sym-sym]
+#   sudo BIN=/path/to/tlm bash e2e.sh [cone-cone] [cone-sym] [sym-sym] \
+#     [tcp-cone-cone] [tcp-cone-sym] [tcp-sym-sym]
 #
 # Environment:
 #   BIN          tlm binary (default: <repo>/target/release/tlm, then target/debug/tlm)
@@ -113,19 +120,20 @@ setup_nat() { # ns wan lan cidr ext cli mode
   case "$mode" in
     cone)
       # Full-cone-ish: preserve the source port going out, and forward any
-      # inbound UDP on the public address to the node (port unchanged).
+      # inbound UDP/TCP on the public address to the node (port unchanged).
       ip netns exec "$ns" iptables -t nat -A POSTROUTING -s "$cidr" -o "$wan" -j SNAT --to-source "$ext"
       ip netns exec "$ns" iptables -t nat -A PREROUTING -i "$wan" -p udp -j DNAT --to-destination "$cli"
+      ip netns exec "$ns" iptables -t nat -A PREROUTING -i "$wan" -p tcp -j DNAT --to-destination "$cli"
       ip netns exec "$ns" iptables -A FORWARD -i "$lan" -o "$wan" -j ACCEPT
       ip netns exec "$ns" iptables -A FORWARD -i "$wan" -o "$lan" -j ACCEPT
       ;;
     sym)
-      # Symmetric: a fresh random mapping per destination; only replies to
-      # established flows may re-enter the LAN.
+      # Symmetric: a fresh random mapping per destination (UDP and TCP); only
+      # replies to established flows may re-enter the LAN.
       ip netns exec "$ns" iptables -t nat -A POSTROUTING -p udp -s "$cidr" -o "$wan" \
         -j SNAT --to-source "$ext:40000-49999" --random
       ip netns exec "$ns" iptables -t nat -A POSTROUTING -p tcp -s "$cidr" -o "$wan" \
-        -j SNAT --to-source "$ext"
+        -j SNAT --to-source "$ext:40000-49999" --random
       ip netns exec "$ns" iptables -A FORWARD -i "$lan" -o "$wan" -j ACCEPT
       ip netns exec "$ns" iptables -A FORWARD -i "$wan" -o "$lan" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
       ;;
@@ -163,9 +171,9 @@ setup_topology() { # mode_a mode_b
 
 # --- nodes ------------------------------------------------------------------
 
-prepare_configs() {
+prepare_configs() { # [udp|tcp]
+  local method=${1:-udp} tag
   mkdir -p "$LOG_DIR"
-  local tag
   for tag in r a b; do
     cp "$SCRIPT_DIR/$tag.toml" "$LOG_DIR/$tag.toml"
     if [ "$USE_TUN" != "1" ]; then
@@ -178,6 +186,27 @@ open(path, "w", encoding="utf-8").write(text)
 PY
     fi
   done
+  if [ "$method" = "tcp" ]; then
+    # TCP-only direct on the NAT nodes. R (reflector) keeps both listeners:
+    # its tcp:// listener serves the in-band TCP probe observation.
+    for tag in a b; do
+      python3 - "$LOG_DIR/$tag.toml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8", newline="").read()
+nl = "\r\n" if "\r\n" in text else "\n"
+old = "[p2p]" + nl + 'mode = "direct"' + nl
+if old not in text:
+    sys.exit(f"{path}: [p2p] mode = \"direct\" section not found")
+text = text.replace(
+    old,
+    old + "udp_method = false" + nl + "tcp_method = true" + nl,
+    1,
+)
+open(path, "w", encoding="utf-8", newline="").write(text)
+PY
+    done
+  fi
 }
 
 start_node() { # tag ns
@@ -307,6 +336,20 @@ count_direct_logs() { # tag
   grep -ac "in-band direct" "$LOG_DIR/$1.log" 2>/dev/null || true
 }
 
+assert_tcp_direct_log() { # tag
+  local tag=$1
+  if ! grep -aq "tcp direct check admitted a peer connection" "$LOG_DIR/$tag.log"; then
+    fail "$tag.log has no tcp direct admission line"
+  fi
+  if ! grep -aq "tcp reflect probe observed" "$LOG_DIR/$tag.log"; then
+    fail "$tag.log has no tcp reflect observation line"
+  fi
+}
+
+count_tcp_direct_logs() { # tag
+  grep -acE "tcp (hole punch|direct)" "$LOG_DIR/$1.log" 2>/dev/null || true
+}
+
 dump_logs() {
   [ -d "$LOG_DIR" ] || return 0
   local tag
@@ -326,6 +369,7 @@ case_direct() { # name mode_a mode_b
   echo "=== case $name: expect DIRECT (nat_a=$mode_a nat_b=$mode_b) ==="
   reset_env
   setup_topology "$mode_a" "$mode_b"
+  prepare_configs udp
   start_nodes
 
   wait_for 60 "node a sees lab-b over a tunnel" peer_connected ad_a lab-b
@@ -353,6 +397,7 @@ case_sym_sym() {
   echo "=== case sym-sym: expect RELAY (direct must fail cleanly) ==="
   reset_env
   setup_topology sym sym
+  prepare_configs udp
   start_nodes
 
   wait_for 90 "node a sees lab-b over the relay" peer_connected ad_a lab-b
@@ -376,6 +421,67 @@ case_sym_sym() {
   echo "PASS: sym-sym"
 }
 
+case_tcp_direct() { # name mode_a mode_b
+  local name=$1 mode_a=$2 mode_b=$3
+  echo "=== case $name: expect TCP DIRECT (nat_a=$mode_a nat_b=$mode_b) ==="
+  reset_env
+  setup_topology "$mode_a" "$mode_b"
+  prepare_configs tcp
+  start_nodes
+
+  wait_for 60 "node a sees lab-b over a tunnel" peer_connected ad_a lab-b
+  wait_for 60 "node b sees lab-a over a tunnel" peer_connected ad_b lab-a
+  wait_for 60 "node a reports a direct route to lab-b" peer_direct ad_a lab-b true
+  wait_for 60 "node b reports a direct route to lab-a" peer_direct ad_b lab-a true
+  [ "$(peer_field ad_a lab-b tunnel || true)" = "tcp" ] || fail "$name: a tunnel is not tcp"
+  [ "$(peer_field ad_b lab-a tunnel || true)" = "tcp" ] || fail "$name: b tunnel is not tcp"
+
+  assert_ping ad_node_a 10.144.144.2 "$name a->b direct"
+  assert_ping ad_node_b 10.144.144.1 "$name b->a direct"
+  assert_tcp_direct_log a
+  assert_tcp_direct_log b
+
+  # The direct tunnel must not depend on the relay/reflector once established.
+  kill_node r
+  sleep 2
+  assert_ping ad_node_a 10.144.144.2 "$name a->b after relay stopped"
+  assert_ping ad_node_b 10.144.144.1 "$name b->a after relay stopped"
+  [ "$(peer_field ad_a lab-b direct || true)" = "true" ] || fail "$name: a lost its direct route after r stopped"
+  [ "$(peer_field ad_b lab-a direct || true)" = "true" ] || fail "$name: b lost its direct route after r stopped"
+
+  echo "PASS: $name"
+}
+
+case_tcp_sym_sym() {
+  echo "=== case tcp-sym-sym: expect RELAY (TCP direct must fail cleanly) ==="
+  reset_env
+  setup_topology sym sym
+  prepare_configs tcp
+  start_nodes
+
+  wait_for 90 "node a sees lab-b over the relay" peer_connected ad_a lab-b
+  wait_for 90 "node b sees lab-a over the relay" peer_connected ad_b lab-a
+
+  sleep 20
+  [ "$(peer_field ad_a lab-b direct || true)" = "false" ] || fail "tcp-sym-sym: a unexpectedly reports a direct route"
+  [ "$(peer_field ad_b lab-a direct || true)" = "false" ] || fail "tcp-sym-sym: b unexpectedly reports a direct route"
+  assert_ping ad_node_a 10.144.144.2 "tcp-sym-sym a->b via relay"
+  assert_ping ad_node_b 10.144.144.1 "tcp-sym-sym b->a via relay"
+
+  local tag count
+  for tag in a b; do
+    if grep -aq "tcp direct check admitted a peer connection" "$LOG_DIR/$tag.log"; then
+      fail "tcp-sym-sym: $tag.log shows an admitted TCP direct connection"
+    fi
+    count="$(count_tcp_direct_logs "$tag")"
+    if [ "$count" -lt 1 ] || [ "$count" -gt 120 ]; then
+      fail "tcp-sym-sym: $tag.log has $count 'tcp hole punch/direct' lines (expected 1..120, no log storm)"
+    fi
+  done
+
+  echo "PASS: tcp-sym-sym"
+}
+
 cleanup() {
   local rc=$?
   trap - EXIT
@@ -392,11 +498,10 @@ cleanup() {
 main() {
   require_tools
   trap cleanup EXIT
-  prepare_configs
 
   local cases=("$@")
   if [ "${#cases[@]}" -eq 0 ]; then
-    cases=(cone-cone cone-sym sym-sym)
+    cases=(cone-cone cone-sym sym-sym tcp-cone-cone tcp-cone-sym tcp-sym-sym)
   fi
 
   local name
@@ -405,8 +510,11 @@ main() {
       cone-cone) case_direct cone-cone cone cone ;;
       cone-sym) case_direct cone-sym cone sym ;;
       sym-sym) case_sym_sym ;;
+      tcp-cone-cone) case_tcp_direct tcp-cone-cone cone cone ;;
+      tcp-cone-sym) case_tcp_direct tcp-cone-sym cone sym ;;
+      tcp-sym-sym) case_tcp_sym_sym ;;
       *)
-        echo "e2e: unknown case '$name' (valid: cone-cone cone-sym sym-sym)" >&2
+        echo "e2e: unknown case '$name' (valid: cone-cone cone-sym sym-sym tcp-cone-cone tcp-cone-sym tcp-sym-sym)" >&2
         exit 2
         ;;
     esac

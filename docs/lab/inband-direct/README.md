@@ -4,9 +4,9 @@
 
 | 文件 | 用途 |
 |---|---|
-| `e2e.sh` | **自动化端到端用例**：单机 netns + iptables 模拟拓扑，跑 cone↔cone、cone↔sym、sym↔sym 三个场景并断言结果（root 运行，约 65 秒） |
+| `e2e.sh` | **自动化端到端用例**：单机 netns + iptables 模拟拓扑，跑 3 个 UDP 场景（cone↔cone、cone↔sym、sym↔sym）与 3 个 TCP 场景（tcp-cone-cone、tcp-cone-sym、tcp-sym-sym）并断言结果（root 运行，全量约 2 分钟） |
 | `lab.sh` | 手工交互式实验脚本：`up` / `start` / `status` / `ping` / `watch` / `down`，便于抓包和观察日志 |
-| `r.toml` / `a.toml` / `b.toml` | 三节点配置：R 为公网中继 + 反射点，A/B 为 NAT 后节点；**不配置 `stun_servers`** |
+| `r.toml` / `a.toml` / `b.toml` | 三节点配置：R 为公网中继 + 反射点（`tcp://` + `udp://` 11010 双 listener），A/B 为 NAT 后节点；**不配置 `stun_servers`**。TCP 场景由 `e2e.sh` 在副本上追加 `udp_method = false` / `tcp_method = true` |
 
 ## 1. 自动化用例（e2e.sh）
 
@@ -39,6 +39,15 @@ sudo BIN="$PWD/target/release/tlm" LOG_DIR=/tmp/inband-direct-e2e \
 | `cone-cone` | A/B 均为 full-cone NAT | A、B 互相看到路由且 `direct=true`；A↔B 双向 ping 3/3；**杀掉 R 后**双向 ping 仍 3/3 且仍 `direct=true`；双方日志有 `in-band direct check connected/accepted/admitted` |
 | `cone-sym` | A 为 cone，B 为对称 NAT（映射端口 40000–49999 随机） | 同上（验证 peer-reflexive 路径） |
 | `sym-sym` | A/B 均为对称 NAT | 20 秒后双方仍 `direct=false`；经 R 中继双向 ping 3/3；每端 `in-band direct` 日志行数在 1..60 之间（有重试但无日志风暴） |
+| `tcp-cone-cone` | A/B 均为 full-cone NAT；A/B `udp_method=false tcp_method=true` | 同 `cone-cone`，且 `tunnel=tcp`；日志有 `tcp reflect probe observed` 与 `tcp direct check admitted a peer connection` |
+| `tcp-cone-sym` | A 为 cone，B 为对称 NAT（TCP 映射端口 40000–49999 随机） | 同上（对称侧主动拨号到锥形侧观测到的映射） |
+| `tcp-sym-sym` | A/B 均为对称 NAT | 20 秒后双方仍 `direct=false`、无 admitted 日志；经 R 中继双向 ping 3/3；每端 `tcp hole punch`/`tcp direct` 日志行数在 1..120 之间 |
+
+TCP 场景说明：
+
+- e2e.sh 把 A/B 配置副本的 `[p2p]` 改为 `mode = "direct"` + `udp_method = false` + `tcp_method = true`，只走 TCP 直连以隔离 UDP 路径；R 保持 `mode = "reflector"` 与 `tcp://` + `udp://` 11010 双 listener，同时提供 UDP 与 TCP 观测（`tcp://` listener 上的 `TLT1` 探针由 `poll_peek` 分类，普通隧道连接不受影响）。
+- NAT 规则：cone 增加 TCP 入向 DNAT（任意来源 SYN 转给节点，端口不变）；sym 的 TCP 出向改为 `40000-49999` 随机 SNAT 且仅放行 `ESTABLISHED,RELATED` 回包，与 UDP 对称 NAT 同语义。
+- 固定发起方是 peer id 较小的一端（`tcp hole punch task collect add peer` 只在发起方出现），但双方都会在候选端口 `P` 上同时监听并轮转 dial 对端候选，因此 `tcp-cone-sym` 无论哪端 peer id 较小都应直连成功（对称侧出向拨号穿过自身 NAT，锥形侧 listener 接受入向 SYN）。
 
 ### GitHub Actions
 
@@ -121,6 +130,26 @@ sudo ./tlm --config b.toml --pipe b --log-level debug > b.log 2>&1 &
    - 对称 ↔ 对称（如两端都是 4G/5G 热点）：期望保持 `direct=relay`、经 R 中继 ping 正常；日志出现 `in-band direct responder check timed out` 与 `did not connect; retrying after backoff`；16 秒内每端约 8 条 `in-band direct` 日志，无刷屏。若两端实际都是 cone/端口受限型，可能直接成功，按实际 `peers` 结果记录。
    - 说明：运营商/热点是否严格对称 NAT 不一定可控，以 `peers` 的 `direct` 与抓包/日志为准。
 
+#### TCP 直连复验（可选）
+
+1. **R（公网节点）**：`listeners` 保留 `tcp://0.0.0.0:11010`（可同时保留 `udp://`），`[p2p] mode = "reflector"`；防火墙/安全组放行 **TCP 11010**（TCP 观测探针与直连 SYN 都走 TCP）。R 的 `peers` 里 A/B 的 `p2p` 列应能看到 R 声明了 `reflector`（`tcp://` + `udp://` 都配时为 `reflector`）。
+2. **A、B（NAT 后节点）**：把 `[p2p]` 改为
+   ```toml
+   [p2p]
+   mode = "direct"
+   udp_method = false
+   tcp_method = true
+   preconnect = true
+   ```
+   想同时保留 UDP 直连可去掉 `udp_method = false`，两种手段会各自尝试；不要配置 `stun_servers`。
+3. **验证**：等待 10–30 秒，`tlm peers --pipe a` 中 `lab-b` 应为 `tunnel=tcp`、`direct=yes`、`p2p=direct(tcp)`；A↔B 双向 ping 3/3；停掉 R 后仍 3/3 且 `direct=yes`。
+4. **日志（A/B debug）**：`tcp reflect probe observed`（调用方经反射点观测到自己的公网映射）、`tcp hole punch rpc responding with candidates`（响应方收到候选交换并开始检查）、`tcp direct check admitted a peer connection`（检查入网）、`tcp hole punch initiator admitted a transport`（发起方成功）。
+5. **R 日志与抓包**：R 的 debug 日志应出现 `in-band TCP reflect probe recorded`；在 R 上抓包可见 20 字节 `TLT1` 探针连接：
+   ```bash
+   sudo tcpdump -ni any 'tcp port 11010 and tcp[((tcp[12:1] & 0xf0) >> 2):4] = 0x544c5431' -c 10
+   ```
+6. **预期失败场景**：两端都是严格对称 NAT（TCP 映射按目的地址分配且仅放行已建立连接）时，TCP 直连无法建立，应保持中继 ping 正常，日志出现 `tcp hole punch attempt failed; retrying after backoff` 且退避生效（不会刷屏）；这是预期行为，与 UDP 双对称一致。
+
 ### 2.4 常见问题对照
 
 | 现象 | 可能原因 / 检查 |
@@ -131,6 +160,9 @@ sudo ./tlm --config b.toml --pipe b --log-level debug > b.log 2>&1 &
 | 候选有 Reflected，但始终不 connected/accepted | NAT/防火墙阻止入向 UDP；双对称 NAT 属预期失败，保留中继 |
 | `sym-sym` 期望直连却失败 | 对称 NAT 需要两端同时打洞且对端映射可预测，双对称通常应保持中继；若两端实际为 cone/限制锥形，可能成功 |
 | 日志里没有 debug 细节 | 未加 `--log-level debug` 或配置 `[console_logger] level` 不是 `debug` |
+| TCP 直连不建立，`peers` 里 `p2p=direct(tcp)` 但只有中继 | 确认 R 有 `tcp://` listener 且安全组/防火墙放行 TCP 11010；A/B 均配置 `tcp_method = true`；看日志是否有 `tcp reflect probe observed`（没有则是反射点不可达或未声明 `inband_tcp_reflector`） |
+| TCP 场景没有任何 `tcp hole punch` 日志 | 发起方是 peer id 较小的一端（`tcp hole punch task collect add peer` 只在发起方出现）；确认 `preconnect = true` 或双方有流量触发；确认两端都声明 `tcp_direct` 能力位（`tcp_method = true`） |
+| TCP 直连始终连不上且两端都是严格对称 NAT | 预期失败：对称 NAT 的 TCP 映射按目的地址分配，反射点观测到的端口对 peer 无效；保留中继即可 |
 
 ### 2.5 清理
 

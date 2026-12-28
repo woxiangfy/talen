@@ -35,6 +35,7 @@ talen-native = { workspace = true, features = [
     "tun",
     "management-rpc",
     "endpoint-discovery",
+    "tcp-hole-punch",
 ] }
 tokio = { workspace = true, features = [
     "macros",

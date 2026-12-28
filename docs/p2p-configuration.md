@@ -18,7 +18,7 @@
 | 我想做什么 | 配置 | 说明 |
 |---|---|---|
 | 只要 UDP 直连（默认，推荐） | 不用写 | `udp_method` 默认 `true`，`tcp_method` 默认 `false` |
-| 还要允许 TCP 打洞 | 两端都加 `tcp_method = true` | 需构建启用 `tcp-hole-punch`；网内需有带 `tcp://` listener 的 `mode` 含 `reflector` 节点提供 TCP 观测 |
+| 还要允许 TCP 打洞 | 两端都加 `tcp_method = true` | 产品构建已启用 `tcp-hole-punch`；网内需有带 `tcp://` listener 的 `mode` 含 `reflector` 节点提供 TCP 观测 |
 | 只用 TCP 打洞 | `udp_method = false` + `tcp_method = true` | 必须显式关掉默认的 UDP 手段，两端都要写 |
 
 `udp_method` / `tcp_method` 只在 `mode` 含 `direct` 时可写，且至少启用一种。

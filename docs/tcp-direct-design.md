@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | **已开工**：Phase A（反射点 TCP 观测）与 S1 spike 已完成，Phase B（`tcp.rs` 引擎重写）代码已落地；待实验室/真机联调（Phase C） |
+| 文档状态 | **Phase A/B/C 已完成并合入**：反射点 TCP 观测、`tcp.rs` 引擎、产品构建开放与 netns e2e（UDP+TCP 共 6 场景）全部通过；三机真机复验步骤已写入 lab README，待真实 NAT 环境手工复验 |
 | 日期 | 2026-12-28 |
 | 涉及范围 | `kernel/core/src/connectivity/hole_punch/tcp.rs`、`connectivity/hole_punch/udp/{binding,runtime,rpc,server}.rs`、`listener/transport.rs`、`socket/{tcp.rs,udp/inband.rs}`、`proto/{common,peer_rpc}.proto`、`config/p2p.rs`、`docs/lab/inband-direct/` |
 | 关联文档 | `docs/inband-direct-design.md`（UDP 模板）、`docs/p2p-config-redesign.md` §2.2/§2.5/§3.4（P2 反射点 TCP 观测）、`docs/p2p-configuration.md` |
@@ -227,4 +227,9 @@
 - **Phase A（已完成）**：`common.proto`/`peer_rpc.proto`（`observe_tcp=4`、`tcp_listeners=7`、`inband_tcp_reflector=19`、`TcpHolePunchRpc` 仅剩 `ExchangeDirectCandidates`）；`VirtualTcpSocket::poll_peek`（native 委托 `TcpStream::poll_peek`）；`TLT1` 20 字节探针与 `InbandReflectRegistry` 第二实例 `tcp_reflect`；`ProtocolAcceptedTransportHandler::with_tcp_reflect` 首字节 peek 分类（非 `TLT1` 零延迟直通、不消费字节；`TLT1` 记录后 drain 并以 FIN 关闭）；`ReflectProbe` 的 `observe_tcp` 分支；`P2pPolicy.{udp_reflector,tcp_reflector}` 与配置校验放宽；foreign 网络清 bit 19。单测覆盖：探针编解码、listener 分类（命中/直通/半包超时/不支持 peek）、`reflect_probe` TCP 往返与 owner 校验、RPC DTO 线兼容、配置矩阵。
 - **S1（已完成）**：脚本与结论见 `docs/lab/tcp-direct/`。
 - **Phase B（代码已落地，待联调）**：`hole_punch/tcp.rs` 重写为与 UDP 同构的引擎——固定发起方（`my_peer_id < dst_peer_id`）、固定握手角色（低 id = server）、反射点 TCP 观测、`ExchangeDirectCandidates` 服务端/客户端、`DirectCheckCoordinator` + `HolePunchRateLimiter` + `PunchFailureLog` + 退避/黑名单、同端口 listener + 轮转 dial 的 `run_tcp_check`。
-- **Phase C（待做）**：`docs/lab/inband-direct/` 增加 TCP cone DNAT / sym SNAT 场景与 e2e 脚本；三机真机复验；`docs/p2p-configuration.md`、`docs/p2p-config-redesign.md`、`docs/protocol.md` 已同步更新。
+- **Phase C（已完成）**：
+  - 产品构建开放：`talen/Cargo.toml` 为 `talen-native` 启用 `tcp-hole-punch`；`compact_runtime_core_host_config()` 不再强制关闭 `tcp_hole_punching_enabled`（此前 `tl`/`tlm` 会以“requires a build with the `tcp-hole-punch` feature”拒绝 `tcp_method = true`）。
+  - lab：`docs/lab/inband-direct/e2e.sh` 新增 `tcp-cone-cone`、`tcp-cone-sym`、`tcp-sym-sym` 三个场景（A/B 副本追加 `udp_method=false tcp_method=true`）；cone NAT 增加 TCP 入向 DNAT，sym NAT 的 TCP 出向改为 `40000-49999` 随机 SNAT + 仅 ESTABLISHED/RELATED；`lab.sh` 同步 NAT 规则。
+  - 2026-12-28 Debian 13（netns + iptables）实测：`tcp-cone-cone`、`tcp-cone-sym` 均 `direct=yes`、`tunnel=tcp`、双向 ping 3/3 且杀掉中继 R 后仍通；`tcp-sym-sym` 保持中继 ping 3/3、无 admitted、每端 `tcp hole punch/direct` 日志 11–15 行（退避生效）；UDP 三个旧场景回归通过。全量 6 场景约 2 分钟。
+  - 监听器分类超时改为内部 `timeout_at` 统一约束（空闲连接的 pending peek 也受 200ms deadline 限制，探测连接记录后 drain 不再被外层超时打断），记录探针时输出 debug 日志 `in-band TCP reflect probe recorded`。
+  - 三机真机复验：步骤见 `docs/lab/inband-direct/README.md` §2.3 TCP 直连复验（待有真实 NAT 环境时手工执行）。

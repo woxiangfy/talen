@@ -154,7 +154,17 @@ where
     S: crate::socket::tcp::VirtualTcpSocket,
 {
     loop {
-        let peeked = std::future::poll_fn(|cx| socket.poll_peek(cx, buf)).await?;
+        // `timeout_at` bounds a pending peek (idle connection): without it the
+        // task would wait for readability with no deadline at all.
+        let peeked = match tokio::time::timeout_at(
+            deadline,
+            std::future::poll_fn(|cx| socket.poll_peek(cx, buf)),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => return Ok(false),
+        };
         if peeked == 0 {
             return Ok(false);
         }
@@ -199,7 +209,9 @@ where
     let Ok(src) = socket.peer_addr() else {
         return false;
     };
-    registry.record_probe(&nonce, src);
+    if registry.record_probe(&nonce, src) {
+        tracing::debug!(peer = %src, "in-band TCP reflect probe recorded");
+    }
     // Drain the probe header so closing the socket sends a FIN instead of a
     // RST caused by unread data. The caller waits for EOF to confirm the
     // observation was recorded before it starts punching.
@@ -232,13 +244,7 @@ where
                 upgrade_permit,
             } => {
                 if let Some(registry) = &self.tcp_reflect {
-                    let is_probe = tokio::time::timeout(
-                        TCP_REFLECT_CLASSIFY_TIMEOUT,
-                        record_tcp_reflect_probe(&mut socket, registry),
-                    )
-                    .await
-                    .unwrap_or(false);
-                    if is_probe {
+                    if record_tcp_reflect_probe(&mut socket, registry).await {
                         drop(upgrade_permit);
                         return Ok(());
                     }
