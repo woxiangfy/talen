@@ -249,6 +249,9 @@ pub struct ReflectProbe {
     /// tunnel endpoints). The reflector records them as its own reachable
     /// addresses; see `UdpHolePunchRuntime::record_reflect_endpoint_ipv4s`.
     pub reflector_endpoint_ipv4s: Vec<Ipv4Addr>,
+    /// Observe a TCP probe (`TLT1` + nonce on a reflector `tcp://` listener)
+    /// instead of a UDP probe (`TLP1` datagram). Defaults to UDP behavior.
+    pub observe_tcp: bool,
 }
 
 /// Maximum number of learned self endpoint IPv4s a runtime remembers.
@@ -345,11 +348,15 @@ pub struct ReflectProbeFailureReport {
     pub probed_targets: Vec<SocketAddr>,
 }
 
-/// Reply to [`ReflectProbe`]: the responder's UDP listener ports / interface
+/// Reply to [`ReflectProbe`]: the responder's listener ports / interface
 /// IPv4s plus the observation for the caller's nonce, once one arrived.
 #[derive(Debug, Clone, Default)]
 pub struct ReflectProbeResult {
     pub udp_listeners: Vec<url::Url>,
+    /// Responder `tcp://` listeners (mapped + running), filled when the
+    /// request asked for TCP observation. Empty when the responder does not
+    /// offer TCP reflection.
+    pub tcp_listeners: Vec<url::Url>,
     pub interface_ipv4s: Vec<Ipv4Addr>,
     pub observed: Option<SocketAddr>,
     /// Responder declares it is temporarily not offering the UDP probe
@@ -364,30 +371,38 @@ pub fn should_blacklist_signal_error(error: &UdpHolePunchSignalError) -> bool {
 
 #[async_trait]
 pub trait UdpHolePunchSignaling: Send + Sync {
+    // The legacy NAT-matrix client signaling calls below are no longer issued
+    // by the in-band direct path; implementations stay for wire-compat tests
+    // until the P3 cleanup (docs/p2p-config-redesign.md).
+    #[allow(dead_code)]
     async fn select_punch_listener(
         &self,
         dst_peer_id: crate::config::PeerId,
         request: SelectPunchListener,
     ) -> Result<SelectPunchListenerResponse, UdpHolePunchSignalError>;
 
+    #[allow(dead_code)]
     async fn send_punch_packet_cone(
         &self,
         dst_peer_id: crate::config::PeerId,
         request: SendPunchPacketCone,
     ) -> Result<(), UdpHolePunchSignalError>;
 
+    #[allow(dead_code)]
     async fn send_punch_packet_hard_sym(
         &self,
         dst_peer_id: crate::config::PeerId,
         request: SendPunchPacketHardSym,
     ) -> Result<SendPunchPacketHardSymResponse, UdpHolePunchSignalError>;
 
+    #[allow(dead_code)]
     async fn send_punch_packet_easy_sym(
         &self,
         dst_peer_id: crate::config::PeerId,
         request: SendPunchPacketEasySym,
     ) -> Result<(), UdpHolePunchSignalError>;
 
+    #[allow(dead_code)]
     async fn send_punch_packet_both_easy_sym(
         &self,
         dst_peer_id: crate::config::PeerId,
@@ -589,6 +604,7 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
         Vec::new()
     }
 
+
     /// Reflector health declaration: `true` when this node has detected
     /// sustained inbound UDP probe failures and temporarily stops serving.
     fn set_reflector_degraded(&self, _degraded: bool) {}
@@ -611,6 +627,19 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
     /// `None` (the default) means this runtime cannot act as a reflector.
     fn inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
         None
+    }
+
+    /// In-band TCP reflection table shared with this runtime's TCP listener
+    /// classification. `None` (the default) means this runtime does not
+    /// observe TCP probes (`observe_tcp` requests get no `tcp_listeners`).
+    fn tcp_inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
+        None
+    }
+
+    /// This reflector's own `tcp://` listener URLs (mapped + running), handed
+    /// to peers that aim TCP probes at them.
+    async fn local_reflect_tcp_listeners(&self) -> Vec<url::Url> {
+        Vec::new()
     }
 
     /// Whether this node explicitly opted into UDP hole punching / in-band

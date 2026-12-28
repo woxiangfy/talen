@@ -245,6 +245,10 @@ async fn send_direct_probes(
 /// session the peer initiates, and we connect to the first address whose
 /// matching reply verified it (which may be a peer-reflexive address absent
 /// from the exchanged candidate list).
+/// Kept for tests and as a reference for the combined Connect-direction
+/// attempt; production goes through `run_direct_attempt_with_guard` with an
+/// explicit mode.
+#[allow(dead_code)]
 pub(crate) async fn run_direct_attempt<T>(
     local: DirectAttemptId,
     remote: DirectAttemptId,
@@ -508,7 +512,7 @@ where
 /// - `checks` tracks live checks for a peer; admission is claimed atomically
 ///   before a tunnel handshake starts, cancelling all sibling checks so they
 ///   neither open duplicate sessions nor cross packets into an active handshake.
-pub(crate) struct DirectCheckCoordinator {
+pub struct DirectCheckCoordinator {
     inner: Mutex<DirectCheckCoordinatorInner>,
 }
 

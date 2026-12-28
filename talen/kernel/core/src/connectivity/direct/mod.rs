@@ -202,6 +202,9 @@ impl<H> DirectConnectorManager<H>
 where
     H: DirectConnectorHost,
 {
+    /// Legacy STUN-based direct connector, kept compiled until the P3 cleanup
+    /// (see `docs/p2p-config-redesign.md`); in-band direct replaced it.
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_running_listeners(
         peer_manager: Arc<PeerManagerCore>,
@@ -981,6 +984,9 @@ impl<H> DirectConnectorRpcHandler<H>
 where
     H: DirectConnectorHost,
 {
+    /// Legacy foreign-network RPC entry point, kept compiled until P3 cleanup;
+    /// production only exercises the in-network handler, tests cover this one.
+    #[allow(dead_code)]
     pub fn new_for_foreign_network_with_stun(
         host: Arc<H>,
         running_listeners: Arc<dyn LocalListenerUrls>,
@@ -1059,6 +1065,9 @@ where
     response
 }
 
+/// Legacy foreign-network registrar, kept compiled until P3 cleanup; no
+/// production caller constructs it anymore.
+#[allow(dead_code)]
 pub(crate) struct ForeignDirectConnectorRpcRegistrar<H>
 where
     H: DirectConnectorHost,
@@ -1068,6 +1077,7 @@ where
     running_listeners: Arc<dyn LocalListenerUrls>,
 }
 
+#[allow(dead_code)]
 impl<H> ForeignDirectConnectorRpcRegistrar<H>
 where
     H: DirectConnectorHost,

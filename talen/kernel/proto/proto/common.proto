@@ -305,6 +305,12 @@ message PeerFeatureFlag {
   // peers that never set it are treated as healthy.
   bool inband_reflector_degraded = 18;
 
+  // Peer explicitly provides the in-band TCP reflect service to same-network
+  // members (flags.inband_reflector with at least one tcp:// listener). TCP
+  // candidates are observed through `ReflectProbeRequest.observe_tcp`.
+  // Foreign contexts never set it.
+  bool inband_tcp_reflector = 19;
+
   // 8 (is_credential_peer) / 12 (secure_mode) removed with the secure_mode
   // credential ecosystem; numbers kept reserved, never reused.
   reserved 8, 12;

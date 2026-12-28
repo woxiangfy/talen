@@ -226,16 +226,15 @@ udp_port_mapping = true  # 可选；允许自动 UDP 端口映射（UPnP-IGD / N
 | `mode` 不含 `direct`，但显式写了 `udp_method` 或 `tcp_method` | **启动失败**：`udp_method/tcp_method only apply to mode "direct" or "both"; remove it or change mode`（S2） |
 | `mode` 含 `direct`，但 `udp_method = false` 且 `tcp_method = false` | **启动失败**：`at least one of udp_method / tcp_method must be true when mode allows direct` |
 | `tcp_method = true`，但当前构建未启用 `tcp-hole-punch` 特性 | **启动失败**：提示用启用该特性的构建，或把 `tcp_method` 设为 `false`（不静默降级） |
-| `tcp_method = true`，但当前版本尚未实现反射点 TCP 观测（P1 阶段） | **启动失败**：`tcp_method requires in-network reflector TCP observation, not available in this build/release`（不静默降级；P2 实现后开放） |
 | `[p2p]` 内出现未知字段（如 `tcp_stun_servers`、`methods`） | `P2pConfig` 开启 `deny_unknown_fields`，解析失败并提示合法字段；`tcp_stun_servers` 额外提示“地址观测由 `mode = "reflector"` 的成员提供” |
-| `mode` 含 `reflector`，但 `listeners` 中没有可用的观测 listener（当前版本要求 `udp://`；后续 `udp://` 或 `tcp://` 至少一个） | **启动失败**：`mode = "reflector" requires at least one udp:// listener; add one to listeners or change mode to "off"/"direct"`（取代现在的 warn + 静默清 false） |
+| `mode` 含 `reflector`，但 `listeners` 中既没有 `udp://` 也没有 `tcp://` | **启动失败**：`mode = "reflector" requires at least one udp:// or tcp:// listener; add one to listeners or change mode to "off"/"direct"`（取代现在的 warn + 静默清 false） |
 | `fallback = false` 且 `mode` 不含 `direct` | **启动失败**：`fallback = false requires mode "direct" or "both"`（默认的 `fallback = true` 或显式写 `true` 不报错） |
 | `preconnect = true` 且 `mode` 不含 `direct` | **启动失败**：`preconnect requires mode "direct" or "both"`（显式写 `preconnect = false` 不报错） |
 | `[p2p]` 与旧 p2p flags（`inband_*` / `disable_p2p` / `disable_udp_hole_punching` / `disable_tcp_hole_punching` / `disable_upnp` / `lazy_p2p` / `p2p_only` / `need_p2p` / `disable_sym_hole_punching` / `legacy_stun_responder` / `stun_servers*`）同时出现 | **静默忽略旧 flags**：`[p2p]` 是唯一入口，旧字段不参与任何计算、不报错、不阻断启动（可在 debug 日志记一次被忽略的字段名） |
 | 旧 flags 出现但**没有** `[p2p]` 段 | 走 §3.2 的迁移换算，保证升级过渡期旧配置仍能启动 |
-| 运行期通过 API/UI 热更新配置 | 走同一归一化与校验，不能只在启动时校验（例如热更新成 reflector 但没有 `udp://` listener 也要拒绝） |
+| 运行期通过 API/UI 热更新配置 | 走同一归一化与校验，不能只在启动时校验（例如热更新成 reflector 但既无 `udp://` 也无 `tcp://` listener 也要拒绝） |
 | `mode = "direct"` + `udp_method = true`，但没有任何 `udp://` listener | **允许**：打洞时临时绑定检查 socket（与现实现一致）；但 §0.1 的前提仍成立——网内需要至少一台 reflector，否则运行时无法测得公网地址（日志告警，不阻断启动） |
-| `mode = "direct"` + `tcp_method = true`，无任何 `udp://` listener | 允许（走 TCP 手段不需要本端 UDP listener）；但要求网内有提供 TCP 观测的反射点（公网 `tcp://` listener，P2 实现）；不读取任何外部 STUN 地址，运行期无候选时告警 |
+| `mode = "direct"` + `tcp_method = true`，无任何 `udp://` listener | 允许（走 TCP 手段不需要本端 UDP listener）；要求网内有提供 TCP 观测的反射点（公网 `tcp://` listener，已实现）；不读取任何外部 STUN 地址，运行期无候选时告警 |
 | 反射节点内网不可达（无法自动判定） | 不阻断启动；启动日志给出提示，运行时探测失败会自动轮换下一个反射点 |
 
 ### 2.6 可观测性

@@ -408,7 +408,7 @@ method_index u8 范围的方法序号
 | `peer_rpc.OspfRouteRpc` | `SyncRouteInfo` | 路由/拓扑同步（§6.4） |
 | `peer_rpc.DirectConnectorRpc` | `GetIpList`、`SendUdpHolePunchPacket` | 查询对端地址列表、请求对端向我方地址发打洞包 |
 | `peer_rpc.UdpHolePunchRpc` | `SelectPunchListener`、`SendPunchPacketCone`、`SendPunchPacketHardSym`、`SendPunchPacketEasySym`、`SendPunchPacketBothEasySym`、`ReflectProbe`、`ExchangeDirectCandidates` | UDP 打洞（对称/锥形 NAT 组合）；`ReflectProbe` 为带内直连的成员反射地址观测；`ExchangeDirectCandidates` 为带内直连候选交换与检查凭证下发（§3.2、[inband-direct-design.md](inband-direct-design.md)） |
-| `peer_rpc.TcpHolePunchRpc` | `ExchangeMappedAddr` | TCP 打洞地址交换 |
+| `peer_rpc.TcpHolePunchRpc` | `ExchangeDirectCandidates` | TCP 打洞候选交换（固定发起方与握手角色；method index 1，旧 `ExchangeMappedAddr` 已删除） |
 | `peer_rpc.PeerCenterRpc` | `ReportPeers`、`GetGlobalPeerMap` | 上报直连邻居与延迟、拉取全局邻居图（带 digest 增量） |
 | `peer_rpc.PublicIpv6AddrRpc` | `AcquireLease`、`RenewLease`、`ReleaseLease`、`GetLease` | 公网 IPv6 前缀租约 |
 | `peer_rpc.E2eSessionRpc` | `Negotiate` | 端到端加密会话协商（§5.6） |
@@ -424,6 +424,7 @@ method_index u8 范围的方法序号
 - `SendPunchPacketEasySym`：按 `base_port_num/max_port_num/is_incremental` 指定端口区间。
 - `SendPunchPacketBothEasySym`：双方可预测 NAT；`is_busy` 表示对端正在与别的节点打洞。
 - `ReflectProbe`：请求携带 16 字节随机 nonce 与 `timeout_ms`（服务端夹取 200–5000ms），服务端按认证调用方 `src_peer_id` 登记有界观测表（上限 256 条）并返回本机 `udp_listeners`/`interface_ipv4s` 与已观测到的源地址（仅本人可读）。对应 UDP 探测包为 `TLP1` + nonce（20 字节），listener 只记录源地址、绝不回包；无认证 STUN responder 默认关闭，仅 `flags.legacy_stun_responder` 开启时恢复。服务端只在 `flags.inband_reflector=true` 且有 `udp://` listener 时响应（否则 `RemoteRejected`），候选来自同网络内声明 `PeerFeatureFlag.inband_reflector` 的成员（不要求直连，公网成员优先）。`SendPunchPacket*`/`ExchangeDirectCandidates` 等打洞入站方法在 `flags.inband_direct=false` 时一律拒绝。
+- `ReflectProbe` 的 TCP 观测分支：请求带 `observe_tcp = true` 时使用独立的 TCP 反射表（不污染 UDP claim 表）并返回 `tcp_listeners`（反射点的 `tcp://` listener 列表）；无 TCP 观测服务时返回空结果。探测包为 20 字节 `TLT1` + nonce，由调用方从候选本地端口连接反射点 `tcp://` listener 写出；listener 用 `poll_peek` 分类（非 `TLT1` 不消费字节直接进入正常协议升级），记录来源地址后关闭连接（FIN）。节点提供 TCP 观测时广播 `PeerFeatureFlag.inband_tcp_reflector = 19`（仅 `tcp://` listener 的 reflector 不会广播 `inband_reflector`）。
 - `ExchangeDirectCandidates`（method index 7）：请求/响应均为 `{ uint32 attempt_id; bytes token(16); repeated DirectCandidate candidates }`；`DirectCandidate { Kind kind(0=HOST,1=MAPPED,2=REFLECTED); common.SocketAddr addr; uint32 priority; optional uint32 source_peer_id }`。服务端校验 `token` 必须 16 字节且调用方有认证 `src_peer_id`，绑定候选检查 socket 后返回本端候选与凭证，同时并行向请求方候选发 `TLD1` 探测；候选经过滤（端口非 0、非未指定/回环/组播/链路本地）按 `priority` 排序、按地址去重并截断至 8 条。超时 3000 ms。
 
 ### 6.4 路由同步（SyncRouteInfo）
@@ -629,7 +630,7 @@ method_index u8 范围的方法序号
 ### 10.3 能力协商
 
 - 连接级：`HandshakeRequest.features`（`talen-e2e-v1`、`access-card-v1`、`liveness-echo-v1` 等）。
-- 拓扑级：`common.PeerFeatureFlag`（是否公网服务器、是否接受 KCP/QUIC、是否可中继、是否要求 E2E `require_e2e`、是否支持带内直连 `support_inband_direct`、是否开启打洞 `inband_direct`、是否提供 UDP 反射服务 `inband_reflector` 等；`flags.inband_direct` / `flags.inband_reflector` 为显式 opt-in 开关，默认 `false`）。
+- 拓扑级：`common.PeerFeatureFlag`（是否公网服务器、是否接受 KCP/QUIC、是否可中继、是否要求 E2E `require_e2e`、是否支持带内直连 `support_inband_direct`、是否开启打洞 `inband_direct`、是否允许 TCP 打洞 `tcp_direct`、是否提供 UDP 反射服务 `inband_reflector`、是否提供 TCP 观测 `inband_tcp_reflector` 等；`flags.inband_direct` / `flags.inband_reflector` 为显式 opt-in 开关，默认 `false`）。
 - 控制级：`HeartbeatRequest` 的 `support_*` 位。
 - 新增能力必须“未声明即按最保守行为处理”，不允许“未声明却默认启用”。
 

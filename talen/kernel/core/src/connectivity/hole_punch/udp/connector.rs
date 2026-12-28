@@ -45,16 +45,16 @@ fn normalize_failure_reason(reason: &str) -> String {
 }
 
 #[derive(Default)]
-struct PunchFailureLog {
+pub(crate) struct PunchFailureLog {
     failures: u32,
     suppressed: u32,
     last_log: Option<StdInstant>,
     last_reason: Option<String>,
 }
 
-struct PunchFailureLogView {
-    failures: u32,
-    suppressed: u32,
+pub(crate) struct PunchFailureLogView {
+    pub(crate) failures: u32,
+    pub(crate) suppressed: u32,
 }
 
 impl PunchFailureLog {
@@ -62,7 +62,7 @@ impl PunchFailureLog {
     /// (immediately on the first failure, immediately when `reason` changes so
     /// a new failure mode is never hidden by an older one, then at most once
     /// per interval for the same reason).
-    fn record(&mut self, now: StdInstant, reason: &str) -> Option<PunchFailureLogView> {
+    pub(crate) fn record(&mut self, now: StdInstant, reason: &str) -> Option<PunchFailureLogView> {
         let reason = normalize_failure_reason(reason);
         self.failures = self.failures.saturating_add(1);
         let reason_changed = self.last_reason.as_deref() != Some(reason.as_str());
@@ -89,7 +89,7 @@ impl PunchFailureLog {
         Some(view)
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 }
@@ -100,6 +100,7 @@ pub struct UdpSymPunchLock {
 }
 
 impl UdpSymPunchLock {
+    #[allow(dead_code)]
     pub(crate) async fn lock(&self) -> OwnedMutexGuard<()> {
         self.inner.clone().lock_owned().await
     }
@@ -161,6 +162,9 @@ where
     try_cone_before_sym: AtomicBool,
 }
 
+/// Fields used only by the retired legacy punch loops (`sym_punch_lock`,
+/// `try_cone_before_sym`, `both_easy_sym_client`) stay until P3 cleanup.
+#[allow(dead_code)]
 pub struct UdpHolePunchConnectorData<P, S, T, R>
 where
     P: UdpHolePunchPeerSource + 'static,
@@ -224,6 +228,7 @@ where
         }
     }
 
+    #[allow(dead_code)]
     fn map_client_result(
         &self,
         dst_peer_id: PeerId,
@@ -241,6 +246,7 @@ where
         }
     }
 
+    #[allow(dead_code)]
     #[tracing::instrument(skip(self, ret, backoff, round, log_state), fields(dst_peer_id))]
     async fn handle_punch_result(
         &self,
@@ -406,6 +412,7 @@ where
         Ok(())
     }
 
+    #[allow(dead_code)]
     #[tracing::instrument(skip(self))]
     async fn cone_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
@@ -443,6 +450,7 @@ where
         Ok(())
     }
 
+    #[allow(dead_code)]
     #[tracing::instrument(skip(self))]
     async fn sym_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff =
@@ -507,6 +515,7 @@ where
         Ok(())
     }
 
+    #[allow(dead_code)]
     #[tracing::instrument(skip(self))]
     async fn both_easy_sym(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff =

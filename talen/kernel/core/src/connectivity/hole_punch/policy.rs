@@ -20,6 +20,8 @@ impl BackOff {
         backoff
     }
 
+    /// Used only by the retired legacy UDP punch loops (kept until P3).
+    #[allow(dead_code)]
     pub fn rollback(&mut self) {
         self.current_idx = self.current_idx.saturating_sub(1);
     }

@@ -391,6 +391,35 @@ where
         request: ReflectProbe,
     ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        if request.observe_tcp {
+            // TCP observation shares the claim table type with UDP but uses
+            // its own registry fed by the TCP listener classifier. A node
+            // without TCP reflection service answers with no `tcp_listeners`
+            // so the caller moves on to another reflector.
+            let Some(registry) = self.common.runtime.tcp_inband_reflect_registry() else {
+                return Ok(ReflectProbeResult::default());
+            };
+            if !registry.register(request.nonce, owner, request.timeout_ms) {
+                return Err(UdpHolePunchSignalError::RemoteRejected(
+                    "reflect probe rejected".into(),
+                ));
+            }
+            self.common
+                .runtime
+                .record_reflect_endpoint_ipv4s(&request.reflector_endpoint_ipv4s);
+            let (udp_listeners, interface_ipv4s) =
+                self.common.runtime.local_reflect_addrs().await;
+            let tcp_listeners = self.common.runtime.local_reflect_tcp_listeners().await;
+            let observed = registry.lookup(&request.nonce, owner);
+            return Ok(ReflectProbeResult {
+                udp_listeners,
+                tcp_listeners,
+                interface_ipv4s,
+                observed,
+                udp_probe_degraded: false,
+                degraded_reason: String::new(),
+            });
+        }
         let registry = self
             .common
             .runtime
@@ -442,6 +471,7 @@ where
         }
         Ok(ReflectProbeResult {
             udp_listeners,
+            tcp_listeners: Vec::new(),
             interface_ipv4s,
             observed,
             udp_probe_degraded: false,
@@ -1369,6 +1399,8 @@ mod tests {
     struct MockRuntime {
         listeners: StdMutex<VecDeque<UdpPunchListener<MockSocket>>>,
         reflect: Option<Arc<InbandReflectRegistry>>,
+        tcp_reflect: Option<Arc<InbandReflectRegistry>>,
+        tcp_listeners: Vec<url::Url>,
         learned_reflect_ipv4s: LearnedReflectEndpointIpv4s,
         reflector_health:
             Option<Arc<crate::connectivity::hole_punch::udp::ReflectorProbeHealthState>>,
@@ -1379,6 +1411,8 @@ mod tests {
             Self {
                 listeners: StdMutex::new(listeners.into()),
                 reflect: None,
+                tcp_reflect: None,
+                tcp_listeners: Vec::new(),
                 learned_reflect_ipv4s: Default::default(),
                 reflector_health: None,
             }
@@ -1391,6 +1425,24 @@ mod tests {
             Self {
                 listeners: StdMutex::new(listeners.into()),
                 reflect: Some(registry),
+                tcp_reflect: None,
+                tcp_listeners: Vec::new(),
+                learned_reflect_ipv4s: Default::default(),
+                reflector_health: None,
+            }
+        }
+
+        fn with_tcp_reflect(
+            listeners: Vec<UdpPunchListener<MockSocket>>,
+            udp_registry: Arc<InbandReflectRegistry>,
+            tcp_registry: Arc<InbandReflectRegistry>,
+            tcp_listeners: Vec<url::Url>,
+        ) -> Self {
+            Self {
+                listeners: StdMutex::new(listeners.into()),
+                reflect: Some(udp_registry),
+                tcp_reflect: Some(tcp_registry),
+                tcp_listeners,
                 learned_reflect_ipv4s: Default::default(),
                 reflector_health: None,
             }
@@ -1403,6 +1455,8 @@ mod tests {
             Self {
                 listeners: StdMutex::new(listeners.into()),
                 reflect: Some(registry),
+                tcp_reflect: None,
+                tcp_listeners: Vec::new(),
                 learned_reflect_ipv4s: Default::default(),
                 reflector_health: Some(Arc::new(
                     crate::connectivity::hole_punch::udp::ReflectorProbeHealthState::new(),
@@ -1417,6 +1471,14 @@ mod tests {
 
         fn inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
             self.reflect.clone()
+        }
+
+        fn tcp_inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
+            self.tcp_reflect.clone()
+        }
+
+        async fn local_reflect_tcp_listeners(&self) -> Vec<url::Url> {
+            self.tcp_listeners.clone()
         }
 
         async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<std::net::Ipv4Addr>) {
@@ -2178,6 +2240,7 @@ mod tests {
             nonce,
             timeout_ms: 800,
             reflector_endpoint_ipv4s: Vec::new(),
+            observe_tcp: false,
         };
 
         let reply = UdpHolePunchInbound::reflect_probe(&server, 7, request.clone())
@@ -2222,6 +2285,7 @@ mod tests {
                 nonce: [0u8; 16],
                 timeout_ms: 500,
                 reflector_endpoint_ipv4s: Vec::new(),
+                observe_tcp: false,
             },
         )
         .await;
@@ -2229,6 +2293,91 @@ mod tests {
             result,
             Err(UdpHolePunchSignalError::RemoteRejected(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn reflect_probe_observe_tcp_returns_tcp_listeners_and_scopes_claims() {
+        let udp_registry = Arc::new(InbandReflectRegistry::new());
+        let tcp_registry = Arc::new(InbandReflectRegistry::new());
+        let tcp_listeners: Vec<url::Url> =
+            vec!["tcp://198.51.100.2:11010".parse().unwrap()];
+        let runtime = Arc::new(MockRuntime::with_tcp_reflect(
+            Vec::new(),
+            udp_registry.clone(),
+            tcp_registry.clone(),
+            tcp_listeners.clone(),
+        ));
+        let server = UdpHolePunchServer::new(
+            runtime,
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        server.start().await;
+        let nonce = [9u8; 16];
+        let request = ReflectProbe {
+            nonce,
+            timeout_ms: 800,
+            reflector_endpoint_ipv4s: Vec::new(),
+            observe_tcp: true,
+        };
+
+        let reply = UdpHolePunchInbound::reflect_probe(&server, 7, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply.tcp_listeners, tcp_listeners);
+        assert_eq!(reply.interface_ipv4s, vec![Ipv4Addr::new(198, 51, 100, 2)]);
+        assert!(reply.observed.is_none());
+
+        // The claim lives in the TCP registry, not the UDP one.
+        let observed: SocketAddr = "203.0.113.9:5555".parse().unwrap();
+        assert!(tcp_registry.record_probe(&nonce, observed));
+        assert_eq!(udp_registry.lookup(&nonce, 7), None);
+        let polled = UdpHolePunchInbound::reflect_probe(&server, 7, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(polled.observed, Some(observed));
+        assert_eq!(polled.tcp_listeners, tcp_listeners);
+
+        // Another authenticated peer cannot take over or read the claim.
+        let rejected = UdpHolePunchInbound::reflect_probe(&server, 8, request).await;
+        assert!(matches!(
+            rejected,
+            Err(UdpHolePunchSignalError::RemoteRejected(_))
+        ));
+        assert_eq!(tcp_registry.lookup(&nonce, 8), None);
+    }
+
+    #[tokio::test]
+    async fn reflect_probe_observe_tcp_without_tcp_reflector_returns_empty() {
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let runtime = Arc::new(MockRuntime::with_reflect(Vec::new(), registry));
+        let server = UdpHolePunchServer::new(
+            runtime,
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        server.start().await;
+
+        let request = ReflectProbe {
+            nonce: [0x44u8; 16],
+            timeout_ms: 500,
+            reflector_endpoint_ipv4s: Vec::new(),
+            observe_tcp: true,
+        };
+        let first = UdpHolePunchInbound::reflect_probe(&server, 7, request.clone())
+            .await
+            .unwrap();
+        assert!(first.tcp_listeners.is_empty());
+        assert!(first.udp_listeners.is_empty());
+        assert!(first.interface_ipv4s.is_empty());
+        assert!(first.observed.is_none());
+        // No claim was registered, so the same nonce can be requested again.
+        let second = UdpHolePunchInbound::reflect_probe(&server, 8, request)
+            .await
+            .unwrap();
+        assert!(second.tcp_listeners.is_empty());
     }
 
     #[tokio::test]
@@ -2252,6 +2401,7 @@ mod tests {
                     nonce,
                     timeout_ms: 800,
                     reflector_endpoint_ipv4s: Vec::new(),
+                    observe_tcp: false,
                 },
             )
             .await
@@ -2278,6 +2428,7 @@ mod tests {
                 nonce: [6u8; 16],
                 timeout_ms: 800,
                 reflector_endpoint_ipv4s: Vec::new(),
+                observe_tcp: false,
             },
         )
         .await
@@ -2310,6 +2461,7 @@ mod tests {
                     nonce: [byte; 16],
                     timeout_ms: 5_000,
                     reflector_endpoint_ipv4s: Vec::new(),
+                    observe_tcp: false,
                 },
             )
             .await
@@ -2413,6 +2565,7 @@ mod tests {
                     Ipv4Addr::new(127, 0, 0, 1),
                     Ipv4Addr::new(203, 0, 113, 10),
                 ],
+                observe_tcp: false,
             },
         )
         .await
@@ -2434,6 +2587,7 @@ mod tests {
                 nonce: [8u8; 16],
                 timeout_ms: 800,
                 reflector_endpoint_ipv4s: Vec::new(),
+                observe_tcp: false,
             },
         )
         .await
@@ -2465,6 +2619,7 @@ mod tests {
             nonce,
             timeout_ms: 800,
             reflector_endpoint_ipv4s: Vec::new(),
+            observe_tcp: false,
         };
         let reply = UdpHolePunchInbound::reflect_probe(endpoint.as_ref(), 7, request.clone())
             .await

@@ -12,7 +12,6 @@ use crate::{
     foundation::task::ExternalTaskSignal,
     peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
     proto::{
-        common::NatType,
         peer_rpc::{
             GetObservedEndpointRequest, PeerEndpointObservationRpc,
             PeerEndpointObservationRpcClientFactory, TcpHolePunchRpc, TcpHolePunchRpcClientFactory,
@@ -27,7 +26,8 @@ use super::{
     HolePunchRpcRegistry, HolePunchTunnelSink,
     tcp::{TcpHolePunchPeerSource, TcpPunchCandidate},
     udp::{
-        UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate,
+        ReflectProbe, ReflectProbeResult, UdpHolePunchPeerSource, UdpHolePunchRpcSource,
+        UdpHolePunchSignalError, UdpPunchCandidate, reflect_probe_via_rpc_source,
         usable_reflect_endpoint_ipv4,
     },
 };
@@ -235,12 +235,6 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
             .into_iter()
             .map(|route| TcpPunchCandidate {
                 peer_id: route.peer_id,
-                tcp_nat_type: route
-                    .stun_info
-                    .as_ref()
-                    .map(|info| info.tcp_nat_type)
-                    .and_then(|nat_type| NatType::try_from(nat_type).ok())
-                    .unwrap_or(NatType::Unknown),
                 feature_flag: route.feature_flag,
                 has_direct_connection: peer_map.has_peer(route.peer_id),
                 has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
@@ -259,6 +253,51 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                 dst_peer_id,
                 PeerManagerCore::network_name(self).to_owned(),
             )
+    }
+
+    fn has_direct_peer_connection(&self, peer_id: PeerId) -> bool {
+        self.get_peer_map().has_peer(peer_id)
+    }
+
+    fn is_virtual_network_ipv4(&self, ip: &Ipv4Addr) -> bool {
+        PeerManagerCore::is_virtual_network_ipv4(self, ip)
+    }
+
+    async fn inband_tcp_reflect_candidates(&self) -> Vec<PeerId> {
+        let my_peer_id = PeerManagerCore::my_peer_id(self);
+        let mut public_servers = Vec::new();
+        let mut members = Vec::new();
+        for route in self.list_route_snapshots().await {
+            let Some(feature_flag) = route.feature_flag else {
+                continue;
+            };
+            // Same eligibility rules as the UDP reflector, but gated on the
+            // dedicated `inband_tcp_reflector` capability bit: a node may
+            // advertise TCP observation only when it has a `tcp://` listener
+            // that runs the in-band TCP probe classifier.
+            if route.peer_id == my_peer_id
+                || !feature_flag.support_inband_direct
+                || !feature_flag.inband_tcp_reflector
+                || feature_flag.inband_reflector_degraded
+            {
+                continue;
+            }
+            if feature_flag.is_public_server {
+                public_servers.push(route.peer_id);
+            } else {
+                members.push(route.peer_id);
+            }
+        }
+        public_servers.extend(members);
+        public_servers
+    }
+
+    async fn reflect_probe_tcp(
+        &self,
+        dst_peer_id: PeerId,
+        request: ReflectProbe,
+    ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
+        reflect_probe_via_rpc_source(self, dst_peer_id, request).await
     }
 }
 

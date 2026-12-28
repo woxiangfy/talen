@@ -100,6 +100,7 @@ fn build_foreign_peer_context(
     feature_flags.support_inband_direct = false;
     feature_flags.inband_direct = false;
     feature_flags.inband_reflector = false;
+    feature_flags.inband_tcp_reflector = false;
     feature_flags.tcp_direct = false;
     feature_flags.avoid_relay_data =
         desired_foreign_avoid_relay_data(&parent_context_dyn, relay_data);

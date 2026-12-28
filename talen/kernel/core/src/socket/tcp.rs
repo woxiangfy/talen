@@ -32,6 +32,23 @@ pub trait VirtualTcpSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 
     fn peer_addr(&self) -> io::Result<SocketAddr>;
 
+    /// Peek buffered bytes without consuming them.
+    ///
+    /// Used by the TCP in-band reflector to classify `TLT1` probe connections
+    /// before handing a socket to the protocol upgrader. The default reports
+    /// [`io::ErrorKind::Unsupported`] so hosts without peek support skip
+    /// classification and keep their previous behavior unchanged.
+    fn poll_peek(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut [u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "tcp socket does not support peek",
+        )))
+    }
+
     /// Optional host transport label retained in tunnel management metadata.
     fn transport_label(&self) -> Option<&str> {
         None

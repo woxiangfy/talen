@@ -8,17 +8,17 @@
 |---|---|
 | 默认走中继，不参与直连也不提供反射服务 | **不写 `[p2p]`**（等价 `mode = "off"`） |
 | 和别的节点直连（双方都要写） | `[p2p] mode = "direct"` |
-| 公网节点，帮同网络节点观测地址（需保留 `udp://` listener） | `[p2p] mode = "reflector"` |
+| 公网节点，帮同网络节点观测地址（UDP 观测需保留 `udp://` listener；TCP 观测需保留 `tcp://` listener） | `[p2p] mode = "reflector"` |
 | 既直连也帮别人观测地址 | `[p2p] mode = "both"` |
 
-想直连时，网内至少还要有一台公网节点配 `mode = "reflector"`（或 `both`），并且该节点有 `udp://` listener、防火墙放行 UDP。只开一端不会直连。
+想直连时，网内至少还要有一台公网节点配 `mode = "reflector"`（或 `both`），并且该节点有与所用直连手段对应的观测 listener：UDP 直连需要可达的 `udp://` listener 并放行 UDP，TCP 直连需要可达的 `tcp://` listener 并放行 TCP（只配 `tcp://` listener 的反射点只提供 TCP 观测，不会广播 UDP 反射能力）。只开一端不会直连。
 
 ## 2. 再选直连手段（`udp_method` / `tcp_method`）
 
 | 我想做什么 | 配置 | 说明 |
 |---|---|---|
 | 只要 UDP 直连（默认，推荐） | 不用写 | `udp_method` 默认 `true`，`tcp_method` 默认 `false` |
-| 还要允许 TCP 打洞 | 两端都加 `tcp_method = true` | 需构建启用 `tcp-hole-punch`；反射点 TCP 观测尚未实现前会启动报错 |
+| 还要允许 TCP 打洞 | 两端都加 `tcp_method = true` | 需构建启用 `tcp-hole-punch`；网内需有带 `tcp://` listener 的 `mode` 含 `reflector` 节点提供 TCP 观测 |
 | 只用 TCP 打洞 | `udp_method = false` + `tcp_method = true` | 必须显式关掉默认的 UDP 手段，两端都要写 |
 
 `udp_method` / `tcp_method` 只在 `mode` 含 `direct` 时可写，且至少启用一种。
@@ -78,11 +78,14 @@ udp_port_mapping = false
 p2p: mode=direct udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=true udp_listeners=1
 ```
 
-- 没直连：两端 `mode` 是否都含 `direct`、同一手段是否都启用、网内是否有公网 `mode` 含 `reflector` 的节点且有可达的 `udp://` listener。
+`peers` 表格里的 `p2p` 列给出每个节点自报的 `[p2p] mode`：`off`、`direct(udp)`、`reflector`、`both(udp)` 等；老版本节点（不支持带内直连）显示 `legacy`。它和 `direct` 列（当前是否真的直连）配合使用：`p2p=direct(...)` 却 `relay` 才说明打洞或反射点有问题；`legacy` 节点不会参与带内直连。`nat` 列已不再参与直连决策，只在 JSON 输出里保留兼容。
+
+- 没直连：两端 `mode` 是否都含 `direct`、同一手段是否都启用、网内是否有公网 `mode` 含 `reflector` 的节点且有与所用手段对应的可达 listener（UDP 需要 `udp://`，TCP 需要 `tcp://`）。
 - 反射点在 NAT / EIP 后自己不知道公网 IP 时，会从能直连到它的成员上报的拨通端点学习（`ReflectProbe` 请求携带端点提示，缓存 10 分钟过期，公网 IP 变更会自动收敛），也会主动向自己直连的 peer 查询对方观测到的本机连接源地址（`PeerEndpointObservationRpc`）；因此只需反射点与网内任意 peer 有一条直连隧道（包括反射点主动拨出连到公网服务器），纯中继访问反射点的成员也能拿到可达公网目标。也可配置 `reflector_public_ip_urls` 让反射点周期性请求 HTTP(S) 探测网址获取自身出口 IPv4 作为低优先级兜底。
 - 如果 `udp://` listener 直接监听的是具体公网 IPv4（如 `udp://203.0.113.5:41990`），反射点直接以该地址为准，不再向 peer 查询或使用任何缓存/URL 提示；调用方仍会发 UDP 探测包，因为那是测调用方自己的 NAT 映射。
+- TCP 直连的公网映射由带 `tcp://` listener 的反射点观测：调用方从候选本地端口向反射点 `tcp://` listener 发起连接并写出 20 字节 `TLT1` + nonce 探针，listener 用 `poll_peek` 分类（前 4 字节不是 `TLT1` 的连接零延迟直通正常隧道协议、不消费字节），记录来源地址后关闭连接（FIN），调用方读到 EOF 后再开始打洞。`ReflectProbe` 请求带 `observe_tcp = true` 时使用独立 TCP 反射表并返回 `tcp_listeners`；`PeerFeatureFlag.inband_tcp_reflector` 表示节点提供 TCP 观测。
 - 探测故障闭环：调用方登记成功但多轮内未收到 UDP 探测（超时）时，会向反射点上报 `ReportReflectProbeFailure`，并在本地记 warning、连续失败 3 次后熔断跳过该反射点 120s；反射点只对匹配本调用方已注册、未观测 claim 的上报计 1 次失败（防伪造与重放），60s 内累计 3 次有效上报后临时声明 `inband_reflector_degraded=true` / `ReflectProbeResponse.udp_probe_degraded=true` 且不再被其他节点选中；反射点每 5s 本地刷新健康状态，60s 冷却到期即使无人再发 RPC 也会自动清除降级声明并允许重试探，收到成功观测也会立即恢复。RPC 本身不可达时无法回报，由调用方本地熔断兜底。日志关键字：调用方 `in-band reflector probe timed out` / `in-band reflector probe failed at RPC layer`，反射点 `caller reported UDP probe timeout`。
-- `mode` 含 `reflector` 但没有 `udp://` listener、`mode` 不含 `direct` 却写手段字段、两种手段都关、`fallback = false`/`preconnect = true` 与 `mode` 冲突等都会**启动失败**并给出修复提示。
+- `mode` 含 `reflector` 但既没有 `udp://` 也没有 `tcp://` listener、`mode` 不含 `direct` 却写手段字段、两种手段都关、`fallback = false`/`preconnect = true` 与 `mode` 冲突等都会**启动失败**并给出修复提示。
 - 网内没有反射点不阻断启动，但运行期无法测得公网地址，直连会回落到中继。
 
 ## 6. 从旧配置迁移

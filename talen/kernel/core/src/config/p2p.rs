@@ -150,6 +150,14 @@ pub struct P2pPolicy {
     pub fallback: bool,
     /// Whether the node may ask its local gateway for a UDP port mapping.
     pub udp_port_mapping: bool,
+    /// `true` when this node serves the reflector role and has at least one
+    /// `udp://` listener, so it can observe UDP candidate ports
+    /// (`inband_reflector` bit).
+    pub udp_reflector: bool,
+    /// `true` when this node serves the reflector role and has at least one
+    /// `tcp://` listener, so it can observe TCP candidate ports
+    /// (`ReflectProbeRequest.observe_tcp` / `inband_tcp_reflector` bit).
+    pub tcp_reflector: bool,
 }
 
 impl Default for P2pPolicy {
@@ -161,6 +169,8 @@ impl Default for P2pPolicy {
             preconnect: false,
             fallback: true,
             udp_port_mapping: true,
+            udp_reflector: false,
+            tcp_reflector: false,
         }
     }
 }
@@ -180,6 +190,18 @@ impl P2pPolicy {
 
     pub fn serves_reflector(&self) -> bool {
         self.mode.serves_reflector()
+    }
+
+    /// Whether this node serves UDP in-band reflection for same-network peers:
+    /// reflector role enabled and at least one `udp://` listener present.
+    pub fn serves_udp_reflector(&self) -> bool {
+        self.mode.serves_reflector() && self.udp_reflector
+    }
+
+    /// Whether this node observes TCP probes for same-network peers: reflector
+    /// role enabled and at least one `tcp://` listener present.
+    pub fn serves_tcp_reflector(&self) -> bool {
+        self.mode.serves_reflector() && self.tcp_reflector
     }
 
     /// Whether UDP port mapping is actually used by this policy.
@@ -213,6 +235,11 @@ impl P2pPolicy {
             preconnect: mode.allows_direct() && !flags.lazy_p2p,
             fallback: !(mode.allows_direct() && flags.p2p_only),
             udp_port_mapping: !flags.disable_upnp,
+            // `from_flags` mirrors the legacy path with a `udp://` listener
+            // (the topology legacy flags assumed); the explicit `[p2p]`
+            // resolver is the only one that can observe real listeners.
+            udp_reflector: reflector,
+            tcp_reflector: false,
         }
     }
 
@@ -293,14 +320,20 @@ pub fn resolve_p2p_policy(
     raw_flags: &Flags,
     raw_patch: &FlagsPatch,
     has_udp_listener: bool,
+    has_tcp_listener: bool,
     tcp_build_supported: bool,
     upnp_supported: bool,
 ) -> anyhow::Result<P2pResolution> {
     let legacy_present = legacy_p2p_flags_present(raw_patch);
 
     if let Some(cfg) = p2p {
-        let (policy, reflector_public_ip_urls) =
-            resolve_explicit(cfg, has_udp_listener, tcp_build_supported, upnp_supported)?;
+        let (policy, reflector_public_ip_urls) = resolve_explicit(
+            cfg,
+            has_udp_listener,
+            has_tcp_listener,
+            tcp_build_supported,
+            upnp_supported,
+        )?;
         return Ok(P2pResolution {
             policy,
             reflector_public_ip_urls,
@@ -314,11 +347,16 @@ pub fn resolve_p2p_policy(
     let mut warnings = Vec::new();
     let mode_direct =
         raw_flags.inband_direct && !raw_flags.disable_p2p && !raw_flags.disable_udp_hole_punching;
-    let mode_reflect =
-        raw_flags.inband_reflector && !raw_flags.disable_udp_hole_punching && has_udp_listener;
-    if raw_flags.inband_reflector && !raw_flags.disable_udp_hole_punching && !has_udp_listener {
+    let mode_reflect = raw_flags.inband_reflector
+        && !raw_flags.disable_udp_hole_punching
+        && (has_udp_listener || has_tcp_listener);
+    if raw_flags.inband_reflector
+        && !raw_flags.disable_udp_hole_punching
+        && !has_udp_listener
+        && !has_tcp_listener
+    {
         warnings.push(
-            "flags.inband_reflector requires at least one udp:// listener; disabling the in-band reflection service".to_owned(),
+            "flags.inband_reflector requires at least one udp:// or tcp:// listener; disabling the in-band reflection service".to_owned(),
         );
     }
     let mode = match (mode_direct, mode_reflect) {
@@ -369,6 +407,8 @@ pub fn resolve_p2p_policy(
             preconnect,
             fallback,
             udp_port_mapping,
+            udp_reflector: mode_reflect && has_udp_listener,
+            tcp_reflector: mode_reflect && has_tcp_listener,
         },
         warnings,
         legacy_mapped: legacy_present,
@@ -416,6 +456,7 @@ fn resolve_reflector_public_ip_urls(cfg: &P2pConfig, mode: P2pMode) -> anyhow::R
 fn resolve_explicit(
     cfg: &P2pConfig,
     has_udp_listener: bool,
+    has_tcp_listener: bool,
     tcp_build_supported: bool,
     upnp_supported: bool,
 ) -> anyhow::Result<(P2pPolicy, Vec<String>)> {
@@ -445,16 +486,10 @@ fn resolve_explicit(
         bail!("at least one of udp_method / tcp_method must be true when mode allows direct");
     }
 
-    if tcp_method {
-        if !tcp_build_supported {
-            bail!(
-                "tcp_method = true requires a build with the `tcp-hole-punch` feature; \
-                 use such a build or set tcp_method = false"
-            );
-        }
+    if tcp_method && !tcp_build_supported {
         bail!(
-            "tcp_method requires in-network reflector TCP observation, not available in this build/release; \
-             set tcp_method = false"
+            "tcp_method = true requires a build with the `tcp-hole-punch` feature; \
+             use such a build or set tcp_method = false"
         );
     }
 
@@ -468,9 +503,9 @@ fn resolve_explicit(
         bail!("fallback = false requires mode \"direct\" or \"both\" (or remove fallback)");
     }
 
-    if mode.serves_reflector() && !has_udp_listener {
+    if mode.serves_reflector() && !has_udp_listener && !has_tcp_listener {
         bail!(
-            "mode = \"{mode}\" requires at least one udp:// listener; add one to listeners or change mode to \"off\"/\"direct\""
+            "mode = \"{mode}\" requires at least one udp:// or tcp:// listener; add one to listeners or change mode to \"off\"/\"direct\""
         );
     }
 
@@ -485,6 +520,8 @@ fn resolve_explicit(
             fallback,
             // Host capability is an upper bound; legacy `disable_upnp` stays ignored.
             udp_port_mapping: upnp_supported && cfg.udp_port_mapping.unwrap_or(true),
+            udp_reflector: mode.serves_reflector() && has_udp_listener,
+            tcp_reflector: mode.serves_reflector() && has_tcp_listener,
         },
         reflector_public_ip_urls,
     ))
@@ -513,6 +550,7 @@ mod tests {
             flags,
             patch,
             has_udp_listener,
+            false,
             tcp_build_supported,
             true,
         )
@@ -591,10 +629,12 @@ mod tests {
             reflector.policy,
             P2pPolicy {
                 mode: P2pMode::Reflector,
+                udp_reflector: true,
                 ..P2pPolicy::default()
             }
         );
         assert!(reflector.policy.serves_reflector());
+        assert!(reflector.policy.serves_udp_reflector());
         assert!(!reflector.policy.allows_direct());
 
         let both = resolve(
@@ -617,7 +657,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("udp:// listener"), "{error}");
+        assert!(error.contains("udp:// or tcp:// listener"), "{error}");
 
         let error = resolve(
             Some(&config(P2pMode::Both)),
@@ -628,7 +668,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("udp:// listener"), "{error}");
+        assert!(error.contains("udp:// or tcp:// listener"), "{error}");
     }
 
     #[test]
@@ -703,18 +743,22 @@ mod tests {
             "{error}"
         );
 
+        // TCP-only direct is accepted when the build supports it; TCP candidate
+        // observation comes from in-network reflectors (`observe_tcp`).
         cfg.udp_method = Some(false);
         cfg.tcp_method = Some(true);
-        let error = resolve(
+        let tcp_only = resolve(
             Some(&cfg),
             &Flags::default(),
             &FlagsPatch::default(),
             false,
             true,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("reflector TCP observation"), "{error}");
+        .unwrap();
+        assert_eq!(tcp_only.policy.mode, P2pMode::Direct);
+        assert!(!tcp_only.policy.udp_method);
+        assert!(tcp_only.policy.tcp_method);
+        assert!(tcp_only.policy.allows_tcp());
         let error = resolve(
             Some(&cfg),
             &Flags::default(),
@@ -1062,8 +1106,27 @@ udp_port_mapping = false
             resolved
                 .warnings
                 .iter()
-                .any(|warning| warning.contains("requires at least one udp:// listener"))
+                .any(|warning| warning.contains("requires at least one udp:// or tcp:// listener"))
         );
+
+        // A `tcp://` listener alone satisfies the legacy reflector flag and
+        // enables TCP observation without claiming UDP reflection.
+        let mut flags = Flags::default();
+        flags.inband_reflector = true;
+        let resolved = resolve_p2p_policy(
+            None,
+            &flags,
+            &patch,
+            false,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(resolved.policy.mode, P2pMode::Reflector);
+        assert!(resolved.policy.serves_tcp_reflector());
+        assert!(!resolved.policy.serves_udp_reflector());
+        assert!(resolved.warnings.is_empty());
     }
 
     #[test]
@@ -1197,9 +1260,16 @@ udp_port_mapping = false
         };
 
         // Host supports UPnP: user legacy `disable_upnp` is still ignored by `[p2p]`.
-        let capable =
-            resolve_p2p_policy(Some(&cfg), &legacy_flags, &legacy_patch, false, true, true)
-                .unwrap();
+        let capable = resolve_p2p_policy(
+            Some(&cfg),
+            &legacy_flags,
+            &legacy_patch,
+            false,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
         assert!(capable.policy.udp_port_mapping_active());
         assert!(capable.legacy_ignored);
 
@@ -1209,12 +1279,62 @@ udp_port_mapping = false
             &Flags::default(),
             &FlagsPatch::default(),
             false,
+            false,
             true,
             false,
         )
         .unwrap();
         assert!(!unsupported.policy.udp_port_mapping);
         assert!(!unsupported.policy.udp_port_mapping_active());
+    }
+
+    #[test]
+    fn reflector_accepts_tcp_only_listener_and_records_tcp_reflector() {
+        // mode = reflector with only a tcp:// listener is valid and enables
+        // TCP observation; a udp-only reflector does not claim TCP service.
+        let tcp_only = resolve_p2p_policy(
+            Some(&config(P2pMode::Reflector)),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            false,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(tcp_only.policy.serves_reflector());
+        assert!(tcp_only.policy.serves_tcp_reflector());
+        assert!(!tcp_only.policy.serves_udp_reflector());
+        assert!(!tcp_only.policy.allows_udp());
+        assert!(!tcp_only.policy.allows_tcp());
+
+        let udp_only = resolve_p2p_policy(
+            Some(&config(P2pMode::Reflector)),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(udp_only.policy.serves_reflector());
+        assert!(udp_only.policy.serves_udp_reflector());
+        assert!(!udp_only.policy.serves_tcp_reflector());
+
+        let both = resolve_p2p_policy(
+            Some(&config(P2pMode::Both)),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(both.policy.serves_tcp_reflector());
+        assert!(both.policy.serves_udp_reflector());
+        assert!(both.policy.allows_udp());
     }
 
     #[test]

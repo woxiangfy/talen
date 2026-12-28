@@ -5247,6 +5247,8 @@ mod tests {
             mode: crate::config::P2pMode::Direct,
             udp_method: true,
             tcp_method: false,
+            udp_reflector: false,
+            tcp_reflector: false,
             preconnect: false,
             fallback: true,
             udp_port_mapping: true,

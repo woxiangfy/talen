@@ -259,6 +259,11 @@ message ReflectProbeRequest {
   // own reachable IPv4s so peers that can only reach it through relays can
   // still aim UDP probes at its listener.
   repeated common.Ipv4Addr reflector_endpoint_ipv4s = 3;
+  // Observe a TCP probe instead of a UDP probe: the caller connects to one of
+  // the responder's `tcp://` listeners from its candidate local port and
+  // writes a 20-byte `TLT1` + nonce probe. The observation is read back from
+  // `observed` exactly like the UDP flow. Default (false) keeps UDP behavior.
+  bool observe_tcp = 4;
 }
 
 message ReflectProbeResponse {
@@ -276,6 +281,10 @@ message ReflectProbeResponse {
   bool udp_probe_degraded = 5;
   // Human-readable reason for `udp_probe_degraded` (diagnostics only).
   string unstable_reason = 6;
+  // The responder's own TCP listeners (mapped + running), filled when the
+  // request set `observe_tcp`. Empty when the responder offers no TCP
+  // reflection service.
+  repeated common.Url tcp_listeners = 7;
 }
 
 // Caller feedback: the probe was registered but the reflector never observed
@@ -362,12 +371,15 @@ service UdpHolePunchRpc {
       returns (ReportReflectProbeFailureResponse);
 }
 
-message TcpHolePunchRequest { common.SocketAddr connector_mapped_addr = 1; }
-
-message TcpHolePunchResponse { common.SocketAddr listener_mapped_addr = 1; }
-
 service TcpHolePunchRpc {
-  rpc ExchangeMappedAddr(TcpHolePunchRequest) returns (TcpHolePunchResponse);
+  // In-band direct for TCP: the lower peer id exchanges candidate lists and
+  // attempt credentials, then both sides dial the peer's candidates from the
+  // same local port they listen on (simultaneous open + listener fallback).
+  // Method index 1. The legacy `ExchangeMappedAddr` method (index 0) was
+  // removed; TCP mappings come from `UdpHolePunchRpc.ReflectProbe` with
+  // `observe_tcp = true`.
+  rpc ExchangeDirectCandidates(ExchangeDirectCandidatesRequest)
+      returns (ExchangeDirectCandidatesResponse);
 }
 
 message DirectConnectedPeerInfo { int32 latency_ms = 1; }

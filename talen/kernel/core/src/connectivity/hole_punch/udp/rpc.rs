@@ -40,8 +40,13 @@ use crate::{
     socket::udp::{DirectAttemptId, parse_direct_attempt_token, parse_inband_probe_nonce},
 };
 
+// Legacy NAT-matrix signaling (client side) is no longer driven; the inbound
+// RPC handlers stay live for wire compatibility. Retained until P3 cleanup.
+#[allow(dead_code)]
 const CONE_RPC_TIMEOUT_MS: i32 = 4000;
+#[allow(dead_code)]
 const SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
+#[allow(dead_code)]
 const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 2000;
 const REFLECT_RPC_TIMEOUT_MS: i32 = 1500;
 const DIRECT_EXCHANGE_RPC_TIMEOUT_MS: i32 = 5000;
@@ -57,18 +62,18 @@ struct RateBucket {
     last_seen: Instant,
 }
 
-struct HolePunchRateLimiter {
+pub(crate) struct HolePunchRateLimiter {
     buckets: HashMap<u32, RateBucket>,
 }
 
 impl HolePunchRateLimiter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buckets: HashMap::new(),
         }
     }
 
-    fn try_acquire(&mut self, peer_id: u32, now: Instant) -> bool {
+    pub(crate) fn try_acquire(&mut self, peer_id: u32, now: Instant) -> bool {
         if !self.buckets.contains_key(&peer_id) && self.buckets.len() >= RATE_LIMIT_MAX_BUCKETS {
             self.buckets.retain(|_, bucket| {
                 now.duration_since(bucket.last_seen).as_secs() < RATE_LIMIT_BUCKET_IDLE_SECS
@@ -98,6 +103,7 @@ impl HolePunchRateLimiter {
     }
 }
 
+#[allow(dead_code)]
 fn cone_controller() -> BaseController {
     BaseController {
         timeout_ms: CONE_RPC_TIMEOUT_MS,
@@ -105,6 +111,7 @@ fn cone_controller() -> BaseController {
     }
 }
 
+#[allow(dead_code)]
 fn symmetric_controller() -> BaseController {
     BaseController {
         timeout_ms: SYMMETRIC_RPC_TIMEOUT_MS,
@@ -113,6 +120,7 @@ fn symmetric_controller() -> BaseController {
     }
 }
 
+#[allow(dead_code)]
 fn both_easy_symmetric_controller() -> BaseController {
     BaseController {
         timeout_ms: BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS,
@@ -127,14 +135,14 @@ fn reflect_controller() -> BaseController {
     }
 }
 
-fn direct_controller() -> BaseController {
+pub(crate) fn direct_controller() -> BaseController {
     BaseController {
         timeout_ms: DIRECT_EXCHANGE_RPC_TIMEOUT_MS,
         ..Default::default()
     }
 }
 
-fn direct_candidate_to_rpc(candidate: &DirectCandidate) -> RpcDirectCandidate {
+pub(crate) fn direct_candidate_to_rpc(candidate: &DirectCandidate) -> RpcDirectCandidate {
     RpcDirectCandidate {
         kind: match candidate.kind {
             DirectCandidateKind::Host => direct_candidate::Kind::Host as i32,
@@ -147,7 +155,7 @@ fn direct_candidate_to_rpc(candidate: &DirectCandidate) -> RpcDirectCandidate {
     }
 }
 
-fn direct_candidate_from_rpc(input: RpcDirectCandidate) -> Option<DirectCandidate> {
+pub(crate) fn direct_candidate_from_rpc(input: RpcDirectCandidate) -> Option<DirectCandidate> {
     let kind = match direct_candidate::Kind::try_from(input.kind).ok()? {
         direct_candidate::Kind::Host => DirectCandidateKind::Host,
         direct_candidate::Kind::Mapped => DirectCandidateKind::Mapped,
@@ -165,6 +173,7 @@ fn invalid_direct_token_error() -> UdpHolePunchSignalError {
     UdpHolePunchSignalError::RemoteRejected("direct candidate token must be 16 bytes".into())
 }
 
+#[allow(dead_code)]
 fn select_listener_request_to_rpc(request: SelectPunchListener) -> SelectPunchListenerRequest {
     SelectPunchListenerRequest {
         force_new: request.force_new,
@@ -181,6 +190,7 @@ fn select_listener_request_from_rpc(input: SelectPunchListenerRequest) -> Select
     }
 }
 
+#[allow(dead_code)]
 fn select_listener_response_from_rpc(
     response: SelectPunchListenerResponse,
 ) -> Result<CoreSelectPunchListenerResponse, UdpHolePunchSignalError> {
@@ -203,6 +213,7 @@ fn select_listener_response_to_rpc(
     }
 }
 
+#[allow(dead_code)]
 fn cone_request_to_rpc(request: SendPunchPacketCone) -> SendPunchPacketConeRequest {
     SendPunchPacketConeRequest {
         listener_mapped_addr: Some(request.listener_mapped_addr.into()),
@@ -214,6 +225,7 @@ fn cone_request_to_rpc(request: SendPunchPacketCone) -> SendPunchPacketConeReque
     }
 }
 
+#[allow(dead_code)]
 fn hard_symmetric_request_to_rpc(request: SendPunchPacketHardSym) -> SendPunchPacketHardSymRequest {
     SendPunchPacketHardSymRequest {
         listener_mapped_addr: Some(request.listener_mapped_addr.into()),
@@ -224,6 +236,7 @@ fn hard_symmetric_request_to_rpc(request: SendPunchPacketHardSym) -> SendPunchPa
     }
 }
 
+#[allow(dead_code)]
 fn easy_symmetric_request_to_rpc(request: SendPunchPacketEasySym) -> SendPunchPacketEasySymRequest {
     SendPunchPacketEasySymRequest {
         listener_mapped_addr: Some(request.listener_mapped_addr.into()),
@@ -235,6 +248,7 @@ fn easy_symmetric_request_to_rpc(request: SendPunchPacketEasySym) -> SendPunchPa
     }
 }
 
+#[allow(dead_code)]
 fn both_easy_symmetric_request_to_rpc(
     request: SendPunchPacketBothEasySym,
 ) -> SendPunchPacketBothEasySymRequest {
@@ -247,6 +261,7 @@ fn both_easy_symmetric_request_to_rpc(
     }
 }
 
+#[allow(dead_code)]
 fn hard_symmetric_response_from_rpc(
     response: SendPunchPacketHardSymResponse,
 ) -> CoreSendPunchPacketHardSymResponse {
@@ -263,6 +278,7 @@ fn hard_symmetric_response_to_rpc(
     }
 }
 
+#[allow(dead_code)]
 fn both_easy_symmetric_response_from_rpc(
     response: SendPunchPacketBothEasySymResponse,
 ) -> CoreSendPunchPacketBothEasySymResponse {
@@ -347,7 +363,65 @@ where
     }
 }
 
-fn map_rpc_error(error: rpc_types::error::Error) -> UdpHolePunchSignalError {
+/// Perform one `ReflectProbe` RPC against `dst_peer_id` through `rpc_source`,
+/// attaching this node's known dialed endpoints of the reflector as hints.
+///
+/// Shared by the UDP in-band reflection client and the TCP in-band
+/// observation client (which only differs in `observe_tcp`).
+pub(crate) async fn reflect_probe_via_rpc_source<P>(
+    rpc_source: &P,
+    dst_peer_id: PeerId,
+    request: ReflectProbe,
+) -> Result<ReflectProbeResult, UdpHolePunchSignalError>
+where
+    P: UdpHolePunchRpcSource + ?Sized,
+{
+    // Report the endpoints this node already dialed the reflector at. The
+    // reflector caches them as its own reachable IPv4s, so peers that can
+    // only reach it through relays still learn where to aim probes.
+    let endpoint_hints: Vec<Ipv4Addr> = rpc_source
+        .reflector_endpoint_ipv4s(dst_peer_id)
+        .await
+        .into_iter()
+        .filter(|ip| usable_reflect_endpoint_ipv4(*ip))
+        .collect();
+    let response = rpc_source
+        .rpc_stub(dst_peer_id)
+        .reflect_probe(
+            reflect_controller(),
+            ReflectProbeRequest {
+                nonce: request.nonce.to_vec(),
+                timeout_ms: request.timeout_ms,
+                reflector_endpoint_ipv4s: endpoint_hints.iter().map(|ip| (*ip).into()).collect(),
+                observe_tcp: request.observe_tcp,
+            },
+        )
+        .await
+        .map_err(map_rpc_error)?;
+
+    if response.nonce.as_slice() != request.nonce {
+        return Err(UdpHolePunchSignalError::RemoteRejected(
+            "reflect probe response nonce mismatch".into(),
+        ));
+    }
+    let mut interface_ipv4s: Vec<Ipv4Addr> = Vec::new();
+    merge_reflector_endpoint_hints(&mut interface_ipv4s, &endpoint_hints);
+    for ip in response.interface_ipv4s.into_iter().map(Ipv4Addr::from) {
+        if usable_reflect_endpoint_ipv4(ip) && !interface_ipv4s.contains(&ip) {
+            interface_ipv4s.push(ip);
+        }
+    }
+    Ok(ReflectProbeResult {
+        udp_listeners: response.udp_listeners.into_iter().map(Into::into).collect(),
+        tcp_listeners: response.tcp_listeners.into_iter().map(Into::into).collect(),
+        interface_ipv4s,
+        observed: response.observed.map(SocketAddr::from),
+        udp_probe_degraded: response.udp_probe_degraded,
+        degraded_reason: response.unstable_reason,
+    })
+}
+
+pub(crate) fn map_rpc_error(error: rpc_types::error::Error) -> UdpHolePunchSignalError {
     match error {
         rpc_types::error::Error::InvalidServiceKey(_, _) => {
             UdpHolePunchSignalError::InvalidServiceKey
@@ -372,6 +446,7 @@ fn merge_reflector_endpoint_hints(interface_ipv4s: &mut Vec<Ipv4Addr>, hints: &[
     *interface_ipv4s = merged;
 }
 
+#[allow(dead_code)]
 fn missing_field(field: &str) -> UdpHolePunchSignalError {
     UdpHolePunchSignalError::RemoteRejected(format!("missing {field}"))
 }
@@ -464,51 +539,7 @@ where
         dst_peer_id: PeerId,
         request: ReflectProbe,
     ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
-        // Report the endpoints this node already dialed the reflector at. The
-        // reflector caches them as its own reachable IPv4s, so peers that can
-        // only reach it through relays still learn where to aim UDP probes.
-        let endpoint_hints: Vec<Ipv4Addr> = self
-            .rpc_source
-            .reflector_endpoint_ipv4s(dst_peer_id)
-            .await
-            .into_iter()
-            .filter(|ip| usable_reflect_endpoint_ipv4(*ip))
-            .collect();
-        let response = self
-            .rpc_stub(dst_peer_id)
-            .reflect_probe(
-                reflect_controller(),
-                ReflectProbeRequest {
-                    nonce: request.nonce.to_vec(),
-                    timeout_ms: request.timeout_ms,
-                    reflector_endpoint_ipv4s: endpoint_hints
-                        .iter()
-                        .map(|ip| (*ip).into())
-                        .collect(),
-                },
-            )
-            .await
-            .map_err(map_rpc_error)?;
-
-        if response.nonce.as_slice() != request.nonce {
-            return Err(UdpHolePunchSignalError::RemoteRejected(
-                "reflect probe response nonce mismatch".into(),
-            ));
-        }
-        let mut interface_ipv4s: Vec<Ipv4Addr> = Vec::new();
-        merge_reflector_endpoint_hints(&mut interface_ipv4s, &endpoint_hints);
-        for ip in response.interface_ipv4s.into_iter().map(Ipv4Addr::from) {
-            if usable_reflect_endpoint_ipv4(ip) && !interface_ipv4s.contains(&ip) {
-                interface_ipv4s.push(ip);
-            }
-        }
-        Ok(ReflectProbeResult {
-            udp_listeners: response.udp_listeners.into_iter().map(Into::into).collect(),
-            interface_ipv4s,
-            observed: response.observed.map(SocketAddr::from),
-            udp_probe_degraded: response.udp_probe_degraded,
-            degraded_reason: response.unstable_reason,
-        })
+        reflect_probe_via_rpc_source(self.rpc_source.as_ref(), dst_peer_id, request).await
     }
 
     async fn report_reflect_probe_failure(
@@ -633,7 +664,7 @@ where
     }
 }
 
-fn signal_error_to_rpc_error(error: UdpHolePunchSignalError) -> rpc_types::error::Error {
+pub(crate) fn signal_error_to_rpc_error(error: UdpHolePunchSignalError) -> rpc_types::error::Error {
     match error {
         UdpHolePunchSignalError::InvalidServiceKey => rpc_types::error::Error::InvalidServiceKey(
             "UdpHolePunchRpc".to_owned(),
@@ -881,6 +912,7 @@ where
                     .into_iter()
                     .map(Ipv4Addr::from)
                     .collect(),
+                observe_tcp: input.observe_tcp,
             },
         )
         .await
@@ -893,6 +925,7 @@ where
             observed: result.observed.map(Into::into),
             udp_probe_degraded: result.udp_probe_degraded,
             unstable_reason: result.degraded_reason,
+            tcp_listeners: result.tcp_listeners.into_iter().map(Into::into).collect(),
         })
     }
 
@@ -1455,5 +1488,66 @@ mod tests {
                 Ipv4Addr::new(192, 168, 1, 5),
             ]
         );
+    }
+
+    #[test]
+    fn reflect_probe_dto_carries_tcp_observation_fields() {
+        let request = ReflectProbeRequest {
+            nonce: vec![3u8; 16],
+            timeout_ms: 3_000,
+            reflector_endpoint_ipv4s: vec![Ipv4Addr::new(203, 0, 113, 10).into()],
+            observe_tcp: true,
+        };
+        let decoded =
+            ReflectProbeRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded.observe_tcp);
+        assert_eq!(decoded.timeout_ms, 3_000);
+        assert_eq!(decoded.reflector_endpoint_ipv4s.len(), 1);
+
+        let tcp_listener: url::Url = "tcp://198.51.100.2:11010".parse().unwrap();
+        let response = ReflectProbeResponse {
+            nonce: vec![3u8; 16],
+            udp_listeners: Vec::new(),
+            interface_ipv4s: Vec::new(),
+            observed: Some("203.0.113.9:5555".parse::<SocketAddr>().unwrap().into()),
+            udp_probe_degraded: false,
+            unstable_reason: String::new(),
+            tcp_listeners: vec![tcp_listener.clone().into()],
+        };
+        let decoded =
+            ReflectProbeResponse::decode(response.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            decoded
+                .tcp_listeners
+                .into_iter()
+                .map(url::Url::from)
+                .collect::<Vec<_>>(),
+            vec![tcp_listener]
+        );
+        assert!(decoded.udp_listeners.is_empty());
+
+        // Messages from peers that predate TCP observation decode with the
+        // new fields at their defaults.
+        let legacy_request = ReflectProbeRequest {
+            nonce: vec![3u8; 16],
+            timeout_ms: 3_000,
+            reflector_endpoint_ipv4s: Vec::new(),
+            observe_tcp: false,
+        };
+        let decoded =
+            ReflectProbeRequest::decode(legacy_request.encode_to_vec().as_slice()).unwrap();
+        assert!(!decoded.observe_tcp);
+        let legacy_response = ReflectProbeResponse {
+            nonce: vec![3u8; 16],
+            udp_listeners: Vec::new(),
+            interface_ipv4s: Vec::new(),
+            observed: None,
+            udp_probe_degraded: false,
+            unstable_reason: String::new(),
+            tcp_listeners: Vec::new(),
+        };
+        let decoded =
+            ReflectProbeResponse::decode(legacy_response.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded.tcp_listeners.is_empty());
     }
 }

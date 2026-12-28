@@ -189,6 +189,9 @@ impl CoreInstanceConfig {
             .filter(|url| url.scheme().eq_ignore_ascii_case("udp"))
             .count();
         let has_udp_listener = udp_listener_count > 0;
+        let has_tcp_listener = listener_uris
+            .iter()
+            .any(|url| url.scheme().eq_ignore_ascii_case("tcp"));
         let raw_p2p = config.get_p2p_config();
         let raw_patch = config.get_flags_patch();
         let tcp_build_supported =
@@ -198,6 +201,7 @@ impl CoreInstanceConfig {
             &flags,
             &raw_patch,
             has_udp_listener,
+            has_tcp_listener,
             tcp_build_supported,
             host.upnp_enabled,
         )?;
@@ -231,7 +235,7 @@ impl CoreInstanceConfig {
         // components keep one source of truth (the snapshot carries `p2p`
         // explicitly; these fields preserve legacy consumers).
         flags.inband_direct = p2p.allows_udp();
-        flags.inband_reflector = p2p.serves_reflector();
+        flags.inband_reflector = p2p.serves_udp_reflector();
         flags.disable_p2p = !p2p.allows_direct();
         flags.need_p2p = false;
         flags.disable_udp_hole_punching = false;
@@ -1083,7 +1087,7 @@ mode = "both"
         let cases = [
             (
                 format!("{header}[p2p]\nmode = \"reflector\"\n"),
-                "udp:// listener",
+                "udp:// or tcp:// listener",
             ),
             (
                 format!("{listen_udp}{header}[p2p]\nmode = \"reflector\"\nudp_method = false\n"),
@@ -1098,12 +1102,6 @@ mode = "both"
                     "{listen_udp}{header}[p2p]\nmode = \"direct\"\nudp_method = false\ntcp_method = false\n"
                 ),
                 "at least one of udp_method / tcp_method must be true",
-            ),
-            (
-                format!(
-                    "{listen_udp}{header}[p2p]\nmode = \"direct\"\nudp_method = false\ntcp_method = true\n"
-                ),
-                "reflector TCP observation",
             ),
             (
                 format!("{header}[p2p]\nmode = \"off\"\nfallback = false\n"),
@@ -1154,7 +1152,7 @@ mode = "both"
 
     #[test]
     fn p2p_section_ignores_legacy_flags_and_external_stun() {
-        let error = TomlConfig::new_from_str(
+        let config = TomlConfig::new_from_str(
             r#"
 listeners = ["udp://0.0.0.0:11010"]
 stun_servers = ["external.example.com:3478"]
@@ -1178,11 +1176,17 @@ disable_upnp = true
 "#,
         )
         .unwrap();
-        // tcp_method = true is rejected in P1 before any legacy/stun logic.
-        let error = CoreInstanceConfig::from_toml(&error)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("reflector TCP observation"), "{error}");
+        // Explicit tcp_method is accepted now that TCP direct is implemented;
+        // the legacy flags and external STUN lists are still ignored.
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        let policy = normalized.peer.snapshot.p2p;
+        assert_eq!(policy.mode, P2pMode::Direct);
+        assert!(!policy.allows_udp());
+        assert!(policy.allows_tcp());
+        assert!(!policy.serves_tcp_reflector());
+        let features = normalized.peer.snapshot.runtime.feature_flags;
+        assert!(features.support_inband_direct);
+        assert!(!features.inband_tcp_reflector);
 
         let config = TomlConfig::new_from_str(
             r#"

@@ -20,8 +20,10 @@ pub use direct::{
 };
 pub use inband::{
     INBAND_PROBE_NONCE_LEN, INBAND_PROBE_PACKET_LEN, INBAND_REFLECT_MAX_CLAIMS,
-    INBAND_REFLECT_MAX_TTL_MS, INBAND_REFLECT_MIN_TTL_MS, InbandProbeNonce, InbandReflectRegistry,
-    build_inband_probe_packet, parse_inband_probe_nonce, parse_inband_probe_packet,
+    INBAND_REFLECT_MAX_TTL_MS, INBAND_REFLECT_MIN_TTL_MS, INBAND_TCP_PROBE_MAGIC,
+    INBAND_TCP_PROBE_PACKET_LEN, InbandProbeNonce, InbandReflectRegistry,
+    build_inband_probe_packet, build_inband_tcp_probe_packet, is_inband_tcp_probe_magic,
+    parse_inband_probe_nonce, parse_inband_probe_packet, parse_inband_tcp_probe_packet,
 };
 pub use layer::{UdpSessionDialer, UdpSessionLayer};
 pub use listener::{UdpSessionAcceptKind, UdpSessionSocketListener, accept_udp_session};

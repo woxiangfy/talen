@@ -35,11 +35,19 @@ pub enum UdpHolePunchClientError {
 
 pub type UdpHolePunchClientResult<T> = Result<T, UdpHolePunchClientError>;
 
+// Legacy NAT-matrix UDP punching path. The task launcher only drives in-band
+// direct attempts now, so these helpers and punch clients stay compiled for
+// reference/tests until the P3 cleanup (docs/p2p-config-redesign.md).
+#[allow(dead_code)]
 const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
+#[allow(dead_code)]
 const UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM: usize = 25;
+#[allow(dead_code)]
 const DST_PORT_OFFSET: u16 = 20;
+#[allow(dead_code)]
 const REMOTE_WAIT_TIME_MS: u64 = 5000;
 
+#[allow(dead_code)]
 pub fn apply_peer_easy_sym_port_offset(base_port: u16, peer_is_incremental: bool) -> u16 {
     if peer_is_incremental {
         base_port.saturating_add(DST_PORT_OFFSET)
@@ -48,6 +56,7 @@ pub fn apply_peer_easy_sym_port_offset(base_port: u16, peer_is_incremental: bool
     }
 }
 
+#[allow(dead_code)]
 #[tracing::instrument(skip(runtime, signaling), fields(dst_peer_id), err)]
 pub async fn punch_cone_to_cone<R, S>(
     runtime: Arc<R>,
@@ -160,6 +169,7 @@ where
     Ok(None)
 }
 
+#[allow(dead_code)]
 async fn send_from_local<S>(
     socket: &S,
     punch_packet: &[u8],
@@ -177,6 +187,7 @@ where
     Ok(())
 }
 
+#[allow(dead_code)]
 pub struct UdpSymToConePunchClient<R, S>
 where
     R: UdpHolePunchRuntime,
@@ -190,6 +201,7 @@ where
     punch_predictably: AtomicBool,
 }
 
+#[allow(dead_code)]
 impl<R, S> UdpSymToConePunchClient<R, S>
 where
     R: UdpHolePunchRuntime,
@@ -443,6 +455,7 @@ where
     }
 }
 
+#[allow(dead_code)]
 pub struct UdpBothEasySymPunchClient<R, S>
 where
     R: UdpHolePunchRuntime,
@@ -453,6 +466,7 @@ where
     stun: Arc<dyn StunInfoProvider>,
 }
 
+#[allow(dead_code)]
 impl<R, S> UdpBothEasySymPunchClient<R, S>
 where
     R: UdpHolePunchRuntime,

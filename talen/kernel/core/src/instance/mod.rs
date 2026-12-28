@@ -636,14 +636,20 @@ where
         if connectivity_mode == CoreConnectivityMode::InboundOnly && !initial_peers.is_empty() {
             anyhow::bail!("inbound-only connectivity does not support outbound peers");
         }
+        let inband_reflect = Arc::new(InbandReflectRegistry::new());
+        let tcp_reflect = Arc::new(InbandReflectRegistry::new());
         let accepted_tunnel_handler = PeerAcceptedTunnelHandler::new(&peer_manager, events.clone());
         let accepted_transport_handler: Arc<
             dyn AcceptedSocketHandler<AcceptedTransport<HostAcceptedTcpSocket<H>>>,
         > = match server_protocol {
-            Some(server_protocol) => Arc::new(ProtocolAcceptedTransportHandler::new(
-                &accepted_tunnel_handler,
-                server_protocol,
-            )),
+            Some(server_protocol) => Arc::new(
+                ProtocolAcceptedTransportHandler::new(&accepted_tunnel_handler, server_protocol)
+                    .with_tcp_reflect(
+                        p2p_policy
+                            .serves_tcp_reflector()
+                            .then(|| tcp_reflect.clone()),
+                    ),
+            ),
             None => Arc::new(RawAcceptedTransportHandler::new(
                 accepted_tunnel_handler.clone(),
             )),
@@ -686,7 +692,6 @@ where
         }
         let has_listener_work =
             !transports.is_empty() || !external_factories.is_empty() || !failures.is_empty();
-        let inband_reflect = Arc::new(InbandReflectRegistry::new());
         let listener = has_listener_work.then(|| {
             Arc::new(CoreListenerRuntime::new_with_events(
                 host.clone(),
@@ -699,7 +704,7 @@ where
                 events.clone(),
                 running_listeners.clone(),
                 p2p_policy
-                    .serves_reflector()
+                    .serves_udp_reflector()
                     .then(|| inband_reflect.clone()),
                 false,
             ))
@@ -759,6 +764,7 @@ where
                     direct_options.udp_bind.context.clone(),
                     protocol.clone(),
                     inband_reflect.clone(),
+                    tcp_reflect.clone(),
                     running_listeners.clone(),
                     reflector_public_ip_fetcher.clone(),
                 )
@@ -825,23 +831,19 @@ where
             instance_runtime.runtime_handle(),
         );
         #[cfg(feature = "tcp-hole-punch")]
-        let tcp_hole_punch = stun
-            .as_ref()
-            .zip(protocol.as_ref())
-            .map(|(stun, protocol)| {
-                TcpHolePunchConnector::new(
-                    peer_manager.clone(),
-                    host.clone(),
-                    stun.clone(),
-                    direct_options.tcp_bind.context.clone(),
-                    protocol.clone(),
-                    Arc::new(crate::connectivity::protocol::CoreServerProtocolUpgrader::<
-                        HostAcceptedTcpSocket<H>,
-                    >::new(
-                        crate::connectivity::protocol::CoreServerProtocolConfig::default(),
-                    )),
-                )
-            });
+        let tcp_hole_punch = protocol.as_ref().map(|protocol| {
+            TcpHolePunchConnector::new(
+                peer_manager.clone(),
+                host.clone(),
+                direct_options.tcp_bind.context.clone(),
+                protocol.clone(),
+                Arc::new(crate::connectivity::protocol::CoreServerProtocolUpgrader::<
+                    HostAcceptedTcpSocket<H>,
+                >::new(
+                    crate::connectivity::protocol::CoreServerProtocolConfig::default(),
+                )),
+            )
+        });
         // The legacy STUN-based DirectConnector (old NAT-matrix UDP punching and
         // `DirectConnectorRpc`) has been retired in favor of in-band direct.
         // The module stays compiled until the cleanup release (P3).

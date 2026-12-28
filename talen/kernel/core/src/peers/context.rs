@@ -145,8 +145,9 @@ impl PeerRuntimeSnapshot {
             require_e2e: e2e.require,
             support_inband_direct: true,
             inband_direct: p2p.allows_udp(),
-            inband_reflector: p2p.serves_reflector(),
+            inband_reflector: p2p.serves_udp_reflector(),
             tcp_direct: p2p.allows_tcp(),
+            inband_tcp_reflector: p2p.serves_tcp_reflector(),
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {

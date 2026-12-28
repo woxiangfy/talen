@@ -16,6 +16,14 @@ pub const INBAND_PROBE_MAGIC: [u8; 4] = *b"TLP1";
 pub const INBAND_PROBE_NONCE_LEN: usize = 16;
 pub const INBAND_PROBE_PACKET_LEN: usize = INBAND_PROBE_MAGIC.len() + INBAND_PROBE_NONCE_LEN;
 
+/// Fixed header prefix for in-band TCP reflection probes: the caller connects
+/// to a reflector `tcp://` listener from its candidate local port and writes
+/// this 20-byte header (magic + nonce), then shuts down its write half and
+/// waits for EOF so the observation is recorded before hole punching starts.
+pub const INBAND_TCP_PROBE_MAGIC: [u8; 4] = *b"TLT1";
+pub const INBAND_TCP_PROBE_PACKET_LEN: usize =
+    INBAND_TCP_PROBE_MAGIC.len() + INBAND_PROBE_NONCE_LEN;
+
 pub type InbandProbeNonce = [u8; INBAND_PROBE_NONCE_LEN];
 
 /// Claim lifetime bounds requested through `ReflectProbeRequest.timeout_ms`.
@@ -40,6 +48,29 @@ pub fn parse_inband_probe_packet(data: &[u8]) -> Option<InbandProbeNonce> {
         return None;
     }
     parse_inband_probe_nonce(&data[INBAND_PROBE_MAGIC.len()..])
+}
+
+pub fn build_inband_tcp_probe_packet(nonce: &InbandProbeNonce) -> [u8; INBAND_TCP_PROBE_PACKET_LEN] {
+    let mut packet = [0u8; INBAND_TCP_PROBE_PACKET_LEN];
+    packet[..INBAND_TCP_PROBE_MAGIC.len()].copy_from_slice(&INBAND_TCP_PROBE_MAGIC);
+    packet[INBAND_TCP_PROBE_MAGIC.len()..].copy_from_slice(nonce);
+    packet
+}
+
+pub fn parse_inband_tcp_probe_packet(data: &[u8]) -> Option<InbandProbeNonce> {
+    if data.len() != INBAND_TCP_PROBE_PACKET_LEN
+        || data[..INBAND_TCP_PROBE_MAGIC.len()] != INBAND_TCP_PROBE_MAGIC
+    {
+        return None;
+    }
+    parse_inband_probe_nonce(&data[INBAND_TCP_PROBE_MAGIC.len()..])
+}
+
+/// Whether a peeked TCP prefix starts with the TCP probe magic. A prefix
+/// shorter than the magic can never match.
+pub fn is_inband_tcp_probe_magic(prefix: &[u8]) -> bool {
+    prefix.len() >= INBAND_TCP_PROBE_MAGIC.len()
+        && prefix[..INBAND_TCP_PROBE_MAGIC.len()] == INBAND_TCP_PROBE_MAGIC
 }
 
 pub fn parse_inband_probe_nonce(bytes: &[u8]) -> Option<InbandProbeNonce> {
@@ -202,6 +233,31 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), port))
+    }
+
+    #[test]
+    fn tcp_probe_round_trip_and_magic_prefix() {
+        let nonce = [0x5au8; INBAND_PROBE_NONCE_LEN];
+        let packet = build_inband_tcp_probe_packet(&nonce);
+        assert_eq!(packet.len(), INBAND_TCP_PROBE_PACKET_LEN);
+        assert_eq!(packet.len(), 20);
+        assert_eq!(&packet[..4], b"TLT1");
+        assert_eq!(parse_inband_tcp_probe_packet(&packet), Some(nonce));
+        assert!(is_inband_tcp_probe_magic(&packet[..4]));
+        assert!(is_inband_tcp_probe_magic(&packet));
+
+        // A UDP TLP1 probe is not a TCP probe, and partial/garbage prefixes
+        // never match.
+        let udp_packet = build_inband_probe_packet(&nonce);
+        assert_eq!(parse_inband_tcp_probe_packet(&udp_packet), None);
+        assert!(!is_inband_tcp_probe_magic(&udp_packet));
+        assert!(!is_inband_tcp_probe_magic(b"TLT"));
+        assert!(!is_inband_tcp_probe_magic(&[]));
+        assert_eq!(parse_inband_tcp_probe_packet(&packet[..19]), None);
+        let mut wrong = packet;
+        wrong[3] ^= 0xff;
+        assert_eq!(parse_inband_tcp_probe_packet(&wrong), None);
+        assert!(!is_inband_tcp_probe_magic(&wrong));
     }
 
     #[test]

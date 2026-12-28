@@ -169,6 +169,27 @@ impl VirtualTcpSocket for RuntimeTcpSocket {
         }
     }
 
+    fn poll_peek(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut read_buf = tokio::io::ReadBuf::new(buf);
+        match &self.inner {
+            RuntimeTcpSocketInner::Tcp(stream) => stream.poll_peek(cx, &mut read_buf),
+            #[cfg(unix)]
+            RuntimeTcpSocketInner::Unix(_) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix stream does not support peek",
+            ))),
+            #[cfg(feature = "faketcp")]
+            RuntimeTcpSocketInner::FakeTcp(_) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FakeTcp socket does not support peek",
+            ))),
+        }
+    }
+
     fn transport_label(&self) -> Option<&str> {
         match &self.inner {
             #[cfg(feature = "faketcp")]

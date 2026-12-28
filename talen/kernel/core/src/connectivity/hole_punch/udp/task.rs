@@ -82,6 +82,8 @@ mod tests {
             mode: P2pMode::Direct,
             udp_method: true,
             tcp_method: false,
+            udp_reflector: false,
+            tcp_reflector: false,
             preconnect,
             fallback: true,
             udp_port_mapping: true,

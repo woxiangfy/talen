@@ -175,10 +175,12 @@ where
         self.add_interest_tid(tid);
     }
 
+    #[allow(dead_code)]
     pub fn remove_interest_tid(&self, tid: u32) {
         self.tid_to_socket.remove(&tid);
     }
 
+    #[allow(dead_code)]
     pub fn remove_intreast_tid(&self, tid: u32) {
         self.remove_interest_tid(tid);
     }

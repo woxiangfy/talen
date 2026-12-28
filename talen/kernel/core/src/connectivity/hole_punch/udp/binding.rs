@@ -40,7 +40,7 @@ use crate::{
 use super::{
     DirectCandidate, DirectCandidateKind, DirectCheckSetup, DirectCheckSocket,
     LearnedReflectEndpointIpv4s, NONPUBLIC_REFLECT_COOLDOWN, NonPublicReflectCooldown,
-    ProtocolUdpHolePunchTransportSink, ReflectProbe, ReflectProbeFailureReport, ReflectProbeResult,
+    ProtocolUdpHolePunchTransportSink, ReflectProbe, ReflectProbeFailureReport,
     ReflectorHealthView, ReflectorProbeBreaker, ReflectorProbeHealthState,
     ReflectorPublicIpFetcher, UdpHolePunchConnector, UdpHolePunchPeerSource, UdpHolePunchRuntime,
     UdpHolePunchSignalError, UdpHolePunchSignaling, UdpPunchAcceptor, UdpPunchListener,
@@ -97,10 +97,14 @@ const REFLECT_PEER_DISCOVERY_MAX_PEERS: usize = 4;
 /// manually mapped public addresses on a listener URL). Input order is kept
 /// so the reflector's most trustworthy addresses (learned public endpoints,
 /// then `public_ipv4`, then interfaces) survive the cap below.
-fn inband_probe_targets(listeners: &[url::Url], interface_ipv4s: &[Ipv4Addr]) -> Vec<SocketAddr> {
+pub(crate) fn inband_probe_targets_for(
+    scheme: &str,
+    listeners: &[url::Url],
+    interface_ipv4s: &[Ipv4Addr],
+) -> Vec<SocketAddr> {
     let mut ports: Vec<u16> = listeners
         .iter()
-        .filter(|url| url.scheme() == "udp")
+        .filter(|url| url.scheme() == scheme)
         .filter_map(|url| url.port())
         .filter(|port| *port != 0)
         .collect();
@@ -122,7 +126,7 @@ fn inband_probe_targets(listeners: &[url::Url], interface_ipv4s: &[Ipv4Addr]) ->
         }
     }
     for url in listeners {
-        if url.scheme() != "udp" {
+        if url.scheme() != scheme {
             continue;
         }
         let ip = match url.host() {
@@ -140,6 +144,10 @@ fn inband_probe_targets(listeners: &[url::Url], interface_ipv4s: &[Ipv4Addr]) ->
     }
     targets.truncate(INBAND_REFLECT_MAX_TARGETS);
     targets
+}
+
+fn inband_probe_targets(listeners: &[url::Url], interface_ipv4s: &[Ipv4Addr]) -> Vec<SocketAddr> {
+    inband_probe_targets_for("udp", listeners, interface_ipv4s)
 }
 
 /// Try reflectors in preference order, up to [`INBAND_REFLECT_MAX_REFLECTORS`],
@@ -218,6 +226,7 @@ where
         // Endpoint hints are attached by the peer-RPC signaling layer from
         // the caller's own direct path to the reflector.
         reflector_endpoint_ipv4s: Vec::new(),
+        observe_tcp: false,
     };
     let reply = match signaling.reflect_probe(peer_id, request.clone()).await {
         Ok(reply) => reply,
@@ -335,7 +344,7 @@ fn concrete_public_listener_ipv4(listeners: &[url::Url]) -> Option<Ipv4Addr> {
         .find(|ip| is_public_unicast_reflector_ipv4(*ip))
 }
 
-fn host_candidate_ipv4s(
+pub(crate) fn host_candidate_ipv4s(
     interface_ipv4s: Vec<Ipv4Addr>,
     is_virtual_ipv4: impl Fn(&Ipv4Addr) -> bool,
 ) -> Vec<Ipv4Addr> {
@@ -541,6 +550,7 @@ where
         socket_context: SocketContext,
         protocol: Arc<dyn ClientProtocolUpgrader<HostTcpSocket<H>>>,
         inband_reflect: Arc<InbandReflectRegistry>,
+        tcp_inband_reflect: Arc<InbandReflectRegistry>,
         local_listeners: Arc<dyn LocalListenerUrls>,
         reflector_public_ip_fetcher: Option<Arc<dyn ReflectorPublicIpFetcher>>,
     ) -> Self {
@@ -558,6 +568,7 @@ where
             events,
             socket_context,
             inband_reflect,
+            tcp_inband_reflect,
             local_listeners,
         ));
         let sym_punch_lock = UdpSymPunchLock::default();
@@ -827,6 +838,7 @@ where
     events: Arc<dyn crate::events::CoreEventSink>,
     socket_context: SocketContext,
     inband_reflect: Arc<InbandReflectRegistry>,
+    tcp_inband_reflect: Arc<InbandReflectRegistry>,
     local_listeners: Arc<dyn LocalListenerUrls>,
     learned_reflect_ipv4s: LearnedReflectEndpointIpv4s,
     url_reflect_ipv4s: LearnedReflectEndpointIpv4s,
@@ -885,6 +897,7 @@ where
         events: Arc<dyn crate::events::CoreEventSink>,
         socket_context: SocketContext,
         inband_reflect: Arc<InbandReflectRegistry>,
+        tcp_inband_reflect: Arc<InbandReflectRegistry>,
         local_listeners: Arc<dyn LocalListenerUrls>,
     ) -> Self {
         Self {
@@ -895,6 +908,7 @@ where
             events,
             socket_context,
             inband_reflect,
+            tcp_inband_reflect,
             local_listeners,
             learned_reflect_ipv4s: LearnedReflectEndpointIpv4s::default(),
             url_reflect_ipv4s: LearnedReflectEndpointIpv4s::default(),
@@ -1336,17 +1350,25 @@ where
     }
 
     fn collect_reflector_listeners(&self) -> Vec<url::Url> {
+        self.collect_reflector_listeners_for("udp")
+    }
+
+    fn collect_reflector_tcp_listeners(&self) -> Vec<url::Url> {
+        self.collect_reflector_listeners_for("tcp")
+    }
+
+    fn collect_reflector_listeners_for(&self, scheme: &str) -> Vec<url::Url> {
         let mut listeners: Vec<url::Url> = self
             .local_listeners
             .local_listener_urls()
             .into_iter()
-            .filter(|url| url.scheme() == "udp")
+            .filter(|url| url.scheme() == scheme)
             .collect();
         listeners.extend(
             self.host
                 .mapped_listeners()
                 .into_iter()
-                .filter(|url| url.scheme() == "udp"),
+                .filter(|url| url.scheme() == scheme),
         );
         listeners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         listeners.dedup();
@@ -1403,8 +1425,21 @@ where
         // reflector role; otherwise ReflectProbe fails and no claim is recorded.
         self.peer_source
             .p2p_policy()
-            .serves_reflector()
+            .serves_udp_reflector()
             .then(|| self.inband_reflect.clone())
+    }
+
+    fn tcp_inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
+        // TCP reflection is offered only when the policy enables the reflector
+        // role and this node actually has a `tcp://` listener to classify.
+        self.peer_source
+            .p2p_policy()
+            .serves_tcp_reflector()
+            .then(|| self.tcp_inband_reflect.clone())
+    }
+
+    async fn local_reflect_tcp_listeners(&self) -> Vec<url::Url> {
+        self.collect_reflector_tcp_listeners()
     }
 
     fn inband_direct_enabled(&self) -> bool {

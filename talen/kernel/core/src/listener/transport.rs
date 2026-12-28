@@ -22,8 +22,9 @@ use crate::{
         IpVersion, ListenerConnectionCounter, SocketContext, SocketListener,
         tcp::{TcpListenOptions, TcpSocketListener, VirtualTcpListener, VirtualTcpListenerFactory},
         udp::{
-            InbandReflectRegistry, UdpSession, UdpSessionAcceptKind, UdpSessionListenRequest,
-            UdpSessionSocket, UdpSessionSocketListener, VirtualUdpSocketFactory,
+            INBAND_TCP_PROBE_PACKET_LEN, InbandReflectRegistry, UdpSession, UdpSessionAcceptKind,
+            UdpSessionListenRequest, UdpSessionSocket, UdpSessionSocketListener,
+            VirtualUdpSocketFactory, is_inband_tcp_probe_magic, parse_inband_tcp_probe_packet,
         },
     },
     tunnel::{Tunnel, ring::RingTunnelRegistry},
@@ -79,6 +80,10 @@ pub trait AcceptedTunnelHandler: Send + Sync + 'static {
 pub struct ProtocolAcceptedTransportHandler<TcpSocket, H> {
     tunnel_handler: Arc<H>,
     protocol: Arc<dyn ServerProtocolUpgrader<TcpSocket>>,
+    /// TCP in-band reflection table. Set only when this node serves the
+    /// reflector role and has a `tcp://` listener; when set, accepted TCP
+    /// connections are peeked for a `TLT1` probe before protocol upgrade.
+    tcp_reflect: Option<Arc<InbandReflectRegistry>>,
 }
 
 impl<TcpSocket, H> ProtocolAcceptedTransportHandler<TcpSocket, H> {
@@ -89,7 +94,13 @@ impl<TcpSocket, H> ProtocolAcceptedTransportHandler<TcpSocket, H> {
         Self {
             tunnel_handler: tunnel_handler.clone(),
             protocol,
+            tcp_reflect: None,
         }
+    }
+
+    pub fn with_tcp_reflect(mut self, tcp_reflect: Option<Arc<InbandReflectRegistry>>) -> Self {
+        self.tcp_reflect = tcp_reflect;
+        self
     }
 }
 
@@ -124,6 +135,82 @@ where
     }
 }
 
+/// How long the listener waits for the first bytes of a new TCP connection
+/// before deciding it is not a `TLT1` reflection probe. Normal tunnel
+/// handshakes write immediately, so this only delays pathological idle peers.
+const TCP_REFLECT_CLASSIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+/// Retry interval while waiting for a partially delivered fixed-size probe.
+const TCP_REFLECT_PEEK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Wait until `buf.len()` bytes are buffered in the socket, peeking without
+/// consuming. Returns `false` when the host cannot peek, the stream ends, or
+/// the bytes do not arrive before `deadline`.
+async fn peek_tcp_prefix<S>(
+    socket: &mut S,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+) -> std::io::Result<bool>
+where
+    S: crate::socket::tcp::VirtualTcpSocket,
+{
+    loop {
+        let peeked = std::future::poll_fn(|cx| socket.poll_peek(cx, buf)).await?;
+        if peeked == 0 {
+            return Ok(false);
+        }
+        if peeked >= buf.len() {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(TCP_REFLECT_PEEK_RETRY).await;
+    }
+}
+
+/// Classify one accepted TCP connection as an in-band TCP reflection probe.
+///
+/// The first bytes are peeked (never consumed) so a normal tunnel connection
+/// is handed to the protocol upgrader untouched and with zero added latency
+/// once its first bytes arrive. Only a `TLT1` + 16-byte nonce header is
+/// recorded in `registry`, drained, and closed (FIN). Returns `true` when the
+/// connection was consumed as a probe.
+async fn record_tcp_reflect_probe<S>(
+    socket: &mut S,
+    registry: &InbandReflectRegistry,
+) -> bool
+where
+    S: crate::socket::tcp::VirtualTcpSocket,
+{
+    let deadline = tokio::time::Instant::now() + TCP_REFLECT_CLASSIFY_TIMEOUT;
+    let mut magic = [0u8; 4];
+    match peek_tcp_prefix(socket, &mut magic, deadline).await {
+        Ok(true) if is_inband_tcp_probe_magic(&magic) => {}
+        _ => return false,
+    }
+    let mut packet = [0u8; INBAND_TCP_PROBE_PACKET_LEN];
+    match peek_tcp_prefix(socket, &mut packet, deadline).await {
+        Ok(true) => {}
+        _ => return false,
+    }
+    let Some(nonce) = parse_inband_tcp_probe_packet(&packet) else {
+        return false;
+    };
+    let Ok(src) = socket.peer_addr() else {
+        return false;
+    };
+    registry.record_probe(&nonce, src);
+    // Drain the probe header so closing the socket sends a FIN instead of a
+    // RST caused by unread data. The caller waits for EOF to confirm the
+    // observation was recorded before it starts punching.
+    let _ = tokio::time::timeout(
+        TCP_REFLECT_CLASSIFY_TIMEOUT,
+        tokio::io::AsyncReadExt::read_exact(socket, &mut packet),
+    )
+    .await;
+    true
+}
+
 #[async_trait]
 impl<TcpSocket, H> AcceptedSocketHandler<AcceptedTransport<TcpSocket>>
     for ProtocolAcceptedTransportHandler<TcpSocket, H>
@@ -140,13 +227,24 @@ where
                 return self.handle_tunnel(tunnel).await;
             }
             AcceptedTransport::Tcp {
-                socket,
+                mut socket,
                 local_url,
                 upgrade_permit,
-            } => (
-                self.protocol.upgrade_tcp(socket, local_url).await?,
-                upgrade_permit,
-            ),
+            } => {
+                if let Some(registry) = &self.tcp_reflect {
+                    let is_probe = tokio::time::timeout(
+                        TCP_REFLECT_CLASSIFY_TIMEOUT,
+                        record_tcp_reflect_probe(&mut socket, registry),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if is_probe {
+                        drop(upgrade_permit);
+                        return Ok(());
+                    }
+                }
+                (self.protocol.upgrade_tcp(socket, local_url).await?, upgrade_permit)
+            }
             AcceptedTransport::Udp {
                 session,
                 local_url,
@@ -1628,4 +1726,258 @@ mod tests {
         ));
         service.stop().await;
     }
+
+    struct PeekableMockTcpSocket {
+        incoming: StdMutex<VecDeque<u8>>,
+        local_addr: SocketAddr,
+        peer_addr: SocketAddr,
+    }
+
+    impl PeekableMockTcpSocket {
+        fn new(bytes: &[u8], peer_addr: SocketAddr) -> Self {
+            Self {
+                incoming: StdMutex::new(bytes.iter().copied().collect()),
+                local_addr: "127.0.0.1:21000".parse().unwrap(),
+                peer_addr,
+            }
+        }
+
+        fn remaining(&self) -> Vec<u8> {
+            self.incoming.lock().unwrap().iter().copied().collect()
+        }
+    }
+
+    impl AsyncRead for PeekableMockTcpSocket {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut incoming = self.incoming.lock().unwrap();
+            let n = buf.remaining().min(incoming.len());
+            let bytes: Vec<u8> = incoming.drain(..n).collect();
+            buf.put_slice(&bytes);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PeekableMockTcpSocket {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl VirtualTcpSocket for PeekableMockTcpSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.local_addr)
+        }
+
+        fn peer_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.peer_addr)
+        }
+
+        fn poll_peek(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            let incoming = self.incoming.lock().unwrap();
+            if incoming.is_empty() {
+                // Idle connection: peek blocks until bytes arrive or the
+                // classifier deadline fires.
+                return Poll::Pending;
+            }
+            let n = buf.len().min(incoming.len());
+            for (slot, byte) in buf.iter_mut().zip(incoming.iter()).take(n) {
+                *slot = *byte;
+            }
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    struct InspectingUpgrader {
+        seen: StdMutex<Option<Vec<u8>>>,
+        calls: AtomicUsize,
+    }
+
+    impl InspectingUpgrader {
+        fn new() -> Self {
+            Self {
+                seen: StdMutex::new(None),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ServerProtocolUpgrader<PeekableMockTcpSocket> for InspectingUpgrader {
+        fn supports_scheme(&self, scheme: &str) -> bool {
+            scheme == "tcp"
+        }
+
+        async fn upgrade_tcp(
+            &self,
+            socket: PeekableMockTcpSocket,
+            _local_url: Url,
+        ) -> anyhow::Result<ServerProtocolUpgrade> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            *self.seen.lock().unwrap() = Some(socket.remaining());
+            anyhow::bail!("inspected tcp stream")
+        }
+
+        async fn upgrade_udp(
+            &self,
+            _session: UdpSession,
+            _local_url: Url,
+            _admission: Option<crate::connectivity::protocol::ServerProtocolAdmission>,
+        ) -> anyhow::Result<ServerProtocolUpgrade> {
+            anyhow::bail!("unexpected udp upgrade")
+        }
+
+        async fn upgrade_byte_stream(
+            &self,
+            _socket: PeekableMockTcpSocket,
+            _local_url: Url,
+            _remote_url: Option<Url>,
+        ) -> anyhow::Result<ServerProtocolUpgrade> {
+            anyhow::bail!("unexpected byte stream upgrade")
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_reflect_probe_is_recorded_and_closed_without_upgrade() -> anyhow::Result<()> {
+        let tunnel_handler = Arc::new(RecordingTunnelHandler {
+            calls: AtomicUsize::new(0),
+        });
+        let protocol = Arc::new(InspectingUpgrader::new());
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let nonce = [0x5au8; 16];
+        assert!(registry.register(nonce, 7, 5_000));
+        let packet = crate::socket::udp::build_inband_tcp_probe_packet(&nonce);
+        let peer_addr: SocketAddr = "203.0.113.5:40000".parse()?;
+        let socket = PeekableMockTcpSocket::new(&packet, peer_addr);
+        let handler = ProtocolAcceptedTransportHandler::new(&tunnel_handler, protocol.clone())
+            .with_tcp_reflect(Some(registry.clone()));
+
+        handler
+            .handle_accepted_socket(AcceptedTransport::Tcp {
+                socket,
+                local_url: "tcp://0.0.0.0:11010".parse()?,
+                upgrade_permit: None,
+            })
+            .await?;
+
+        assert_eq!(protocol.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(tunnel_handler.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(registry.lookup(&nonce, 7), Some(peer_addr));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_probe_tcp_connection_is_upgraded_with_bytes_untouched() -> anyhow::Result<()> {
+        let tunnel_handler = Arc::new(RecordingTunnelHandler {
+            calls: AtomicUsize::new(0),
+        });
+        let protocol = Arc::new(InspectingUpgrader::new());
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let nonce = [0x11u8; 16];
+        assert!(registry.register(nonce, 7, 5_000));
+        let payload = b"hello-tunnel-handshake";
+        let socket =
+            PeekableMockTcpSocket::new(payload, "203.0.113.5:40001".parse()?);
+        let handler = ProtocolAcceptedTransportHandler::new(&tunnel_handler, protocol.clone())
+            .with_tcp_reflect(Some(registry.clone()));
+
+        let result = handler
+            .handle_accepted_socket(AcceptedTransport::Tcp {
+                socket,
+                local_url: "tcp://0.0.0.0:11010".parse()?,
+                upgrade_permit: None,
+            })
+            .await;
+
+        assert_eq!(result.unwrap_err().to_string(), "inspected tcp stream");
+        assert_eq!(protocol.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            protocol.seen.lock().unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
+        assert_eq!(registry.lookup(&nonce, 7), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_tcp_reflect_probe_header_times_out_into_protocol_upgrade() -> anyhow::Result<()>
+    {
+        let tunnel_handler = Arc::new(RecordingTunnelHandler {
+            calls: AtomicUsize::new(0),
+        });
+        let protocol = Arc::new(InspectingUpgrader::new());
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let nonce = [0x33u8; 16];
+        assert!(registry.register(nonce, 7, 5_000));
+        let packet = crate::socket::udp::build_inband_tcp_probe_packet(&nonce);
+        let partial = &packet[..8];
+        let socket =
+            PeekableMockTcpSocket::new(partial, "203.0.113.5:40002".parse()?);
+        let handler = ProtocolAcceptedTransportHandler::new(&tunnel_handler, protocol.clone())
+            .with_tcp_reflect(Some(registry.clone()));
+
+        let result = handler
+            .handle_accepted_socket(AcceptedTransport::Tcp {
+                socket,
+                local_url: "tcp://0.0.0.0:11010".parse()?,
+                upgrade_permit: None,
+            })
+            .await;
+
+        assert_eq!(result.unwrap_err().to_string(), "inspected tcp stream");
+        assert_eq!(protocol.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            protocol.seen.lock().unwrap().as_deref(),
+            Some(partial)
+        );
+        assert_eq!(registry.lookup(&nonce, 7), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_reflect_classifier_passes_through_when_host_cannot_peek() -> anyhow::Result<()> {
+        let tunnel_handler = Arc::new(RecordingTunnelHandler {
+            calls: AtomicUsize::new(0),
+        });
+        let protocol = Arc::new(RecordingServerProtocolUpgrader::new());
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let nonce = [0x22u8; 16];
+        assert!(registry.register(nonce, 7, 5_000));
+        let (stream, _remote) = tokio::io::duplex(64);
+        let handler = ProtocolAcceptedTransportHandler::new(&tunnel_handler, protocol.clone())
+            .with_tcp_reflect(Some(registry.clone()));
+
+        let result = handler
+            .handle_accepted_socket(AcceptedTransport::Tcp {
+                socket: MockTcpSocket {
+                    stream,
+                    local_addr: "127.0.0.1:21000".parse().unwrap(),
+                    peer_addr: "127.0.0.1:31000".parse().unwrap(),
+                },
+                local_url: "tcp://127.0.0.1:21000".parse()?,
+                upgrade_permit: None,
+            })
+            .await;
+
+        assert_eq!(result.unwrap_err().to_string(), "server tunnel acceptor finished");
+        assert_eq!(protocol.tcp_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(registry.lookup(&nonce, 7), None);
+        Ok(())
+    }
+
 }
