@@ -862,16 +862,19 @@ where
 // Check engine: simultaneous dial + listener fallback
 // ---------------------------------------------------------------------------
 
-async fn admit_connected<H>(
-    transport_sink: &Arc<TcpHolePunchTransportSinkFor<H>>,
-    socket: ConnectedTcpSocket<H>,
-    requested_url: url::Url,
-    admission: TcpHolePunchAdmission,
+/// Run one candidate admission (tunnel handshake + tunnel registration) under
+/// the shared admission claim, cancellation and handshake-timeout rules. The
+/// claim is released again when the handshake fails so a sibling connection
+/// can take over.
+async fn admit_transport<F>(
     check_guard: &Option<PeerCheckGuard>,
     cancel: &CancellationToken,
+    admission: TcpHolePunchAdmission,
+    path: &'static str,
+    admit: F,
 ) -> bool
 where
-    H: TcpHolePunchHost,
+    F: std::future::Future<Output = Result<(), TcpHolePunchTransportError>>,
 {
     if cancel.is_cancelled() {
         return false;
@@ -887,10 +890,7 @@ where
         _ = cancel.cancelled() => Err(TcpHolePunchTransportError::Admission(anyhow::anyhow!(
             "tcp direct check cancelled"
         ))),
-        result = timeout(
-            TCP_HANDSHAKE_TIMEOUT,
-            transport_sink.add_connected_transport(socket, requested_url, admission),
-        ) => match result {
+        result = timeout(TCP_HANDSHAKE_TIMEOUT, admit) => match result {
             Ok(result) => result,
             Err(_) => Err(TcpHolePunchTransportError::Admission(anyhow::anyhow!(
                 "tcp hole punch handshake timed out"
@@ -903,7 +903,8 @@ where
             tracing::debug!(
                 ?error,
                 ?admission,
-                "tcp direct: connected transport admission failed"
+                path,
+                "tcp direct: candidate transport admission failed"
             );
             if let Some(guard) = check_guard {
                 guard.release_admission();
@@ -911,6 +912,25 @@ where
             false
         }
     }
+}
+
+async fn admit_connected<H>(
+    transport_sink: &Arc<TcpHolePunchTransportSinkFor<H>>,
+    socket: ConnectedTcpSocket<H>,
+    requested_url: url::Url,
+    admission: TcpHolePunchAdmission,
+    check_guard: &Option<PeerCheckGuard>,
+    cancel: &CancellationToken,
+) -> bool
+where
+    H: TcpHolePunchHost,
+{
+    admit_transport(check_guard, cancel, admission, "connected", async {
+        transport_sink
+            .add_connected_transport(socket, requested_url, admission)
+            .await
+    })
+    .await
 }
 
 async fn admit_accepted<H>(
@@ -924,44 +944,12 @@ async fn admit_accepted<H>(
 where
     H: TcpHolePunchHost,
 {
-    if cancel.is_cancelled() {
-        return false;
-    }
-    let claimed = check_guard
-        .as_ref()
-        .is_none_or(PeerCheckGuard::try_claim_admission);
-    if !claimed {
-        return false;
-    }
-    let result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(TcpHolePunchTransportError::Admission(anyhow::anyhow!(
-            "tcp direct check cancelled"
-        ))),
-        result = timeout(
-            TCP_HANDSHAKE_TIMEOUT,
-            transport_sink.add_accepted_transport(socket, local_url, admission),
-        ) => match result {
-            Ok(result) => result,
-            Err(_) => Err(TcpHolePunchTransportError::Admission(anyhow::anyhow!(
-                "tcp hole punch handshake timed out"
-            ))),
-        },
-    };
-    match result {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::debug!(
-                ?error,
-                ?admission,
-                "tcp direct: accepted transport admission failed"
-            );
-            if let Some(guard) = check_guard {
-                guard.release_admission();
-            }
-            false
-        }
-    }
+    admit_transport(check_guard, cancel, admission, "accepted", async {
+        transport_sink
+            .add_accepted_transport(socket, local_url, admission)
+            .await
+    })
+    .await
 }
 
 /// Run one TCP candidate check over an already bound candidate listener:
@@ -1427,6 +1415,11 @@ where
                 "no usable direct candidates".into(),
             ));
         }
+        // This request supersedes any responder check still running for the
+        // initiator (it is retrying with a new attempt). Stop the old check
+        // before preparing candidates so it stops holding its candidate port
+        // and dial workers immediately instead of during/after preparation.
+        self.coordinator.abort_responder(owner);
         let local_attempt = DirectAttemptId::random();
         let setup = timeout(
             TCP_PREPARE_RPC_BUDGET,
@@ -1843,8 +1836,11 @@ where
     }
 
     pub async fn stop(&self) {
-        self.client.stop().await;
+        // Stop accepting new inbound responder work before draining the client
+        // tasks, so no new responder check can start while shutdown is in
+        // progress.
         self.server.begin_stop();
+        self.client.stop().await;
         self.peer_source
             .unregister_rpc_service(TcpHolePunchRpcServer::new_arc(self.server.clone()));
         self.server.stop().await;
@@ -2468,6 +2464,14 @@ mod tests {
 
     type MockServer = TcpHolePunchServer<MockHost, MockPeerSource>;
 
+    /// Reflector reply builder that advertises one TCP probe target and only
+    /// reports an observation once the mock reflector actually received the
+    /// `TLT1` probe from the caller.
+    struct MockProbeReflector {
+        listener_url: url::Url,
+        observed: Arc<Mutex<Option<SocketAddr>>>,
+    }
+
     struct MockPeerSource {
         local_peer_id: PeerId,
         policy: P2pPolicy,
@@ -2480,6 +2484,7 @@ mod tests {
         reflect_calls: AtomicUsize,
         reflect_error: AtomicBool,
         reflect_hang: AtomicBool,
+        probe_reflector: Option<Arc<MockProbeReflector>>,
     }
 
     impl MockPeerSource {
@@ -2496,6 +2501,7 @@ mod tests {
                 reflect_calls: AtomicUsize::new(0),
                 reflect_error: AtomicBool::new(false),
                 reflect_hang: AtomicBool::new(false),
+                probe_reflector: None,
             }
         }
     }
@@ -2593,6 +2599,16 @@ mod tests {
                 return Err(UdpHolePunchSignalError::RemoteRejected(
                     "mock reflector failure".into(),
                 ));
+            }
+            if let Some(probe) = &self.probe_reflector {
+                return Ok(ReflectProbeResult {
+                    udp_listeners: Vec::new(),
+                    tcp_listeners: vec![probe.listener_url.clone()],
+                    interface_ipv4s: Vec::new(),
+                    observed: *probe.observed.lock().unwrap(),
+                    udp_probe_degraded: false,
+                    degraded_reason: String::new(),
+                });
             }
             Ok(ReflectProbeResult {
                 udp_listeners: Vec::new(),
@@ -3183,6 +3199,54 @@ mod tests {
             observe_via_tcp_reflector(host, SocketContext::default(), healthy, 98, 31002, &state,)
                 .await,
             Some("198.51.100.7:40000".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_reflect_probe_reaches_reflector_and_returns_public_mapping() {
+        let net = MockTcpNet::new();
+        let host = Arc::new(MockHost::new(net, Ipv4Addr::new(10, 0, 0, 1)));
+        let listener = mock_listener(host.as_ref(), 45000).await;
+        let observed: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let reflector_observed = observed.clone();
+        let reflector = tokio::spawn(async move {
+            let (mut socket, _peer) = listener.accept().await.unwrap();
+            let mut header = [0u8; crate::socket::udp::INBAND_TCP_PROBE_PACKET_LEN];
+            tokio::io::AsyncReadExt::read_exact(&mut socket, &mut header)
+                .await
+                .unwrap();
+            crate::socket::udp::parse_inband_tcp_probe_packet(&header)
+                .expect("probe must carry the TLT1 magic and a full nonce");
+            // Record the observed mapping only after the probe arrived, then
+            // drop the socket so the caller's EOF wait completes (FIN).
+            *reflector_observed.lock().unwrap() = Some("203.0.113.7:40000".parse().unwrap());
+        });
+        let mut source = MockPeerSource::new(1);
+        source.probe_reflector = Some(Arc::new(MockProbeReflector {
+            listener_url: "tcp://10.0.0.1:45000".parse().unwrap(),
+            observed: observed.clone(),
+        }));
+        let state = TcpReflectState::default();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            observe_via_tcp_reflector(
+                host.clone(),
+                SocketContext::default(),
+                Arc::new(source),
+                99,
+                40000,
+                &state,
+            ),
+        )
+        .await
+        .expect("probe observation must finish inside the probe budget");
+
+        assert_eq!(result, Some("203.0.113.7:40000".parse().unwrap()));
+        reflector.await.unwrap();
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some("203.0.113.7:40000".parse().unwrap())
         );
     }
 

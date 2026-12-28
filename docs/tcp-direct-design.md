@@ -248,4 +248,10 @@
       - 运行期策略关闭退出： `punch_as_initiator` 循环内检查 `allows_tcp()`，关闭 `tcp_method` 后退出重试而非无限退避。
       - 新增回归测试：`hanging_tcp_reflector_records_breaker_failures_before_phase_budget`、`dialed_socket_waits_for_busy_admission_slot_instead_of_giving_up`、`server_stop_aborts_inflight_responders_and_releases_resources`。
       - 验证：`talen-core` 全量单测 1171 通过 / 0 失败；CI clippy（`talen --all-targets --features ui` 与 `talen-core --all-targets`，`-D clippy::correctness -D clippy::suspicious`）与 `cargo check -p talen --no-default-features` 均通过；2026-12-29 Debian 13 远端 release 构建后 6 场景 netns e2e 全过（TCP cone-cone / cone-sym `direct=yes`、`tunnel=tcp`、杀中继后仍通，tcp-sym-sym 保持中继且日志有界）。
+    - **复审三次修正（2026-12-29）**：
+      - 新入站 `ExchangeDirectCandidates` 未及时替换旧 responder：原流程要等 `prepare_tcp_check`（反射观测最长 1.8s + RPC 预算 2.5s）结束、spawn 新任务后才在 `register_responder` 处中止旧 responder，期间旧 responder 仍在监听候选端口、持续拨号，且新旧两份检查会并发向反射点发探针。新增 `DirectCheckCoordinator::abort_responder(peer_id)`，在请求校验（发起方/既有直连/候选非空）通过后、`prepare_tcp_check` 之前调用，旧 responder 立即释放端口与拨号任务。
+      - 停机关闭顺序：`TcpHolePunchConnector::stop()` 原先先 `client.stop().await`（等待在途 initiator 检查最长约 5s）再 `begin_stop()`，排空期间仍可接收新入站 responder RPC；改为先 `begin_stop()` 再排空 client 并注销 RPC 服务。
+      - 代码重复：`admit_connected` / `admit_accepted` 的 admission 认领、取消、握手超时与失败释放逻辑合并为 `admit_transport`（仅日志 `path` 字段不同）。
+      - 探针链路补测：此前引擎测试的 mock 反射点直接返回 `observed`，真实 `TLT1` 探针发送与轮询路径只在 netns e2e 覆盖；新增 `tcp_reflect_probe_reaches_reflector_and_returns_public_mapping`，mock 反射点真实 accept 并读取 20 字节 `TLT1` 探针后才回写公网观测，验证 `observe_via_tcp_reflector` 从注册 RPC → 探针连接 → 轮询拿到公网映射的完整路径。
+      - 验证：`talen-core` 单测（tcp 21 项、hole_punch 152 项）本地通过，`cargo fmt -p talen -- --check` 与 CI 同款 clippy 通过；推送后由 CI（gate linux/windows/msrv）与 inband-direct-e2e 复核。
   - 三机真机复验：步骤见 `docs/lab/inband-direct/README.md` §2.3 TCP 直连复验（待有真实 NAT 环境时手工执行）。

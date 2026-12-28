@@ -573,6 +573,18 @@ impl DirectCheckCoordinator {
         }
     }
 
+    /// Abort the responder task currently running for `peer_id`, if any.
+    /// Used when a newer inbound candidate exchange supersedes the previous
+    /// responder before its replacement task is spawned (e.g. while the new
+    /// request is still preparing candidates), so the stale responder stops
+    /// holding its candidate port and dial workers during that window.
+    pub(crate) fn abort_responder(&self, peer_id: PeerId) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some((_, previous)) = inner.responders.remove(&peer_id) {
+            previous.abort();
+        }
+    }
+
     pub(crate) fn finish_responder(&self, peer_id: PeerId, attempt_id: u32) {
         let mut inner = self.inner.lock().unwrap();
         if inner
