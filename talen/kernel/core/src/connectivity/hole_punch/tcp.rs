@@ -36,13 +36,13 @@ use crate::{
             HolePunchRpcRegistry, HolePunchTunnelSink,
             policy::{BackOff, should_try_tcp_direct},
             udp::{
-                DirectCandidate, DirectCandidateKind,
-                DirectCheckCoordinator, HolePunchRateLimiter, PeerCheckGuard, PunchFailureLog,
-                ReflectProbe, ReflectProbeResult, UdpHolePunchSignalError, candidate_priority,
-                direct_candidate_from_rpc, direct_candidate_to_rpc,
-                filter_virtual_host_candidates, host_candidate_ipv4s, inband_probe_targets_for,
-                is_public_unicast_observed_addr, map_rpc_error, sanitize_direct_candidates,
-                should_blacklist_signal_error, signal_error_to_rpc_error,
+                DirectCandidate, DirectCandidateKind, DirectCheckCoordinator, HolePunchRateLimiter,
+                PeerCheckGuard, PunchFailureLog, ReflectProbe, ReflectProbeResult,
+                UdpHolePunchSignalError, candidate_priority, direct_candidate_from_rpc,
+                direct_candidate_to_rpc, filter_virtual_host_candidates, host_candidate_ipv4s,
+                inband_probe_targets_for, is_public_unicast_observed_addr, map_rpc_error,
+                sanitize_direct_candidates, should_blacklist_signal_error,
+                signal_error_to_rpc_error,
             },
         },
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrade, ServerProtocolUpgrader},
@@ -350,8 +350,7 @@ fn hole_punch_bind_options(context: SocketContext, bind_addr: SocketAddr) -> Tcp
 }
 
 fn tcp_listener_options(context: SocketContext, bind_addr: SocketAddr) -> TcpListenOptions {
-    TcpListenOptions::hole_punch(bind_addr)
-        .with_bind(hole_punch_bind_options(context, bind_addr))
+    TcpListenOptions::hole_punch(bind_addr).with_bind(hole_punch_bind_options(context, bind_addr))
 }
 
 pub async fn select_local_port<H>(
@@ -437,11 +436,7 @@ where
     let bind_addr = bind_addr_for_port(local_port, target.is_ipv6());
     let options = TcpConnectOptions::hole_punch(target, Some(bind_addr))
         .with_bind(hole_punch_bind_options(socket_context.clone(), bind_addr));
-    let connected = timeout(
-        TCP_REFLECT_PROBE_CONNECT_TIMEOUT,
-        host.connect_tcp(options),
-    )
-    .await;
+    let connected = timeout(TCP_REFLECT_PROBE_CONNECT_TIMEOUT, host.connect_tcp(options)).await;
     let Ok(Ok(mut socket)) = connected else {
         return false;
     };
@@ -474,7 +469,10 @@ where
         reflector_endpoint_ipv4s: Vec::new(),
         observe_tcp: true,
     };
-    let reply = match peer_source.reflect_probe_tcp(peer_id, request.clone()).await {
+    let reply = match peer_source
+        .reflect_probe_tcp(peer_id, request.clone())
+        .await
+    {
         Ok(reply) => reply,
         Err(error) => {
             tracing::debug!(?error, %peer_id, "tcp reflect probe register failed");
@@ -508,7 +506,10 @@ where
             .await;
         }
         sleep(TCP_REFLECT_POLL_INTERVAL).await;
-        match peer_source.reflect_probe_tcp(peer_id, request.clone()).await {
+        match peer_source
+            .reflect_probe_tcp(peer_id, request.clone())
+            .await
+        {
             Ok(next) => {
                 if let Some(addr) = next.observed {
                     tracing::debug!(%peer_id, mapped_addr = %addr, "tcp reflect probe observed");
@@ -544,13 +545,7 @@ where
             async move {
                 let observed = timeout(
                     TCP_REFLECT_OBSERVE_TIMEOUT,
-                    tcp_reflect_observe_via(
-                        host,
-                        socket_context,
-                        peer_source,
-                        peer_id,
-                        local_port,
-                    ),
+                    tcp_reflect_observe_via(host, socket_context, peer_source, peer_id, local_port),
                 )
                 .await
                 .ok()
@@ -717,7 +712,11 @@ where
     match result {
         Ok(()) => true,
         Err(error) => {
-            tracing::debug!(?error, ?admission, "tcp direct: connected transport admission failed");
+            tracing::debug!(
+                ?error,
+                ?admission,
+                "tcp direct: connected transport admission failed"
+            );
             if let Some(guard) = check_guard {
                 guard.release_admission();
             }
@@ -764,7 +763,11 @@ where
     match result {
         Ok(()) => true,
         Err(error) => {
-            tracing::debug!(?error, ?admission, "tcp direct: accepted transport admission failed");
+            tracing::debug!(
+                ?error,
+                ?admission,
+                "tcp direct: accepted transport admission failed"
+            );
             if let Some(guard) = check_guard {
                 guard.release_admission();
             }
@@ -820,7 +823,11 @@ where
                 };
                 match accepted {
                     Ok((socket, peer)) => {
-                        tracing::debug!(?peer, local_port, "tcp direct: accepted candidate connection");
+                        tracing::debug!(
+                            ?peer,
+                            local_port,
+                            "tcp direct: accepted candidate connection"
+                        );
                         if admit_accepted::<H>(
                             &transport_sink,
                             socket,
@@ -1000,8 +1007,7 @@ where
         return Ok(false);
     }
     let remote_addrs: Vec<SocketAddr> = remote_candidates.iter().map(|c| c.addr).collect();
-    let admission =
-        TcpHolePunchAdmission::for_peers(peer_source.local_peer_id(), dst_peer_id);
+    let admission = TcpHolePunchAdmission::for_peers(peer_source.local_peer_id(), dst_peer_id);
     let cancel = check_guard.cancel_token();
     tracing::debug!(
         dst_peer_id,
@@ -1180,9 +1186,7 @@ where
                 "prepare tcp candidates failed: {error}"
             ))
         })?
-        .ok_or_else(|| {
-            UdpHolePunchSignalError::RemoteRejected("tcp direct unavailable".into())
-        })?;
+        .ok_or_else(|| UdpHolePunchSignalError::RemoteRejected("tcp direct unavailable".into()))?;
         // A superseded client attempt may have finished while we prepared.
         if self.peer_source.has_direct_peer_connection(owner) {
             return Err(UdpHolePunchSignalError::RemoteRejected(
@@ -1195,8 +1199,7 @@ where
             _permit,
         } = setup;
         let remote_addrs: Vec<SocketAddr> = remote_candidates.iter().map(|c| c.addr).collect();
-        let admission =
-            TcpHolePunchAdmission::for_peers(self.peer_source.local_peer_id(), owner);
+        let admission = TcpHolePunchAdmission::for_peers(self.peer_source.local_peer_id(), owner);
         let host = self.host.clone();
         let transport_sink = self.transport_sink.clone();
         let socket_context = self.socket_context.clone();
@@ -1236,11 +1239,7 @@ where
                     );
                 }
                 Err(error) => {
-                    tracing::debug!(
-                        ?error,
-                        peer_id = owner,
-                        "tcp direct responder check failed"
-                    );
+                    tracing::debug!(?error, peer_id = owner, "tcp direct responder check failed");
                 }
             }
         });
@@ -1756,11 +1755,7 @@ mod tests {
         assert_eq!(options.context.ip_version, IpVersion::V4);
         assert_eq!(options.context.socket_mark, Some(0));
         assert_eq!(
-            options
-                .context
-                .netns
-                .as_ref()
-                .map(|netns| netns.token()),
+            options.context.netns.as_ref().map(|netns| netns.token()),
             Some("test-netns")
         );
         assert!(options.only_v6);
@@ -1798,8 +1793,14 @@ mod tests {
             classify_tcp_observed("198.51.100.7:40000".parse().unwrap()),
             Some("198.51.100.7:40000".parse().unwrap())
         );
-        assert_eq!(classify_tcp_observed("192.168.1.5:40000".parse().unwrap()), None);
-        assert_eq!(classify_tcp_observed("127.0.0.1:40000".parse().unwrap()), None);
+        assert_eq!(
+            classify_tcp_observed("192.168.1.5:40000".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            classify_tcp_observed("127.0.0.1:40000".parse().unwrap()),
+            None
+        );
     }
 
     #[test]
@@ -1821,5 +1822,902 @@ mod tests {
     #[test]
     fn direct_candidate_cap_is_shared_with_udp() {
         assert_eq!(DIRECT_MAX_CANDIDATES, 8);
+    }
+
+    // -----------------------------------------------------------------------
+    // Dual-end mock engine tests (Phase B acceptance)
+    // -----------------------------------------------------------------------
+
+    use std::{
+        collections::HashMap,
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use tokio::{
+        io::{AsyncRead, AsyncWrite, ReadBuf},
+        sync::mpsc,
+    };
+
+    use crate::{
+        config::P2pMode,
+        connectivity::{
+            direct::DirectConnectorHost,
+            manual::{ManualConnectorHost, ManualInterfaceAddrs},
+        },
+        host::testkit::TestUdpSocket,
+        proto::peer_rpc::GetIpListResponse,
+        socket::{
+            tcp::{TcpListenOptions, VirtualTcpSocket},
+            udp::{PreferredIpv6Source, UdpBindOptions, VirtualUdpSocketFactory},
+        },
+    };
+
+    type MockIncoming = (MockTcpStream, SocketAddr);
+
+    struct MockTcpStream {
+        inner: tokio::io::DuplexStream,
+        local: SocketAddr,
+        peer: SocketAddr,
+    }
+
+    impl AsyncRead for MockTcpStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for MockTcpStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    impl VirtualTcpSocket for MockTcpStream {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.local)
+        }
+
+        fn peer_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.peer)
+        }
+    }
+
+    struct MockTcpListener {
+        addr: SocketAddr,
+        key: SocketAddr,
+        incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<MockIncoming>>,
+        net: Arc<MockTcpNet>,
+    }
+
+    #[async_trait]
+    impl VirtualTcpListener for MockTcpListener {
+        type Socket = MockTcpStream;
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.addr)
+        }
+
+        async fn accept(&self) -> io::Result<MockIncoming> {
+            self.incoming
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, "listener closed"))
+        }
+    }
+
+    impl Drop for MockTcpListener {
+        fn drop(&mut self) {
+            self.net.listeners.lock().unwrap().remove(&self.key);
+            self.net.active_listeners.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct MockTcpNet {
+        listeners: Mutex<HashMap<SocketAddr, mpsc::UnboundedSender<MockIncoming>>>,
+        routes: Mutex<HashMap<SocketAddr, SocketAddr>>,
+        nat_public_to_host: Mutex<HashMap<Ipv4Addr, Ipv4Addr>>,
+        next_port: AtomicUsize,
+        active_listeners: AtomicUsize,
+    }
+
+    impl MockTcpNet {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                next_port: AtomicUsize::new(31000),
+                ..Default::default()
+            })
+        }
+
+        fn map_public(&self, public_addr: SocketAddr, host_ip: Ipv4Addr, local_port: u16) {
+            self.routes.lock().unwrap().insert(
+                public_addr,
+                SocketAddr::new(IpAddr::V4(host_ip), local_port),
+            );
+        }
+
+        fn map_nat_public(&self, public_ip: Ipv4Addr, host_ip: Ipv4Addr) {
+            self.nat_public_to_host
+                .lock()
+                .unwrap()
+                .insert(public_ip, host_ip);
+        }
+
+        fn has_listener(&self, host_ip: Ipv4Addr, port: u16) -> bool {
+            self.listeners
+                .lock()
+                .unwrap()
+                .contains_key(&SocketAddr::new(IpAddr::V4(host_ip), port))
+        }
+    }
+
+    struct MockHost {
+        net: Arc<MockTcpNet>,
+        host_ip: Ipv4Addr,
+        can_dial: AtomicBool,
+        dials: AtomicUsize,
+    }
+
+    impl MockHost {
+        fn new(net: Arc<MockTcpNet>, host_ip: Ipv4Addr) -> Self {
+            Self {
+                net,
+                host_ip,
+                can_dial: AtomicBool::new(true),
+                dials: AtomicUsize::new(0),
+            }
+        }
+
+        fn allocate_port(&self) -> u16 {
+            loop {
+                let port = self.net.next_port.fetch_add(1, Ordering::Relaxed) as u16;
+                if port != 0 && !self.net.has_listener(self.host_ip, port) {
+                    return port;
+                }
+            }
+        }
+
+        fn resolve_target(&self, remote: SocketAddr) -> SocketAddr {
+            if let Some(mapped) = self.net.routes.lock().unwrap().get(&remote).copied() {
+                return mapped;
+            }
+            if let IpAddr::V4(public_ip) = remote.ip()
+                && let Some(host_ip) = self
+                    .net
+                    .nat_public_to_host
+                    .lock()
+                    .unwrap()
+                    .get(&public_ip)
+                    .copied()
+            {
+                return SocketAddr::new(IpAddr::V4(host_ip), remote.port());
+            }
+            remote
+        }
+    }
+
+    #[async_trait]
+    impl VirtualTcpSocketFactory for MockHost {
+        type Socket = MockTcpStream;
+
+        async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            if !self.can_dial.load(Ordering::SeqCst) {
+                anyhow::bail!("mock host outbound dial is blocked");
+            }
+            let port = options
+                .bind
+                .local_addr
+                .map(|addr| addr.port())
+                .filter(|port| *port != 0)
+                .unwrap_or_else(|| self.allocate_port());
+            let local = SocketAddr::new(IpAddr::V4(self.host_ip), port);
+            let target = self.resolve_target(options.remote_addr);
+            let sender = { self.net.listeners.lock().unwrap().get(&target).cloned() }
+                .ok_or_else(|| anyhow::anyhow!("no route to mock address {target}"))?;
+            let (client, server) = tokio::io::duplex(8192);
+            sender
+                .send((
+                    MockTcpStream {
+                        inner: server,
+                        local: target,
+                        peer: local,
+                    },
+                    local,
+                ))
+                .map_err(|_| anyhow::anyhow!("mock listener is closed"))?;
+            Ok(MockTcpStream {
+                inner: client,
+                local,
+                peer: target,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl VirtualTcpListenerFactory for MockHost {
+        type Listener = MockTcpListener;
+
+        async fn bind_tcp(&self, options: TcpListenOptions) -> anyhow::Result<Arc<Self::Listener>> {
+            let requested = options
+                .bind
+                .local_addr
+                .unwrap_or_else(|| bind_addr_for_port(0, false));
+            let port = if requested.port() == 0 {
+                self.allocate_port()
+            } else {
+                requested.port()
+            };
+            let key = SocketAddr::new(IpAddr::V4(self.host_ip), port);
+            let (sender, receiver) = mpsc::unbounded_channel();
+            {
+                let mut listeners = self.net.listeners.lock().unwrap();
+                if listeners.contains_key(&key) {
+                    return Err(io::Error::new(io::ErrorKind::AddrInUse, key.to_string()).into());
+                }
+                listeners.insert(key, sender);
+            }
+            self.net.active_listeners.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(MockTcpListener {
+                addr: SocketAddr::new(requested.ip(), port),
+                key,
+                incoming: tokio::sync::Mutex::new(receiver),
+                net: self.net.clone(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl VirtualUdpSocketFactory for MockHost {
+        type Socket = TestUdpSocket;
+
+        async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            Ok(Arc::new(TestUdpSocket(
+                options
+                    .local_addr
+                    .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap()),
+            )))
+        }
+    }
+
+    #[async_trait]
+    impl ManualConnectorHost for MockHost {
+        async fn local_addr_for_remote(
+            &self,
+            _remote_addr: SocketAddr,
+            _context: SocketContext,
+        ) -> anyhow::Result<SocketAddr> {
+            Ok(SocketAddr::new(IpAddr::V4(self.host_ip), 0))
+        }
+
+        async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+            Ok(ManualInterfaceAddrs {
+                interface_ipv4s: vec![self.host_ip],
+                interface_ipv6s: Vec::new(),
+                public_ipv6: None,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl DirectConnectorHost for MockHost {
+        async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
+            GetIpListResponse {
+                interface_ipv4s: vec![self.host_ip.into()],
+                ..Default::default()
+            }
+        }
+
+        fn mapped_listeners(&self) -> Vec<url::Url> {
+            Vec::new()
+        }
+
+        fn is_local_ip(&self, ip: &IpAddr) -> bool {
+            ip == &IpAddr::V4(self.host_ip)
+        }
+
+        async fn preferred_ipv6_source(
+            &self,
+            _ip: Ipv6Addr,
+            _context: SocketContext,
+        ) -> Option<PreferredIpv6Source> {
+            None
+        }
+    }
+
+    type MockServer = TcpHolePunchServer<MockHost, MockPeerSource>;
+
+    struct MockPeerSource {
+        local_peer_id: PeerId,
+        policy: P2pPolicy,
+        notify: Arc<ExternalTaskSignal>,
+        direct_connected: AtomicBool,
+        mapped_candidate: Option<SocketAddr>,
+        reflector_peer_id: PeerId,
+        rpc_servers: Arc<Mutex<HashMap<PeerId, Arc<MockServer>>>>,
+        static_reply: Mutex<Option<Vec<DirectCandidate>>>,
+    }
+
+    impl MockPeerSource {
+        fn new(local_peer_id: PeerId) -> Self {
+            Self {
+                local_peer_id,
+                policy: tcp_direct_policy(),
+                notify: Arc::new(ExternalTaskSignal::new()),
+                direct_connected: AtomicBool::new(false),
+                mapped_candidate: None,
+                reflector_peer_id: 99,
+                rpc_servers: Arc::new(Mutex::new(HashMap::new())),
+                static_reply: Mutex::new(None),
+            }
+        }
+    }
+
+    struct RemoteRpc {
+        src_peer_id: PeerId,
+        dst_peer_id: PeerId,
+        servers: Arc<Mutex<HashMap<PeerId, Arc<MockServer>>>>,
+        static_reply: Option<Vec<DirectCandidate>>,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchRpc for RemoteRpc {
+        type Controller = BaseController;
+
+        async fn exchange_direct_candidates(
+            &self,
+            _controller: BaseController,
+            input: ExchangeDirectCandidatesRequest,
+        ) -> rpc_types::error::Result<ExchangeDirectCandidatesResponse> {
+            if let Some(candidates) = &self.static_reply {
+                let attempt = DirectAttemptId::random();
+                return Ok(ExchangeDirectCandidatesResponse {
+                    attempt_id: attempt.attempt_id,
+                    token: attempt.token.to_vec(),
+                    candidates: candidates.iter().map(direct_candidate_to_rpc).collect(),
+                });
+            }
+            let server = { self.servers.lock().unwrap().get(&self.dst_peer_id).cloned() }
+                .ok_or_else(|| anyhow::anyhow!("no rpc server for peer {}", self.dst_peer_id))?;
+            TcpHolePunchRpc::exchange_direct_candidates(
+                server.as_ref(),
+                rpc_controller(self.src_peer_id),
+                input,
+            )
+            .await
+        }
+    }
+
+    #[async_trait]
+    impl TcpHolePunchPeerSource for MockPeerSource {
+        fn local_peer_id(&self) -> PeerId {
+            self.local_peer_id
+        }
+
+        fn p2p_policy(&self) -> P2pPolicy {
+            self.policy.clone()
+        }
+
+        fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+            self.notify.clone()
+        }
+
+        async fn candidates(&self) -> Vec<TcpPunchCandidate> {
+            Vec::new()
+        }
+
+        fn rpc_stub(
+            &self,
+            dst_peer_id: PeerId,
+        ) -> Box<dyn TcpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static> {
+            Box::new(RemoteRpc {
+                src_peer_id: self.local_peer_id,
+                dst_peer_id,
+                servers: self.rpc_servers.clone(),
+                static_reply: self.static_reply.lock().unwrap().clone(),
+            })
+        }
+
+        fn has_direct_peer_connection(&self, _peer_id: PeerId) -> bool {
+            self.direct_connected.load(Ordering::SeqCst)
+        }
+
+        async fn inband_tcp_reflect_candidates(&self) -> Vec<PeerId> {
+            if self.mapped_candidate.is_some() {
+                vec![self.reflector_peer_id]
+            } else {
+                Vec::new()
+            }
+        }
+
+        async fn reflect_probe_tcp(
+            &self,
+            _dst_peer_id: PeerId,
+            _request: ReflectProbe,
+        ) -> Result<ReflectProbeResult, UdpHolePunchSignalError> {
+            Ok(ReflectProbeResult {
+                udp_listeners: Vec::new(),
+                tcp_listeners: Vec::new(),
+                interface_ipv4s: Vec::new(),
+                observed: self.mapped_candidate,
+                udp_probe_degraded: false,
+                degraded_reason: String::new(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        connected: AtomicUsize,
+        accepted: AtomicUsize,
+        roles: Mutex<Vec<TcpHolePunchAdmission>>,
+        hang_connected: AtomicBool,
+    }
+
+    impl RecordingSink {
+        fn total_admissions(&self) -> usize {
+            self.connected.load(Ordering::SeqCst) + self.accepted.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl TcpHolePunchTransportSink for RecordingSink {
+        type ConnectedSocket = MockTcpStream;
+        type AcceptedSocket = MockTcpStream;
+
+        async fn add_connected_transport(
+            &self,
+            _socket: MockTcpStream,
+            _requested_url: url::Url,
+            admission: TcpHolePunchAdmission,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            if self.hang_connected.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.connected.fetch_add(1, Ordering::SeqCst);
+            self.roles.lock().unwrap().push(admission);
+            Ok(())
+        }
+
+        async fn add_accepted_transport(
+            &self,
+            _socket: MockTcpStream,
+            _local_url: url::Url,
+            admission: TcpHolePunchAdmission,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            self.accepted.fetch_add(1, Ordering::SeqCst);
+            self.roles.lock().unwrap().push(admission);
+            Ok(())
+        }
+    }
+
+    fn tcp_direct_policy() -> P2pPolicy {
+        P2pPolicy {
+            mode: P2pMode::Direct,
+            udp_method: false,
+            tcp_method: true,
+            ..Default::default()
+        }
+    }
+
+    fn rpc_controller(peer_id: PeerId) -> BaseController {
+        BaseController {
+            src_peer_id: Some(peer_id),
+            timeout_ms: TCP_DIRECT_EXCHANGE_RPC_TIMEOUT_MS,
+            ..Default::default()
+        }
+    }
+
+    fn exchange_request(candidates: &[DirectCandidate]) -> ExchangeDirectCandidatesRequest {
+        let attempt = DirectAttemptId::random();
+        ExchangeDirectCandidatesRequest {
+            attempt_id: attempt.attempt_id,
+            token: attempt.token.to_vec(),
+            candidates: candidates.iter().map(direct_candidate_to_rpc).collect(),
+        }
+    }
+
+    fn host_candidate(addr: SocketAddr) -> DirectCandidate {
+        DirectCandidate {
+            kind: DirectCandidateKind::Host,
+            addr,
+            priority: candidate_priority(DirectCandidateKind::Host, 0),
+            source_peer_id: None,
+        }
+    }
+
+    fn sink_dyn(sink: &Arc<RecordingSink>) -> Arc<TcpHolePunchTransportSinkFor<MockHost>> {
+        sink.clone()
+    }
+
+    fn dummy_socket() -> MockTcpStream {
+        MockTcpStream {
+            inner: tokio::io::duplex(64).0,
+            local: "10.0.0.1:12345".parse().unwrap(),
+            peer: "10.0.0.2:12346".parse().unwrap(),
+        }
+    }
+
+    async fn wait_until(mut predicate: impl FnMut() -> bool, budget: Duration) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < budget {
+            if predicate() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        predicate()
+    }
+
+    #[tokio::test]
+    async fn simultaneous_open_admits_once_with_fixed_roles() {
+        let net = MockTcpNet::new();
+        let ip_a = Ipv4Addr::new(10, 0, 0, 1);
+        let ip_b = Ipv4Addr::new(10, 0, 0, 2);
+        let host_a = Arc::new(MockHost::new(net.clone(), ip_a));
+        let host_b = Arc::new(MockHost::new(net.clone(), ip_b));
+        let pub_a: SocketAddr = "198.51.100.11:41001".parse().unwrap();
+        let pub_b: SocketAddr = "198.51.100.22:41002".parse().unwrap();
+        net.map_public(pub_a, ip_a, 31001);
+        net.map_public(pub_b, ip_b, 31002);
+
+        let sink_a = Arc::new(RecordingSink::default());
+        let sink_b = Arc::new(RecordingSink::default());
+        let coord_a = Arc::new(DirectCheckCoordinator::new());
+        let coord_b = Arc::new(DirectCheckCoordinator::new());
+        let guard_a = coord_a.begin_check(2);
+        let guard_b = coord_b.begin_check(1);
+
+        let check_a = run_tcp_check(
+            host_a,
+            sink_dyn(&sink_a),
+            SocketContext::default(),
+            31001,
+            vec![pub_b],
+            TcpHolePunchAdmission::for_peers(1, 2),
+            Some(guard_a),
+            CancellationToken::new(),
+        );
+        let check_b = run_tcp_check(
+            host_b,
+            sink_dyn(&sink_b),
+            SocketContext::default(),
+            31002,
+            vec![pub_a],
+            TcpHolePunchAdmission::for_peers(2, 1),
+            Some(guard_b),
+            CancellationToken::new(),
+        );
+        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async move {
+            tokio::join!(check_a, check_b)
+        })
+        .await
+        .expect("simultaneous open should not hang");
+        assert_eq!(a.unwrap(), true);
+        assert_eq!(b.unwrap(), true);
+        assert_eq!(sink_a.total_admissions(), 1);
+        assert_eq!(sink_b.total_admissions(), 1);
+        assert_eq!(
+            sink_a.roles.lock().unwrap().as_slice(),
+            &[TcpHolePunchAdmission::Server]
+        );
+        assert_eq!(
+            sink_b.roles.lock().unwrap().as_slice(),
+            &[TcpHolePunchAdmission::Client]
+        );
+        assert!(
+            wait_until(
+                || net.active_listeners.load(Ordering::SeqCst) == 0,
+                Duration::from_secs(2)
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn one_way_dial_connects_while_peer_listener_accepts() {
+        let net = MockTcpNet::new();
+        let ip_a = Ipv4Addr::new(10, 0, 0, 1);
+        let ip_b = Ipv4Addr::new(10, 0, 0, 2);
+        let host_a = Arc::new(MockHost::new(net.clone(), ip_a));
+        let host_b = Arc::new(MockHost::new(net.clone(), ip_b));
+        // B cannot dial out (e.g. symmetric NAT), only accept on its listener.
+        host_b.can_dial.store(false, Ordering::SeqCst);
+        let target_b = SocketAddr::new(IpAddr::V4(ip_b), 32002);
+        let target_a = SocketAddr::new(IpAddr::V4(ip_a), 32001);
+
+        let sink_a = Arc::new(RecordingSink::default());
+        let sink_b = Arc::new(RecordingSink::default());
+        let coord_a = Arc::new(DirectCheckCoordinator::new());
+        let coord_b = Arc::new(DirectCheckCoordinator::new());
+        let guard_a = coord_a.begin_check(2);
+        let guard_b = coord_b.begin_check(1);
+
+        let sink_a_in = sink_a.clone();
+        let sink_b_in = sink_b.clone();
+        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async move {
+            tokio::join!(
+                run_tcp_check(
+                    host_a,
+                    sink_dyn(&sink_a_in),
+                    SocketContext::default(),
+                    32001,
+                    vec![target_b],
+                    TcpHolePunchAdmission::for_peers(1, 2),
+                    Some(guard_a),
+                    CancellationToken::new(),
+                ),
+                run_tcp_check(
+                    host_b,
+                    sink_dyn(&sink_b_in),
+                    SocketContext::default(),
+                    32002,
+                    vec![target_a],
+                    TcpHolePunchAdmission::for_peers(2, 1),
+                    Some(guard_b),
+                    CancellationToken::new(),
+                )
+            )
+        })
+        .await
+        .expect("one-way check should not hang");
+        assert_eq!(a.unwrap(), true);
+        assert_eq!(b.unwrap(), true);
+        assert_eq!(sink_a.connected.load(Ordering::SeqCst), 1);
+        assert_eq!(sink_a.accepted.load(Ordering::SeqCst), 0);
+        assert_eq!(sink_b.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(sink_b.connected.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_attempt_timeout_releases_permits_and_check_state() {
+        let net = MockTcpNet::new();
+        let ip_a = Ipv4Addr::new(10, 0, 0, 1);
+        let host_a = Arc::new(MockHost::new(net.clone(), ip_a));
+        let peer_a = MockPeerSource::new(1);
+        // Responder advertises a candidate port nothing listens on.
+        *peer_a.static_reply.lock().unwrap() =
+            Some(vec![host_candidate("10.0.0.99:39999".parse().unwrap())]);
+        let peer_a = Arc::new(peer_a);
+        let sink_a = Arc::new(RecordingSink::default());
+        let coordinator = Arc::new(DirectCheckCoordinator::new());
+        let permits = Arc::new(Semaphore::new(2));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_tcp_direct_client_attempt(
+                host_a,
+                peer_a,
+                sink_dyn(&sink_a),
+                coordinator.clone(),
+                permits.clone(),
+                SocketContext::default(),
+                2,
+            ),
+        )
+        .await
+        .expect("client attempt must honor its attempt deadline");
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(sink_a.total_admissions(), 0);
+        assert_eq!(permits.available_permits(), 2);
+        assert_eq!(net.active_listeners.load(Ordering::SeqCst), 0);
+
+        // The failed check left no admission claim or leaked sibling token behind.
+        let guard = coordinator.begin_check(2);
+        assert!(guard.try_claim_admission());
+        drop(guard);
+        let next = coordinator.begin_check(2);
+        assert!(next.try_claim_admission());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_timeout_releases_admission_claim() {
+        let sink = Arc::new(RecordingSink::default());
+        sink.hang_connected.store(true, Ordering::SeqCst);
+        let transport_sink: Arc<TcpHolePunchTransportSinkFor<MockHost>> = sink;
+        let coordinator = Arc::new(DirectCheckCoordinator::new());
+        let guard = coordinator.begin_check(2);
+        let cancel = CancellationToken::new();
+
+        let admitted = admit_connected::<MockHost>(
+            &transport_sink,
+            dummy_socket(),
+            url::Url::parse("tcp://10.0.0.2:12345").unwrap(),
+            TcpHolePunchAdmission::Client,
+            &Some(guard.clone()),
+            &cancel,
+        )
+        .await;
+        assert!(!admitted);
+        // `admit_connected` must release the claimed admission after timeout so
+        // a sibling candidate check can still win.
+        let sibling = coordinator.begin_check(2);
+        assert!(sibling.try_claim_admission());
+    }
+
+    #[tokio::test]
+    async fn repeated_exchange_rpc_replaces_previous_responder_and_rejects_invalid() {
+        let net = MockTcpNet::new();
+        let ip_b = Ipv4Addr::new(10, 0, 0, 2);
+        let host_b = Arc::new(MockHost::new(net.clone(), ip_b));
+        let peer_b = Arc::new(MockPeerSource::new(2));
+        let sink_b = Arc::new(RecordingSink::default());
+        let server = TcpHolePunchServer::new(
+            host_b,
+            peer_b.clone(),
+            SocketContext::default(),
+            sink_dyn(&sink_b),
+            Arc::new(DirectCheckCoordinator::new()),
+            Arc::new(Semaphore::new(TCP_DIRECT_MAX_CONCURRENT)),
+        );
+        server.start();
+
+        let unreachable = vec![host_candidate("10.0.0.99:33111".parse().unwrap())];
+
+        // Rejection branches (inherent entry returns domain error directly).
+        type BServer = TcpHolePunchServer<MockHost, MockPeerSource>;
+        assert!(matches!(
+            BServer::exchange_direct_candidates(
+                server.as_ref(),
+                1,
+                exchange_request(&[])
+            )
+            .await,
+            Err(UdpHolePunchSignalError::RemoteRejected(reason)) if reason.contains("no usable")
+        ));
+        peer_b.direct_connected.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            BServer::exchange_direct_candidates(
+                server.as_ref(),
+                1,
+                exchange_request(&unreachable)
+            )
+            .await,
+            Err(UdpHolePunchSignalError::RemoteRejected(reason)) if reason.contains("already connected")
+        ));
+        peer_b.direct_connected.store(false, Ordering::SeqCst);
+
+        // First responder starts listening on a chosen candidate port.
+        let first = TcpHolePunchRpc::exchange_direct_candidates(
+            server.as_ref(),
+            rpc_controller(1),
+            exchange_request(&unreachable),
+        )
+        .await
+        .unwrap();
+        let first_local = direct_candidate_from_rpc(first.candidates[0].clone())
+            .unwrap()
+            .addr
+            .port();
+        assert!(
+            wait_until(
+                || net.has_listener(ip_b, first_local),
+                Duration::from_secs(2)
+            )
+            .await
+        );
+
+        // Second RPC from the same peer replaces (aborts) the old responder.
+        let second = TcpHolePunchRpc::exchange_direct_candidates(
+            server.as_ref(),
+            rpc_controller(1),
+            exchange_request(&unreachable),
+        )
+        .await
+        .unwrap();
+        let second_local = direct_candidate_from_rpc(second.candidates[0].clone())
+            .unwrap()
+            .addr
+            .port();
+        assert_ne!(first_local, second_local);
+        assert!(
+            wait_until(
+                || !net.has_listener(ip_b, first_local)
+                    && net.has_listener(ip_b, second_local)
+                    && net.active_listeners.load(Ordering::SeqCst) == 1,
+                Duration::from_secs(2)
+            )
+            .await
+        );
+
+        server.begin_stop();
+        assert!(matches!(
+            BServer::exchange_direct_candidates(
+                server.as_ref(),
+                1,
+                exchange_request(&unreachable)
+            )
+            .await,
+            Err(UdpHolePunchSignalError::RemoteRejected(reason)) if reason.contains("shutting down")
+        ));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn client_attempt_and_rpc_responder_establish_direct_with_reflectors() {
+        let net = MockTcpNet::new();
+        let ip_a = Ipv4Addr::new(10, 0, 0, 1);
+        let ip_b = Ipv4Addr::new(10, 0, 0, 2);
+        let pub_a_ip = Ipv4Addr::new(198, 51, 100, 11);
+        let pub_b_ip = Ipv4Addr::new(198, 51, 100, 22);
+        net.map_nat_public(pub_a_ip, ip_a);
+        net.map_nat_public(pub_b_ip, ip_b);
+
+        let host_a = Arc::new(MockHost::new(net.clone(), ip_a));
+        let host_b = Arc::new(MockHost::new(net.clone(), ip_b));
+        let mut peer_a = MockPeerSource::new(1);
+        peer_a.mapped_candidate = Some(SocketAddr::new(IpAddr::V4(pub_a_ip), 1));
+        let mut peer_b_inner = MockPeerSource::new(2);
+        peer_b_inner.mapped_candidate = Some(SocketAddr::new(IpAddr::V4(pub_b_ip), 1));
+        let peer_b = Arc::new(peer_b_inner);
+
+        let sink_b = Arc::new(RecordingSink::default());
+        let server_b = TcpHolePunchServer::new(
+            host_b,
+            peer_b,
+            SocketContext::default(),
+            sink_dyn(&sink_b),
+            Arc::new(DirectCheckCoordinator::new()),
+            Arc::new(Semaphore::new(TCP_DIRECT_MAX_CONCURRENT)),
+        );
+        server_b.start();
+        peer_a
+            .rpc_servers
+            .lock()
+            .unwrap()
+            .insert(2, server_b.clone());
+
+        let peer_a = Arc::new(peer_a);
+        let sink_a = Arc::new(RecordingSink::default());
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            run_tcp_direct_client_attempt(
+                host_a,
+                peer_a,
+                sink_dyn(&sink_a),
+                Arc::new(DirectCheckCoordinator::new()),
+                Arc::new(Semaphore::new(TCP_DIRECT_MAX_CONCURRENT)),
+                SocketContext::default(),
+                2,
+            ),
+        )
+        .await
+        .expect("end-to-end TCP check timed out")
+        .unwrap_or_else(|_| panic!("client attempt returned signaling/other error"));
+        assert!(result, "initiator should admit a direct transport");
+        assert!(
+            wait_until(|| sink_b.total_admissions() == 1, Duration::from_secs(3)).await,
+            "responder should also admit the peer connection"
+        );
+        assert_eq!(
+            sink_a.roles.lock().unwrap().as_slice(),
+            &[TcpHolePunchAdmission::Server]
+        );
+        assert_eq!(
+            sink_b.roles.lock().unwrap().as_slice(),
+            &[TcpHolePunchAdmission::Client]
+        );
+
+        server_b.stop().await;
     }
 }
