@@ -77,7 +77,7 @@
 **反射点资格与配置**
 
 - 新增 `common.PeerFeatureFlag.inband_tcp_reflector = 19`：`serves_reflector() && 至少一个 tcp:// listener`；foreign 上下文恒 `false`（与 14/15/16/17/18 同处）。
-- `PeerManagerCore` 新增（或给现有方法加 transport 参数）`inband_tcp_reflect_candidates()`：从路由快照选 `inband_tcp_reflector && !inband_reflector_degraded`，`is_public_server` 优先，最多 4 个。
+- `PeerManagerCore` 新增（或给现有方法加 transport 参数）`inband_tcp_reflect_candidates()`：从路由快照选 `inband_tcp_reflector` 位（**不筛 `inband_reflector_degraded`**——该位由 UDP 探测失败置位，语义 UDP 专属；不健康的 TCP 反射点由调用方本地 `ReflectorProbeBreaker` 跳过），`is_public_server` 优先；收集观测时过滤熔断/非公网冷却后再取最多 4 个。
 - `config/p2p.rs`：
   - `resolve_p2p_policy` 增加 `has_tcp_listener` 入参；`mode` 含 reflector 时要求 `udp://` 或 `tcp://` listener 至少一个（报错文案同步更新）；
   - `P2pPolicy` 记录 `tcp_reflector: bool`（供特性位与 `CoreUdpHolePunchService` 判断是否共享 TCP 反射表）；
@@ -88,7 +88,7 @@
 
 - 每次尝试（对应 UDP 的 `prepare_direct_check`）：
   1. 选择候选本地端口 P：`bind(0)` 取得空闲端口后释放（或直接以 P 起 listener，见 §7 S1）；P 必须同时用于“探针连接 → 打洞 connect → 监听兜底”，NAT 映射按本地端口生效。
-  2. 经反射点观测（可并行最多 4 个反射点，预算 1.8s，按 local port 缓存 20s）得到 `Reflected(observed_ip:P)` 候选（可多条，带 `source_peer_id` 诊断）。
+  2. 经反射点观测（可并行最多 4 个健康反射点，单反射点预算 1.5s、阶段总预算 1.8s）得到 `Reflected(observed_ip:observed_port)` 候选（可多条，带 `source_peer_id` 诊断）。注：TCP 每次 attempt 绑定新的临时端口 P 且不复用，UDP 那种“按 local_port 缓存 20s”对 TCP 命中率恒为 0，故不做跨 attempt 缓存。
   3. `Host` 候选：本机物理接口 IPv4（排除 TUN/overlay/虚拟网段，复用 `host_candidate_ipv4s` / `filter_virtual_host_candidates` 语义）+ P。
   4. 无 `Mapped`（TCP 无 UPnP/NAT-PMP 端口映射；`udp_port_mapping` 对 TCP 无效，与配置文档 S8 一致）。
 - 复用 `DirectCandidate` 与 `sanitize_direct_candidates`（Host 允许私网、Reflected 仅公网单播、按 `(priority, kind_rank, addr)` 排序去重、上限 8、`Host < Reflected`）。
@@ -137,7 +137,7 @@
 | `ReflectProbeResponse` | 新增 `repeated common.Url tcp_listeners = 7` |
 | `TcpHolePunchRpc` | 仅 `rpc ExchangeDirectCandidates(ExchangeDirectCandidatesRequest) returns (ExchangeDirectCandidatesResponse)`（method index 1）；旧 `ExchangeMappedAddr` 已删除 |
 | `VirtualTcpSocket` | 新增 `poll_peek`（默认 `Unsupported`；native 实现 `TcpStream::poll_peek`） |
-| 检查常量 | 每 attempt 5s；单次 connect 1–2s；connect 重试间隔 200–500ms；观测每反射点 2s 预算、并行 4 个、Phase 2 观测总预算 1.8s；候选上限 8；并发检查上限 32（同 UDP） |
+| 检查常量 | 每 attempt 5s；单次 connect 1s；connect 重试间隔 200ms；单候选隧道握手超时 2s；观测每反射点 1.5s 预算、并行 4 个、观测总预算 1.8s；候选上限 8；并发检查上限 32（同 UDP） |
 | 角色 | 低 peer id：RPC 发起方 + 隧道握手 server；高 peer id：RPC 响应方 + 隧道握手 client |
 | 退避 | `[1000,1000,2000,4000,4000,8000,8000,16000] ms`；仅 `InvalidServiceKey` 黑名单 1h |
 
@@ -232,4 +232,20 @@
   - lab：`docs/lab/inband-direct/e2e.sh` 新增 `tcp-cone-cone`、`tcp-cone-sym`、`tcp-sym-sym` 三个场景（A/B 副本追加 `udp_method=false tcp_method=true`）；cone NAT 增加 TCP 入向 DNAT，sym NAT 的 TCP 出向改为 `40000-49999` 随机 SNAT + 仅 ESTABLISHED/RELATED；`lab.sh` 同步 NAT 规则。
   - 2026-12-28 Debian 13（netns + iptables）实测：`tcp-cone-cone`、`tcp-cone-sym` 均 `direct=yes`、`tunnel=tcp`、双向 ping 3/3 且杀掉中继 R 后仍通；`tcp-sym-sym` 保持中继 ping 3/3、无 admitted、每端 `tcp hole punch/direct` 日志 11–15 行（退避生效）；UDP 三个旧场景回归通过。全量 6 场景约 2 分钟。
   - 监听器分类超时改为内部 `timeout_at` 统一约束（空闲连接的 pending peek 也受 200ms deadline 限制，探测连接记录后 drain 不再被外层超时打断），记录探针时输出 debug 日志 `in-band TCP reflect probe recorded`。
+  - **实现审查优化（2026-12-29）**：
+    - 端口竞态：删除“先绑定再立即释放端口、观测后重新绑定”的 `select_local_port`，`prepare_tcp_check` 直接绑定并持有 listener 贯穿反射观测与 RPC 交换，消除端口被抢占的窗口。
+    - 并发与饥饿：dial 侧每候选独立 worker 并发拨号重试（7 个黑洞候选不再饿死可达候选）；accept 侧每个连接独立 admission 任务并受 `TCP_DIRECT_MAX_INFLIGHT_ADMISSIONS=4` 限流，单个卡住的握手不再阻塞后续 SYN；反射探测改为 `for_each_concurrent(TCP_REFLECT_PROBE_CONCURRENCY=4)` 并发，并与 RPC 定时轮询 `select!` 并行，探测结束补一次最终 poll。
+    - 反射点健康：新增 `TcpReflectState`（client/server 共享）——连续失败打开 `ReflectorProbeBreaker` 熔断，观测到非公网源地址记录 `NonPublicReflectCooldown`，冷却/熔断中的反射点在 `collect_tcp_observations` 直接跳过；`TcpReflectOutcome` 区分公网观测、非公网观测、无观测、失败。
+    - 固定发起方：`ExchangeDirectCandidates` 服务端校验调用方 peer id 必须小于本端，否则 `RemoteRejected`；client attempt 在准备候选后与 RPC 返回后检查取消与既有直连，避免被兄弟检查认领后继续发 RPC。
+    - 分类器延迟：`record_tcp_reflect_probe` 改为增量比较 `TLT1` 前缀，前缀一旦偏离立即交还协议升级器（不再等满 200ms）；新增 `mismatched_partial_magic_passes_through_without_waiting_for_timeout` 测试。
+    - 新增测试 `tcp_reflect_breaker_and_nonpublic_cooldown_skip_reflectors`、`unreachable_candidates_do_not_starve_reachable_one`，并在重复 RPC 测试中补充“更高 peer id 非发起方请求被拒”断言。
+    - **复审二次修正（2026-12-29）**：
+      - 观测超时倒挂丢账：原单反射点超时 2s > 阶段预算 1.8s，外层阶段超时直接 drop `FuturesUnordered` future，`observe_via_tcp_reflector` 的超时/失败分支不执行，熔断器永远收不到慢/挂死反射点的失败计数。改为单反射点 1.5s（< 1.8s，常量编译期断言保证余量），先触发内部超时记录 `record_failure`，外层预算仅兜底；探针 `write_all` 也补 300ms 超时。
+      - `select!` 轮询 handler 饿死探测流：原轮询 RPC（最长 1.5s）在 `select!` 分支 handler 内 `.await` 期间 `probe_rounds` 完全不被 poll，在途探测 connect/read 停顿。改为用 `tokio::spawn` + `AbortOnDropHandle` 驱动 3 轮探测，轮询循环只做 `select!(probe 完成, 定时器)` 后再发 RPC，返回/超时时自动 abort 探测任务。
+      - 拨号 worker 在握手槽满时永久退出：已 `connect()` 成功的 socket 原遇 `TCP_DIRECT_MAX_INFLIGHT_ADMISSIONS` 占满就 drop 并 `return`，该候选 worker 在本轮剩余时间不再重试。改为 `select!(cancel, acquire_owned())` 等待槽位释放，不丢已建连 socket；单候选握手超时由 4s 收紧到 2s（TCP `accept()` 未认证，避免单个垃圾 SYN 占住 admission claim 耗尽 5s 检查窗口）。
+      - responder 任务未纳入 `JoinSet` 导致 `stop()` 回收不到：原 `self.tasks` 从不 spawn（reaper 空转），RPC responder 用裸 `tokio::spawn`，`stop()` 后 responder 仍占端口/拨号最长 5s 且 `stop()` 不置 `stopping`。改为在 `self.tasks` 锁内（同时复查 `stopping`）spawn 并用返回的 `AbortHandle` 注册 `register_responder`，`begin_check` 提前到 spawn 前；`stop()` 自身置 `stopping = true`。
+      - TCP 反射点选择解耦 UDP 降级位：`inband_tcp_reflect_candidates` 不再过滤 `inband_reflector_degraded`（UDP 专属）与冗余的 `support_inband_direct`，只看 `inband_tcp_reflector` 位。
+      - 运行期策略关闭退出： `punch_as_initiator` 循环内检查 `allows_tcp()`，关闭 `tcp_method` 后退出重试而非无限退避。
+      - 新增回归测试：`hanging_tcp_reflector_records_breaker_failures_before_phase_budget`、`dialed_socket_waits_for_busy_admission_slot_instead_of_giving_up`、`server_stop_aborts_inflight_responders_and_releases_resources`。
+      - 验证：`talen-core` 全量单测 1171 通过 / 0 失败；CI clippy（`talen --all-targets --features ui` 与 `talen-core --all-targets`，`-D clippy::correctness -D clippy::suspicious`）与 `cargo check -p talen --no-default-features` 均通过；2026-12-29 Debian 13 远端 release 构建后 6 场景 netns e2e 全过（TCP cone-cone / cone-sym `direct=yes`、`tunnel=tcp`、杀中继后仍通，tcp-sym-sym 保持中继且日志有界）。
   - 三机真机复验：步骤见 `docs/lab/inband-direct/README.md` §2.3 TCP 直连复验（待有真实 NAT 环境时手工执行）。

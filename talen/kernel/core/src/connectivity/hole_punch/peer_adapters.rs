@@ -271,15 +271,13 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
             let Some(feature_flag) = route.feature_flag else {
                 continue;
             };
-            // Same eligibility rules as the UDP reflector, but gated on the
-            // dedicated `inband_tcp_reflector` capability bit: a node may
-            // advertise TCP observation only when it has a `tcp://` listener
-            // that runs the in-band TCP probe classifier.
-            if route.peer_id == my_peer_id
-                || !feature_flag.support_inband_direct
-                || !feature_flag.inband_tcp_reflector
-                || feature_flag.inband_reflector_degraded
-            {
+            // TCP observation is advertised by the dedicated
+            // `inband_tcp_reflector` bit (a `tcp://` listener running the probe
+            // classifier). Unlike UDP, we do NOT filter on
+            // `inband_reflector_degraded`: that flag is driven by UDP probe
+            // failure reports and is kept UDP-only by design, while unhealthy
+            // TCP reflectors are skipped via the caller-side breaker/cooldown.
+            if route.peer_id == my_peer_id || !feature_flag.inband_tcp_reflector {
                 continue;
             }
             if feature_flag.is_public_server {

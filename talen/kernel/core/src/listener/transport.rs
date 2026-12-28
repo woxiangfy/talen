@@ -22,9 +22,9 @@ use crate::{
         IpVersion, ListenerConnectionCounter, SocketContext, SocketListener,
         tcp::{TcpListenOptions, TcpSocketListener, VirtualTcpListener, VirtualTcpListenerFactory},
         udp::{
-            INBAND_TCP_PROBE_PACKET_LEN, InbandReflectRegistry, UdpSession, UdpSessionAcceptKind,
-            UdpSessionListenRequest, UdpSessionSocket, UdpSessionSocketListener,
-            VirtualUdpSocketFactory, is_inband_tcp_probe_magic, parse_inband_tcp_probe_packet,
+            INBAND_TCP_PROBE_MAGIC, INBAND_TCP_PROBE_PACKET_LEN, InbandReflectRegistry, UdpSession,
+            UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionSocket,
+            UdpSessionSocketListener, VirtualUdpSocketFactory, parse_inband_tcp_probe_packet,
         },
     },
     tunnel::{Tunnel, ring::RingTunnelRegistry},
@@ -142,66 +142,73 @@ const TCP_REFLECT_CLASSIFY_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// Retry interval while waiting for a partially delivered fixed-size probe.
 const TCP_REFLECT_PEEK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// Wait until `buf.len()` bytes are buffered in the socket, peeking without
-/// consuming. Returns `false` when the host cannot peek, the stream ends, or
-/// the bytes do not arrive before `deadline`.
-async fn peek_tcp_prefix<S>(
+/// Peek once into `buf` without consuming bytes, bounded by `deadline`.
+/// Returns the number of bytes currently buffered (`None` when the host
+/// cannot peek, the stream ended, or `deadline` elapsed first).
+async fn peek_tcp_prefix_once<S>(
     socket: &mut S,
     buf: &mut [u8],
     deadline: tokio::time::Instant,
-) -> std::io::Result<bool>
+) -> Option<usize>
 where
     S: crate::socket::tcp::VirtualTcpSocket,
 {
-    loop {
-        // `timeout_at` bounds a pending peek (idle connection): without it the
-        // task would wait for readability with no deadline at all.
-        let peeked = match tokio::time::timeout_at(
-            deadline,
-            std::future::poll_fn(|cx| socket.poll_peek(cx, buf)),
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(_) => return Ok(false),
-        };
-        if peeked == 0 {
-            return Ok(false);
-        }
-        if peeked >= buf.len() {
-            return Ok(true);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(false);
-        }
-        tokio::time::sleep(TCP_REFLECT_PEEK_RETRY).await;
+    // `timeout_at` bounds a pending peek (idle connection): without it the
+    // task would wait for readability with no deadline at all.
+    match tokio::time::timeout_at(
+        deadline,
+        std::future::poll_fn(|cx| socket.poll_peek(cx, buf)),
+    )
+    .await
+    {
+        Ok(Ok(peeked)) if peeked > 0 => Some(peeked),
+        _ => None,
     }
 }
 
 /// Classify one accepted TCP connection as an in-band TCP reflection probe.
 ///
 /// The first bytes are peeked (never consumed) so a normal tunnel connection
-/// is handed to the protocol upgrader untouched and with zero added latency
-/// once its first bytes arrive. Only a `TLT1` + 16-byte nonce header is
-/// recorded in `registry`, drained, and closed (FIN). Returns `true` when the
-/// connection was consumed as a probe.
-async fn record_tcp_reflect_probe<S>(
-    socket: &mut S,
-    registry: &InbandReflectRegistry,
-) -> bool
+/// is handed to the protocol upgrader untouched. A prefix that already differs
+/// from the `TLT1` magic rejects immediately instead of waiting for the whole
+/// classify budget. Only a full `TLT1` + 16-byte nonce header is recorded in
+/// `registry`, drained, and closed (FIN). Returns `true` when the connection
+/// was consumed as a probe.
+async fn record_tcp_reflect_probe<S>(socket: &mut S, registry: &InbandReflectRegistry) -> bool
 where
     S: crate::socket::tcp::VirtualTcpSocket,
 {
     let deadline = tokio::time::Instant::now() + TCP_REFLECT_CLASSIFY_TIMEOUT;
-    let mut magic = [0u8; 4];
-    match peek_tcp_prefix(socket, &mut magic, deadline).await {
-        Ok(true) if is_inband_tcp_probe_magic(&magic) => {}
-        _ => return false,
+    let magic_len = INBAND_TCP_PROBE_MAGIC.len();
+    let mut magic = [0u8; INBAND_TCP_PROBE_MAGIC.len()];
+    loop {
+        let Some(peeked) = peek_tcp_prefix_once(socket, &mut magic, deadline).await else {
+            return false;
+        };
+        let compare_len = peeked.min(magic_len);
+        if magic[..compare_len] != INBAND_TCP_PROBE_MAGIC[..compare_len] {
+            return false;
+        }
+        if peeked >= magic_len {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(TCP_REFLECT_PEEK_RETRY).await;
     }
     let mut packet = [0u8; INBAND_TCP_PROBE_PACKET_LEN];
-    match peek_tcp_prefix(socket, &mut packet, deadline).await {
-        Ok(true) => {}
-        _ => return false,
+    loop {
+        let Some(peeked) = peek_tcp_prefix_once(socket, &mut packet, deadline).await else {
+            return false;
+        };
+        if peeked >= INBAND_TCP_PROBE_PACKET_LEN {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(TCP_REFLECT_PEEK_RETRY).await;
     }
     let Some(nonce) = parse_inband_tcp_probe_packet(&packet) else {
         return false;
@@ -243,13 +250,16 @@ where
                 local_url,
                 upgrade_permit,
             } => {
-                if let Some(registry) = &self.tcp_reflect {
-                    if record_tcp_reflect_probe(&mut socket, registry).await {
-                        drop(upgrade_permit);
-                        return Ok(());
-                    }
+                if let Some(registry) = &self.tcp_reflect
+                    && record_tcp_reflect_probe(&mut socket, registry).await
+                {
+                    drop(upgrade_permit);
+                    return Ok(());
                 }
-                (self.protocol.upgrade_tcp(socket, local_url).await?, upgrade_permit)
+                (
+                    self.protocol.upgrade_tcp(socket, local_url).await?,
+                    upgrade_permit,
+                )
             }
             AcceptedTransport::Udp {
                 session,
@@ -1897,8 +1907,7 @@ mod tests {
         let nonce = [0x11u8; 16];
         assert!(registry.register(nonce, 7, 5_000));
         let payload = b"hello-tunnel-handshake";
-        let socket =
-            PeekableMockTcpSocket::new(payload, "203.0.113.5:40001".parse()?);
+        let socket = PeekableMockTcpSocket::new(payload, "203.0.113.5:40001".parse()?);
         let handler = ProtocolAcceptedTransportHandler::new(&tunnel_handler, protocol.clone())
             .with_tcp_reflect(Some(registry.clone()));
 
@@ -1921,6 +1930,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mismatched_partial_magic_passes_through_without_waiting_for_timeout()
+    -> anyhow::Result<()> {
+        let tunnel_handler = Arc::new(RecordingTunnelHandler {
+            calls: AtomicUsize::new(0),
+        });
+        let protocol = Arc::new(InspectingUpgrader::new());
+        let registry = Arc::new(InbandReflectRegistry::new());
+        let nonce = [0x44u8; 16];
+        assert!(registry.register(nonce, 7, 5_000));
+        // Shares the first magic byte (`T`) but diverges from `TLT1` on the
+        // second, so the classifier can reject it without waiting for more.
+        let payload = b"TX";
+        let socket = PeekableMockTcpSocket::new(payload, "203.0.113.5:40003".parse()?);
+        let handler = ProtocolAcceptedTransportHandler::new(&tunnel_handler, protocol.clone())
+            .with_tcp_reflect(Some(registry.clone()));
+
+        let started = std::time::Instant::now();
+        let result = handler
+            .handle_accepted_socket(AcceptedTransport::Tcp {
+                socket,
+                local_url: "tcp://0.0.0.0:11010".parse()?,
+                upgrade_permit: None,
+            })
+            .await;
+
+        assert_eq!(result.unwrap_err().to_string(), "inspected tcp stream");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "a mismatched prefix must not wait for the 200ms classify timeout"
+        );
+        assert_eq!(protocol.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            protocol.seen.lock().unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
+        assert_eq!(registry.lookup(&nonce, 7), None);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn partial_tcp_reflect_probe_header_times_out_into_protocol_upgrade() -> anyhow::Result<()>
     {
         let tunnel_handler = Arc::new(RecordingTunnelHandler {
@@ -1932,8 +1981,7 @@ mod tests {
         assert!(registry.register(nonce, 7, 5_000));
         let packet = crate::socket::udp::build_inband_tcp_probe_packet(&nonce);
         let partial = &packet[..8];
-        let socket =
-            PeekableMockTcpSocket::new(partial, "203.0.113.5:40002".parse()?);
+        let socket = PeekableMockTcpSocket::new(partial, "203.0.113.5:40002".parse()?);
         let handler = ProtocolAcceptedTransportHandler::new(&tunnel_handler, protocol.clone())
             .with_tcp_reflect(Some(registry.clone()));
 
@@ -1947,10 +1995,7 @@ mod tests {
 
         assert_eq!(result.unwrap_err().to_string(), "inspected tcp stream");
         assert_eq!(protocol.calls.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            protocol.seen.lock().unwrap().as_deref(),
-            Some(partial)
-        );
+        assert_eq!(protocol.seen.lock().unwrap().as_deref(), Some(partial));
         assert_eq!(registry.lookup(&nonce, 7), None);
         Ok(())
     }
@@ -1980,10 +2025,12 @@ mod tests {
             })
             .await;
 
-        assert_eq!(result.unwrap_err().to_string(), "server tunnel acceptor finished");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "server tunnel acceptor finished"
+        );
         assert_eq!(protocol.tcp_calls.load(Ordering::Relaxed), 1);
         assert_eq!(registry.lookup(&nonce, 7), None);
         Ok(())
     }
-
 }
