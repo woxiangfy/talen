@@ -29,6 +29,7 @@ use unicode_width::UnicodeWidthStr;
 use talen_native::service_manager::{Service, ServiceInstallOptions};
 use tokio::time::timeout;
 
+use talen_native::common::p2p_display::p2p_mode_label_opt;
 use talen_native::{
     common::{constants::EASYTIER_VERSION, stun::runtime_stun_info_collector},
     proto::{
@@ -1728,7 +1729,11 @@ impl<'a> CommandHandler<'a> {
             tx_bytes: String,
             #[tabled(rename = "tunnel")]
             tunnel_proto: String,
-            #[tabled(rename = "NAT")]
+            #[tabled(rename = "p2p")]
+            p2p: String,
+            /// Kept in JSON for compatibility; no longer shown in the table
+            /// because the NAT type has no role in the current direct path.
+            #[tabled(skip)]
             nat_type: String,
             #[tabled(skip)]
             id: String,
@@ -1738,6 +1743,7 @@ impl<'a> CommandHandler<'a> {
         impl From<PeerRoutePair> for PeerTableItem {
             fn from(p: PeerRoutePair) -> Self {
                 let route = p.route.clone().unwrap_or_default();
+                let p2p = p2p_mode_label_opt(route.feature_flag.as_ref());
                 let lat_ms = if route.cost == 1 {
                     p.get_latency_ms().unwrap_or(0.0)
                 } else {
@@ -1759,6 +1765,7 @@ impl<'a> CommandHandler<'a> {
                     rx_bytes: format_size(p.get_rx_bytes().unwrap_or(0), humansize::DECIMAL),
                     tx_bytes: format_size(p.get_tx_bytes().unwrap_or(0), humansize::DECIMAL),
                     tunnel_proto: p.get_conn_protos().unwrap_or_default().join(","),
+                    p2p,
                     nat_type: p.get_udp_nat_type(),
                     id: route.peer_id.to_string(),
                     version: if route.version.is_empty() {
@@ -1784,6 +1791,7 @@ impl<'a> CommandHandler<'a> {
                     rx_bytes: "-".to_string(),
                     tx_bytes: "-".to_string(),
                     tunnel_proto: "-".to_string(),
+                    p2p: p2p_mode_label_opt(p.feature_flag.as_ref()),
                     nat_type: if let Some(info) = p.stun_info {
                         info.udp_nat_type().as_str_name().to_string()
                     } else {
@@ -1863,7 +1871,7 @@ impl<'a> CommandHandler<'a> {
                 &items,
                 self.output_format,
                 &["tunnel", "version"],
-                &["version", "tunnel", "nat", "tx", "rx", "loss", "lat(ms)"],
+                &["version", "tunnel", "p2p", "tx", "rx", "loss", "lat(ms)"],
                 self.no_trunc,
             )
         })

@@ -114,7 +114,7 @@ fn peers_table(rows: &[projection::PeerRow]) -> (Vec<&'static str>, Vec<Vec<Stri
         header.push("instance");
     }
     header.extend([
-        "ipv4", "hostname", "cost", "lat(ms)", "loss", "rx", "tx", "tunnel", "nat", "version",
+        "ipv4", "hostname", "cost", "lat(ms)", "loss", "rx", "tx", "tunnel", "p2p", "version",
         "direct",
     ]);
     let body = rows
@@ -140,7 +140,7 @@ fn peers_table(rows: &[projection::PeerRow]) -> (Vec<&'static str>, Vec<Vec<Stri
                 metric(human_bytes(row.rx_bytes)),
                 metric(human_bytes(row.tx_bytes)),
                 metric(or_dash(Some(&row.tunnel))),
-                or_dash(Some(&row.nat)),
+                or_dash(Some(&row.p2p)),
                 or_dash(Some(&row.version)),
                 if row.direct { "yes" } else { "relay" }.to_owned(),
             ]);
@@ -462,11 +462,22 @@ mod tests {
             rx_bytes: 0,
             tx_bytes: 0,
             tunnel: String::new(),
+            p2p: String::new(),
             nat: String::new(),
             version: String::new(),
             direct: true,
             next_hop: cost.map(|_| peer_id),
         }
+    }
+
+    #[test]
+    fn peers_table_shows_the_p2p_mode_instead_of_the_legacy_nat_type() {
+        let mut row = peer_row("node-a", 7, Some(1));
+        row.p2p = "both(udp)".to_owned();
+        let (header, body) = peers_table(&[row]);
+        let p2p = header.iter().position(|cell| *cell == "p2p").unwrap();
+        assert_eq!(body[0][p2p], "both(udp)");
+        assert!(!header.contains(&"nat"));
     }
 
     #[test]

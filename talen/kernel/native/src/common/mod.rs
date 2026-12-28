@@ -15,6 +15,7 @@ pub mod netns;
 pub mod network;
 #[cfg(feature = "management")]
 pub mod os_info;
+pub mod p2p_display;
 pub mod stun;
 #[cfg(any(feature = "management", feature = "logging"))]
 pub mod tracing_rolling_appender;

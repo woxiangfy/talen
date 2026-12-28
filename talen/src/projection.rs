@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
+use talen_native::common::p2p_display::{p2p_mode_label, p2p_mode_label_opt};
 use talen_native::instance::factory::NativeInstanceManager;
 use talen_native::proto::core_peer::peer::Route;
 
@@ -217,6 +218,11 @@ pub(crate) struct PeerRow {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub tunnel: String,
+    /// Advertised `[p2p]` role (`off`, `direct(udp)`, `reflector`, `both(...)`,
+    /// `legacy` for peers without in-band direct). Reconstructed from the
+    /// peer's feature bits; says nothing about whether a direct tunnel exists
+    /// right now — that is `direct`.
+    pub p2p: String,
     pub nat: String,
     pub version: String,
     pub direct: bool,
@@ -255,6 +261,7 @@ pub(crate) async fn collect_peer_rows(manager: &NativeInstanceManager) -> Vec<Pe
             rx_bytes: 0,
             tx_bytes: 0,
             tunnel: String::new(),
+            p2p: p2p_mode_label(&node.feature_flags),
             nat: nat_type_name(node.stun_info.udp_nat_type).to_owned(),
             version: node.version,
             direct: true,
@@ -325,6 +332,7 @@ pub(crate) async fn collect_peer_rows(manager: &NativeInstanceManager) -> Vec<Pe
                         .and_then(|conn| conn.tunnel.as_ref())
                         .map(|tunnel| tunnel.tunnel_type.clone())
                         .unwrap_or_default(),
+                    p2p: p2p_mode_label_opt(route.and_then(|route| route.feature_flag.as_ref())),
                     nat: route
                         .and_then(|route| route.stun_info.as_ref())
                         .map(|stun| nat_type_name(stun.udp_nat_type).to_owned())
