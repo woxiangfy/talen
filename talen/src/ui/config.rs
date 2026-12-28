@@ -285,8 +285,10 @@ async fn restore_previous(
         .context("failed to restart with the previous configuration")
 }
 
-/// How long a restart may take before it is treated as failed.
-const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a restart may take before it is treated as failed. The restarted
+/// instance creates its virtual NIC again, so it shares the process startup
+/// budget: a slow wintun bring-up must not roll back a valid configuration.
+const RESTART_READY_TIMEOUT: Duration = crate::run::READY_TIMEOUT;
 
 async fn restart_instances(manager: &NativeInstanceManager, path: &Path) -> anyhow::Result<()> {
     // Restarting the single instance (delete every instance, start one) is

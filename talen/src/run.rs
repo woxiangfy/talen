@@ -18,7 +18,15 @@ use talen_native::{
 use crate::{Variant, activity::EventLog, cli::RunOptions, status::export_loop};
 
 /// How long all instances together get to become ready before startup fails.
-const READY_TIMEOUT: Duration = Duration::from_secs(15);
+///
+/// The virtual NIC is the slow component: on Windows, loading `wintun.dll`
+/// runs an embedded-signature check and adapter creation, which can take
+/// tens of seconds on a machine whose certificate check or driver install
+/// stalls (observed ~35 s). A 15 s budget turned such a slow-but-healthy start
+/// into a permanent failure: the node cancelled the instance while the
+/// adapter was still being created, so a service was restarted into the same
+/// loop. This timeout is a hang backstop, not an adapter-creation budget.
+pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How often the running process checks whether an instance stopped.
 const PATROL_INTERVAL: Duration = Duration::from_secs(1);

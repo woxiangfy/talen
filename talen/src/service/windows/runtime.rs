@@ -23,6 +23,12 @@ use super::service_name;
 
 /// How long the SCM should wait for startup before calling the service hung.
 const START_WAIT_HINT_SECS: u64 = 30;
+/// Interval between StartPending checkpoints while the node is still coming up.
+/// A single StartPending report only buys `START_WAIT_HINT_SECS` before the SCM
+/// treats the service as hung; bringing up the virtual NIC on a slow host can
+/// take longer than that (observed ~35 s for adapter creation), so startup
+/// keeps proving progress until `on_started` reports Running.
+const START_REPORT_INTERVAL_MS: u64 = 5_000;
 /// How long the SCM should wait for the shutdown path to finish.
 const STOP_WAIT_HINT_SECS: u64 = 30;
 /// Interval between StopPending checkpoints. The SCM kills a service that keeps
@@ -35,7 +41,8 @@ const STOP_FLAG_POLL_MS: u64 = 50;
 static SERVICE_RUN: OnceLock<(Variant, RunOptions)> = OnceLock::new();
 static STATUS_HANDLE: OnceLock<ServiceStatusHandle> = OnceLock::new();
 static SHUTDOWN_TX: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
-static STOP_REPORTER: Mutex<Option<StopProgressReporter>> = Mutex::new(None);
+static START_REPORTER: Mutex<Option<PendingProgressReporter>> = Mutex::new(None);
+static STOP_REPORTER: Mutex<Option<PendingProgressReporter>> = Mutex::new(None);
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -74,6 +81,9 @@ fn run_service() -> Result<()> {
     // Checkpoint 1: the control handler is live, startup begins. The node then
     // reports Running through `on_started`, only once it is actually serving.
     report_start_pending(&status_handle, 1)?;
+    // Keep proving progress while startup runs: the initial report's wait hint
+    // is shorter than a slow virtual-NIC bring-up.
+    start_start_reporter(&status_handle, 1);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     // Recover from a poisoned lock: the shutdown channel must always be set,
@@ -95,6 +105,10 @@ fn run_service() -> Result<()> {
         variant,
         options,
         move || {
+            // The StartPending checkpointer must be joined first: a late
+            // StartPending report after Running would move the SCM state
+            // backwards.
+            finish_start_reporter();
             if let Err(error) = running_handle.set_service_status(running_status()) {
                 log::warn!("failed to report the running state to the service manager: {error}");
             }
@@ -105,8 +119,10 @@ fn run_service() -> Result<()> {
         },
     ));
 
-    // Stop the checkpointer before the final state: reporting Stopped and then
-    // StopPending out of order makes the SCM treat the service as hung.
+    // Stop the checkpointers before the final state: reporting Stopped and then
+    // StartPending/StopPending out of order makes the SCM treat the service as
+    // hung.
+    finish_start_reporter();
     if let Some(mut reporter) = take_stop_reporter() {
         reporter.finish();
     }
@@ -138,6 +154,9 @@ fn handle_control(control: ServiceControl) -> ServiceControlHandlerResult {
                     "shutdown"
                 }
             );
+            // Startup is over once a stop is requested: the SCM must not see a
+            // StartPending checkpoint after the StopPending reports start.
+            finish_start_reporter();
             start_stop_reporter();
             // Take the sender: a second Stop must not re-trigger the shutdown.
             let mut sender = SHUTDOWN_TX
@@ -153,6 +172,32 @@ fn handle_control(control: ServiceControl) -> ServiceControlHandlerResult {
     }
 }
 
+fn start_start_reporter(status_handle: &ServiceStatusHandle, initial_checkpoint: u32) {
+    let mut slot = START_REPORTER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_none() {
+        *slot = Some(PendingProgressReporter::start(
+            *status_handle,
+            initial_checkpoint,
+            START_REPORT_INTERVAL_MS,
+            start_pending_status,
+        ));
+    }
+}
+
+/// Stops the StartPending checkpointer and waits for its thread (idempotent).
+/// Taking the slot before joining keeps concurrent callers from double-joining.
+fn finish_start_reporter() {
+    let reporter = START_REPORTER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(mut reporter) = reporter {
+        reporter.finish();
+    }
+}
+
 fn start_stop_reporter() {
     let Some(handle) = STATUS_HANDLE.get().copied() else {
         return;
@@ -161,11 +206,16 @@ fn start_stop_reporter() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if slot.is_none() {
-        *slot = Some(StopProgressReporter::start(handle));
+        *slot = Some(PendingProgressReporter::start(
+            handle,
+            0,
+            STOP_REPORT_INTERVAL_MS,
+            stop_pending_status,
+        ));
     }
 }
 
-fn take_stop_reporter() -> Option<StopProgressReporter> {
+fn take_stop_reporter() -> Option<PendingProgressReporter> {
     STOP_REPORTER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -174,15 +224,7 @@ fn take_stop_reporter() -> Option<StopProgressReporter> {
 
 fn report_start_pending(status_handle: &ServiceStatusHandle, checkpoint: u32) -> Result<()> {
     status_handle
-        .set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::StartPending,
-            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint,
-            wait_hint: std::time::Duration::from_secs(START_WAIT_HINT_SECS),
-            process_id: None,
-        })
+        .set_service_status(start_pending_status(checkpoint))
         .context("failed to report the start-pending state to the service manager")?;
     Ok(())
 }
@@ -221,6 +263,20 @@ fn stopped_status(exit_code: ServiceExitCode) -> ServiceStatus {
 
 /// `checkpoint` must be non-zero: zero means "no checkpoint", and the SCM reads
 /// a zero or decreasing value as a hung service.
+fn start_pending_status(checkpoint: u32) -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::StartPending,
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint,
+        wait_hint: std::time::Duration::from_secs(START_WAIT_HINT_SECS),
+        process_id: None,
+    }
+}
+
+/// `checkpoint` must be non-zero: zero means "no checkpoint", and the SCM reads
+/// a zero or decreasing value as a hung service.
 fn stop_pending_status(checkpoint: u32) -> ServiceStatus {
     ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
@@ -240,27 +296,35 @@ fn next_checkpoint(current: u32) -> u32 {
     current.wrapping_add(1).max(1)
 }
 
-/// Background StopPending reporter.
+/// Background pending-state reporter (StartPending during startup, StopPending
+/// during shutdown).
 ///
-/// The SCM waits one `wait_hint` after the stop control and then kills the
-/// process if no fresh checkpoint arrives; node cleanup would lose its last
-/// moments. A dedicated thread keeps the shutdown path itself linear.
-struct StopProgressReporter {
+/// A pending operation that outlives its wait hint without a fresh status makes
+/// the SCM treat the service as hung (and kill the process). A dedicated
+/// thread keeps the startup/shutdown path itself linear: each iteration reports
+/// the pending state with the next checkpoint, then waits out the interval in
+/// short slices so [`finish`](Self::finish) never blocks for long.
+struct PendingProgressReporter {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl StopProgressReporter {
-    fn start(status_handle: ServiceStatusHandle) -> Self {
+impl PendingProgressReporter {
+    fn start(
+        status_handle: ServiceStatusHandle,
+        initial_checkpoint: u32,
+        interval_ms: u64,
+        pending_status: fn(u32) -> ServiceStatus,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
-            let mut checkpoint = 0u32;
+            let mut checkpoint = initial_checkpoint;
             loop {
                 checkpoint = next_checkpoint(checkpoint);
-                let _ = status_handle.set_service_status(stop_pending_status(checkpoint));
+                let _ = status_handle.set_service_status(pending_status(checkpoint));
                 let mut waited = 0u64;
-                while waited < STOP_REPORT_INTERVAL_MS {
+                while waited < interval_ms {
                     if stop_flag.load(Ordering::Relaxed) {
                         return;
                     }
@@ -284,7 +348,7 @@ impl StopProgressReporter {
     }
 }
 
-impl Drop for StopProgressReporter {
+impl Drop for PendingProgressReporter {
     fn drop(&mut self) {
         self.finish();
     }
@@ -332,6 +396,34 @@ mod tests {
             ServiceControlHandlerResult::NoError
         ));
         assert!(rx.try_recv().is_ok(), "Shutdown must signal the node");
+    }
+
+    #[test]
+    fn start_pending_continues_from_the_reported_checkpoint() {
+        // The first report carries checkpoint 1; the progress reporter resumes
+        // the sequence so a slow startup keeps proving progress to the SCM.
+        let first = start_pending_status(1);
+        assert_eq!(first.current_state, ServiceState::StartPending);
+        assert_eq!(first.checkpoint, 1);
+        assert_eq!(
+            first.wait_hint,
+            std::time::Duration::from_secs(START_WAIT_HINT_SECS)
+        );
+        assert!(first.controls_accepted.contains(ServiceControlAccept::STOP));
+        assert!(
+            first
+                .controls_accepted
+                .contains(ServiceControlAccept::SHUTDOWN)
+        );
+
+        let next = start_pending_status(next_checkpoint(1));
+        assert_eq!(next.current_state, ServiceState::StartPending);
+        assert_eq!(next.checkpoint, 2);
+        // A fresh checkpoint must land well inside the wait hint.
+        assert!(
+            std::time::Duration::from_millis(START_REPORT_INTERVAL_MS) < next.wait_hint,
+            "the checkpoint interval must stay below the SCM wait hint"
+        );
     }
 
     #[test]
