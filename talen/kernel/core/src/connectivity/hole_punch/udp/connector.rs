@@ -631,18 +631,16 @@ where
         let my_peer_id = data.peer_source.local_peer_id();
         let policy = data.peer_source.p2p_policy();
         let candidates = data.peer_source.candidates().await;
-        // Deterministic direct-check initiator: only the lower peer id drives
-        // ExchangeDirectCandidates (and therefore the mux session handshake).
-        // The higher peer id only answers that RPC as the acceptor. Letting
-        // both sides run a client check per peer would race two independent
-        // check sockets to open the session and could leave each side waiting
-        // on the peer's abandoned socket (see `DirectCheckMode`).
+        // Deterministic direct-check initiator: the shared policy helper
+        // drives ExchangeDirectCandidates from the designated side only
+        // (lower peer id when both can initiate, or the active side when the
+        // remote is passive). Letting both sides run a client check per peer
+        // would race two independent check sockets to open the session.
         let peers_to_connect =
             collect_udp_punch_tasks(my_peer_id, my_nat_type, policy, candidates, |peer_id| {
                 data.blacklist.contains(peer_id)
             })
             .into_iter()
-            .filter(|task| my_peer_id < task.dst_peer_id)
             .collect::<Vec<_>>();
         for task in &peers_to_connect {
             tracing::debug!(

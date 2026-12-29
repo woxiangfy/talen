@@ -585,7 +585,10 @@ impl DirectCheckCoordinator {
         }
     }
 
-    pub(crate) fn finish_responder(&self, peer_id: PeerId, attempt_id: u32) {
+    /// Returns `true` when `attempt_id` is still the registered responder for
+    /// `peer_id`. Stale completions return `false` and must not record failure
+    /// cooldowns for a newer attempt.
+    pub(crate) fn finish_responder(&self, peer_id: PeerId, attempt_id: u32) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if inner
             .responders
@@ -593,6 +596,9 @@ impl DirectCheckCoordinator {
             .is_some_and(|(registered, _)| *registered == attempt_id)
         {
             inner.responders.remove(&peer_id);
+            true
+        } else {
+            false
         }
     }
 

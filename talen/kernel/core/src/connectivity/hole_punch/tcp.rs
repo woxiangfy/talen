@@ -34,7 +34,8 @@ use crate::{
         direct::DirectConnectorHost,
         hole_punch::{
             HolePunchRpcRegistry, HolePunchTunnelSink,
-            policy::{BackOff, should_try_tcp_direct},
+            policy::{BackOff, should_initiate_tcp_direct},
+            responder_guard::ResponderGuard,
             udp::{
                 DirectCandidate, DirectCandidateKind, DirectCheckCoordinator, HolePunchRateLimiter,
                 NONPUBLIC_REFLECT_COOLDOWN, NonPublicReflectCooldown, PeerCheckGuard,
@@ -794,7 +795,7 @@ where
     H: TcpHolePunchHost,
     P: TcpHolePunchPeerSource,
 {
-    if !peer_source.p2p_policy().allows_tcp() {
+    if !peer_source.p2p_policy().accepts_tcp() {
         tracing::debug!(
             "tcp direct: punching is not enabled by the effective p2p policy; skipping check"
         );
@@ -1283,6 +1284,7 @@ where
     permits: Arc<Semaphore>,
     reflect_state: Arc<TcpReflectState>,
     rate_limiter: Mutex<HolePunchRateLimiter>,
+    responder_guard: Arc<ResponderGuard>,
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
@@ -1312,6 +1314,7 @@ where
             permits,
             reflect_state,
             rate_limiter: Mutex::new(HolePunchRateLimiter::new()),
+            responder_guard: Arc::new(ResponderGuard::new(std::time::Instant::now())),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
@@ -1374,15 +1377,17 @@ where
                 "tcp hole punch shutting down".into(),
             ));
         }
-        if !self.peer_source.p2p_policy().allows_tcp() {
+        let policy = self.peer_source.p2p_policy();
+        if !policy.accepts_tcp() {
             return Err(UdpHolePunchSignalError::RemoteRejected(
                 "tcp direct disabled".into(),
             ));
         }
-        // Fixed initiator: only the lower peer id drives `ExchangeDirectCandidates`,
-        // the higher peer id only answers; reject a caller that is not the
-        // designated initiator so both sides can never launch checks at once.
-        if owner >= self.peer_source.local_peer_id() {
+        // Designated initiator: an active node still applies the lower-peer-id
+        // rule so both sides cannot launch checks at once. A passive node
+        // never initiates and accepts the exchange from any active caller,
+        // regardless of peer id ordering.
+        if policy.initiates_tcp() && owner >= self.peer_source.local_peer_id() {
             tracing::debug!(
                 peer_id = owner,
                 local_peer_id = self.peer_source.local_peer_id(),
@@ -1414,6 +1419,20 @@ where
             return Err(UdpHolePunchSignalError::RemoteRejected(
                 "no usable direct candidates".into(),
             ));
+        }
+        let responder_guard = self.responder_guard.clone();
+        let guard_enabled = !policy.initiates_tcp();
+        if guard_enabled {
+            if let Err(reject) = responder_guard.try_accept(owner, std::time::Instant::now()) {
+                tracing::debug!(
+                    peer_id = owner,
+                    reason = reject.reason(),
+                    "tcp direct: responder request rejected before candidate preparation"
+                );
+                return Err(UdpHolePunchSignalError::RemoteRejected(
+                    reject.reason().into(),
+                ));
+            }
         }
         // This request supersedes any responder check still running for the
         // initiator (it is retrying with a new attempt). Stop the old check
@@ -1474,6 +1493,7 @@ where
         );
         let check_guard = self.coordinator.begin_check(owner);
         let task_coordinator = coordinator.clone();
+        let peer_source_for_guard = self.peer_source.clone();
         // Spawn inside `self.tasks` (reaped in the background) so `stop()`
         // actually aborts and joins live responder checks, releasing their
         // candidate listeners, handshake tasks and concurrency permits. Check
@@ -1497,7 +1517,17 @@ where
                         cancel,
                     )
                     .await;
-                    task_coordinator.finish_responder(owner, attempt_key);
+                    let still_current = task_coordinator.finish_responder(owner, attempt_key);
+                    if guard_enabled && still_current {
+                        match &result {
+                            Ok(true) => responder_guard.note_success(owner),
+                            Ok(false) | Err(_) => {
+                                if !peer_source_for_guard.has_direct_peer_connection(owner) {
+                                    responder_guard.note_failure(owner, std::time::Instant::now());
+                                }
+                            }
+                        }
+                    }
                     match result {
                         Ok(true) => {
                             tracing::debug!(
@@ -1592,7 +1622,7 @@ where
         let mut log_state = PunchFailureLog::default();
         loop {
             backoff.sleep_for_next_backoff().await;
-            if !self.peer_source.p2p_policy().allows_tcp() {
+            if !self.peer_source.p2p_policy().initiates_tcp() {
                 tracing::debug!(
                     dst_peer_id,
                     "tcp hole punch disabled by effective p2p policy; stopping initiator"
@@ -1675,7 +1705,7 @@ where
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {
         self.blacklist.cleanup();
         let policy = self.peer_source.p2p_policy();
-        if !policy.allows_tcp() {
+        if !policy.initiates_tcp() {
             return Vec::new();
         }
         let local_peer_id = self.peer_source.local_peer_id();
@@ -1684,7 +1714,12 @@ where
             // TCP direct needs both sides to opt in via the `tcp_direct` bit;
             // `preconnect = false` (default) only selects peers with recent
             // outbound traffic.
-            if !should_try_tcp_direct(candidate.feature_flag.as_ref(), false) {
+            if !should_initiate_tcp_direct(
+                local_peer_id,
+                candidate.peer_id,
+                policy.initiates_tcp(),
+                candidate.feature_flag.as_ref(),
+            ) {
                 continue;
             }
             if !policy.preconnect && !candidate.has_recent_traffic {
@@ -1693,16 +1728,6 @@ where
             let peer_id = candidate.peer_id;
             if peer_id == local_peer_id {
                 tracing::trace!(peer_id, "tcp hole punch task collect skip self");
-                continue;
-            }
-            // Fixed initiator: only the lower peer id drives the exchange, the
-            // higher peer id only answers `ExchangeDirectCandidates`.
-            if local_peer_id > peer_id {
-                tracing::trace!(
-                    peer_id,
-                    local_peer_id,
-                    "tcp hole punch task collect skip (higher peer id answers only)"
-                );
                 continue;
             }
             if self.blacklist.contains(peer_id) {
@@ -1825,14 +1850,19 @@ where
     }
 
     pub fn run(&self) {
-        if !self.peer_source.p2p_policy().allows_tcp() {
+        let policy = self.peer_source.p2p_policy();
+        if !policy.accepts_tcp() {
             tracing::debug!("tcp hole punch disabled by effective p2p policy");
             return;
         }
         self.server.start();
         self.peer_source
             .register_rpc_service(TcpHolePunchRpcServer::new_arc(self.server.clone()));
-        self.client.start();
+        if policy.initiates_tcp() {
+            self.client.start();
+        } else {
+            tracing::debug!("tcp hole punch passive mode: inbound server only");
+        }
     }
 
     pub async fn stop(&self) {
@@ -2926,6 +2956,46 @@ mod tests {
         // a sibling candidate check can still win.
         let sibling = coordinator.begin_check(2);
         assert!(sibling.try_claim_admission());
+    }
+
+    #[tokio::test]
+    async fn passive_server_accepts_higher_peer_id_as_designated_initiator() {
+        let net = MockTcpNet::new();
+        let ip_b = Ipv4Addr::new(10, 0, 0, 2);
+        let host_b = Arc::new(MockHost::new(net.clone(), ip_b));
+        let mut source = MockPeerSource::new(2);
+        source.policy = P2pPolicy {
+            mode: P2pMode::Off,
+            passive: true,
+            udp_method: false,
+            tcp_method: true,
+            ..Default::default()
+        };
+        let peer_b = Arc::new(source);
+        let sink_b = Arc::new(RecordingSink::default());
+        let server = TcpHolePunchServer::new(
+            host_b,
+            peer_b,
+            SocketContext::default(),
+            sink_dyn(&sink_b),
+            Arc::new(DirectCheckCoordinator::new()),
+            Arc::new(Semaphore::new(TCP_DIRECT_MAX_CONCURRENT)),
+            Arc::new(TcpReflectState::default()),
+        );
+        server.start();
+
+        type BServer = TcpHolePunchServer<MockHost, MockPeerSource>;
+        let unreachable = vec![host_candidate("10.0.0.99:33111".parse().unwrap())];
+        // Local peer id is 2 (passive), caller 9 is the active higher-id peer:
+        // the passive server must accept it as the designated initiator.
+        let result =
+            BServer::exchange_direct_candidates(server.as_ref(), 9, exchange_request(&unreachable))
+                .await;
+        assert!(
+            result.is_ok(),
+            "passive server should accept higher-id active initiator: {result:?}"
+        );
+        server.stop().await;
     }
 
     #[tokio::test]

@@ -287,7 +287,8 @@ message PeerFeatureFlag {
   // contexts never set it.
   bool support_inband_direct = 14;
 
-  // Peer explicitly opted into UDP hole punching (flags.inband_direct).
+  // Peer accepts UDP direct hole punching ([p2p] mode direct/both or
+  // passive = true, with udp_method = true).
   bool inband_direct = 15;
 
   // Peer explicitly provides the in-band UDP reflect service to same-network
@@ -295,9 +296,9 @@ message PeerFeatureFlag {
   // never set it.
   bool inband_reflector = 16;
 
-  // Peer explicitly opts into TCP hole punching as a direct connection method
-  // ([p2p] mode direct/both with tcp_method = true). Foreign contexts never
-  // set it.
+  // Peer accepts TCP direct hole punching as a direct connection method
+  // ([p2p] mode direct/both or passive = true, with tcp_method = true).
+  // Foreign contexts never set it.
   bool tcp_direct = 17;
 
   // Reflector has detected sustained UDP probe failures and temporarily
@@ -310,6 +311,12 @@ message PeerFeatureFlag {
   // candidates are observed through `ReflectProbeRequest.observe_tcp`.
   // Foreign contexts never set it.
   bool inband_tcp_reflector = 19;
+
+  // Peer accepts inbound direct punch requests but never initiates direct
+  // attempts itself (`[p2p] passive = true`). Default false means the peer may
+  // initiate (old peers that never set this bit keep the legacy initiator
+  // behavior).
+  bool direct_passive = 20;
 
   // 8 (is_credential_peer) / 12 (secure_mode) removed with the secure_mode
   // credential ecosystem; numbers kept reserved, never reused.

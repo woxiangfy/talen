@@ -299,12 +299,15 @@ core_clap:
   p2p_mode:
     en: "P2P role: off (default, no direct connection and no reflection), direct (initiate/accept direct connections), reflector (provide in-band address observation), both"
     zh-CN: "P2P 角色：off（默认，不直连也不提供反射服务）、direct（主动/被动建立直连）、reflector（提供带内地址观测）、both（两者兼有）"
+  p2p_passive:
+    en: "accept inbound hole punching without initiating any direct attempts (use with p2p-mode off/reflector; methods select accepted protocols)"
+    zh-CN: "仅被动接受入站打洞、不主动发起直连（与 p2p-mode off/reflector 搭配；接受协议由 p2p-udp-method/p2p-tcp-method 选择）"
   p2p_udp_method:
-    en: "allow in-band UDP direct connections (default true when p2p-mode contains direct; only valid for mode direct/both)"
-    zh-CN: "是否允许带内 UDP 直连（mode 为 direct/both 时默认 true；仅 mode 含 direct 时可写）"
+    en: "allow in-band UDP direct connections (default true when p2p-mode contains direct or passive is true; only valid for mode direct/both or passive)"
+    zh-CN: "是否允许带内 UDP 直连（mode 为 direct/both 或 passive = true 时默认 true；仅 mode 含 direct 或 passive 时可写）"
   p2p_tcp_method:
-    en: "allow TCP hole punching (default false; requires the tcp-hole-punch build feature and reflector TCP observation; only valid for mode direct/both)"
-    zh-CN: "是否允许 TCP 打洞（默认 false；需构建启用 tcp-hole-punch 且具备反射点 TCP 观测；仅 mode 含 direct 时可写）"
+    en: "allow TCP hole punching (default false; requires the tcp-hole-punch build feature and reflector TCP observation; only valid for mode direct/both or passive)"
+    zh-CN: "是否允许 TCP 打洞（默认 false；需构建启用 tcp-hole-punch 且具备反射点 TCP 观测；仅 mode 含 direct 或 passive 时可写）"
   p2p_preconnect:
     en: "if true, proactively punch for all eligible peers in the background; default false only punches for peers this node recently sent business data to"
     zh-CN: "为 true 时后台预先为所有可用对端打洞；默认 false 只在本机向某对端发过业务数据后才为该对端打洞"

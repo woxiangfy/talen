@@ -1591,7 +1591,7 @@ impl PeerManagerCore {
     }
 
     pub fn tcp_hole_punching_disabled(&self) -> bool {
-        !self.p2p_policy().allows_tcp()
+        !self.p2p_policy().initiates_tcp()
     }
 
     pub fn get_peer_map(&self) -> Arc<PeerMap> {
@@ -2485,7 +2485,9 @@ impl RecentTrafficTracker {
             return;
         }
 
-        if !policy.allows_direct() || policy.preconnect || has_directly_connected_conn(dst_peer_id)
+        if !policy.initiates_direct()
+            || policy.preconnect
+            || has_directly_connected_conn(dst_peer_id)
         {
             return;
         }
@@ -5245,6 +5247,7 @@ mod tests {
     fn demand_policy() -> P2pPolicy {
         P2pPolicy {
             mode: crate::config::P2pMode::Direct,
+            passive: false,
             udp_method: true,
             tcp_method: false,
             udp_reflector: false,

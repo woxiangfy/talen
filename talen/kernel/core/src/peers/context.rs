@@ -140,18 +140,19 @@ impl PeerRuntimeSnapshot {
             quic_input: !flags.disable_quic_input,
             no_relay_quic: flags.disable_relay_quic,
             need_p2p: false,
-            disable_p2p: !p2p.allows_direct(),
+            disable_p2p: !p2p.accepts_direct(),
             avoid_relay_data: flags.disable_relay_data,
             require_e2e: e2e.require,
             support_inband_direct: true,
-            inband_direct: p2p.allows_udp(),
+            inband_direct: p2p.accepts_udp(),
             inband_reflector: p2p.serves_udp_reflector(),
-            tcp_direct: p2p.allows_tcp(),
+            tcp_direct: p2p.accepts_tcp(),
             inband_tcp_reflector: p2p.serves_tcp_reflector(),
+            direct_passive: p2p.passive,
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
-            p2p_enabled: p2p.allows_direct(),
+            p2p_enabled: p2p.accepts_direct(),
             relay_peer_rpc: flags.relay_all_peer_rpc,
             relay_data: !flags.disable_relay_data,
             latency_first: flags.latency_first,

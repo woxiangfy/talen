@@ -9,18 +9,14 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use dashmap::{DashMap, mapref::entry::Entry};
-use smoltcp::wire::{IPV4_HEADER_LEN, UDP_HEADER_LEN, IpProtocol, Ipv4Packet, UdpPacket};
+use smoltcp::wire::{IPV4_HEADER_LEN, IpProtocol, Ipv4Packet, UDP_HEADER_LEN, UdpPacket};
 
 use crate::{
     config::PeerId,
     packet::{PacketType, ZCPacket, ZCPacketType},
 };
 
-use super::{
-    cidr_table::ProxyCidrTable,
-    ip_reassembler::IpReassembler,
-    traits::UdpProxyRuntime,
-};
+use super::{cidr_table::ProxyCidrTable, ip_reassembler::IpReassembler, traits::UdpProxyRuntime};
 
 #[derive(Debug, Hash, Eq, PartialEq, Clone, Copy)]
 pub struct UdpNatKey {
@@ -128,10 +124,7 @@ pub enum UdpProxyPayload {
     /// packet, starting at `offset` bytes after `ZCPacket::payload()` (i.e.
     /// the start of the IPv4 header) with byte length `len`. The service side
     /// consumes the packet and extracts the payload zero-copy.
-    InPacket {
-        offset: usize,
-        len: usize,
-    },
+    InPacket { offset: usize, len: usize },
     /// Reassembled IP fragments: the local reassembly buffer must be owned.
     Owned(Bytes),
 }
@@ -242,22 +235,21 @@ impl UdpProxyEngine {
         }
 
         let reassembled_buf;
-        let (udp_packet, is_reassembled) =
-            if IpReassembler::is_packet_fragmented(&ipv4) {
-                let Some(buf) = self.ip_reassembler.add_fragment(&ipv4) else {
-                    return UdpProxyAction::Drop;
-                };
-                reassembled_buf = buf;
-                let Ok(udp_packet) = UdpPacket::new_checked(reassembled_buf.as_slice()) else {
-                    return UdpProxyAction::Pass;
-                };
-                (udp_packet, true)
-            } else {
-                let Ok(udp_packet) = UdpPacket::new_checked(ipv4.payload()) else {
-                    return UdpProxyAction::Pass;
-                };
-                (udp_packet, false)
+        let (udp_packet, is_reassembled) = if IpReassembler::is_packet_fragmented(&ipv4) {
+            let Some(buf) = self.ip_reassembler.add_fragment(&ipv4) else {
+                return UdpProxyAction::Drop;
             };
+            reassembled_buf = buf;
+            let Ok(udp_packet) = UdpPacket::new_checked(reassembled_buf.as_slice()) else {
+                return UdpProxyAction::Pass;
+            };
+            (udp_packet, true)
+        } else {
+            let Ok(udp_packet) = UdpPacket::new_checked(ipv4.payload()) else {
+                return UdpProxyAction::Pass;
+            };
+            (udp_packet, false)
+        };
 
         let dst_socket = if runtime.is_ip_local_virtual_ip(&IpAddr::V4(real_dst_ip)) {
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), udp_packet.dst_port())
@@ -358,9 +350,7 @@ impl UdpProxyEngine {
         }
         src_v4.set_ip(reply_src_ip);
 
-        let payload_mtu = ipv4_mtu
-            .saturating_sub(IPV4_HEADER_LEN)
-            .max(8);
+        let payload_mtu = ipv4_mtu.saturating_sub(IPV4_HEADER_LEN).max(8);
         let payload_mtu = payload_mtu - (payload_mtu % 8);
         let ip_id = self.next_ip_id.fetch_add(1, Ordering::Relaxed);
         compose_udp_ipv4_response(&entry, &src_v4, &nat_src_v4, payload, payload_mtu, ip_id)
@@ -466,11 +456,7 @@ fn udp_checksum(
     // A computed checksum of zero must be transmitted as 0xFFFF (zero means
     // "no checksum" on the wire), same as smoltcp's `fill_checksum`.
     let checksum = !(sum as u16);
-    if checksum == 0 {
-        0xffff
-    } else {
-        checksum
-    }
+    if checksum == 0 { 0xffff } else { checksum }
 }
 
 fn compose_udp_ipv4_response(
@@ -541,11 +527,11 @@ fn compose_udp_ipv4_response(
         {
             // The UDP stream is the 8-byte header followed by the payload;
             // fragments slice into it at byte offset `off`.
-            let udp_region =
-                &mut inner[payload_off + IPV4_HEADER_LEN..payload_off + ip_total_len];
+            let udp_region = &mut inner[payload_off + IPV4_HEADER_LEN..payload_off + ip_total_len];
             if off == 0 {
                 udp_region[..UDP_HEADER_LEN].copy_from_slice(&udp_header);
-                udp_region[UDP_HEADER_LEN..frag_len].copy_from_slice(&payload[..frag_len - UDP_HEADER_LEN]);
+                udp_region[UDP_HEADER_LEN..frag_len]
+                    .copy_from_slice(&payload[..frag_len - UDP_HEADER_LEN]);
             } else {
                 let start = off - UDP_HEADER_LEN;
                 udp_region[..frag_len].copy_from_slice(&payload[start..start + frag_len]);
@@ -553,11 +539,7 @@ fn compose_udp_ipv4_response(
         }
 
         let mut packet = ZCPacket::new_from_buf(inner, ZCPacketType::NIC);
-        packet.fill_peer_manager_hdr(
-            entry.my_peer_id,
-            entry.src_peer_id,
-            PacketType::Data as u8,
-        );
+        packet.fill_peer_manager_hdr(entry.my_peer_id, entry.src_peer_id, PacketType::Data as u8);
         packet
             .mut_peer_manager_header()
             .expect("peer manager header")
@@ -566,7 +548,9 @@ fn compose_udp_ipv4_response(
     };
 
     if total_pieces == 1 {
-        Ok(UdpProxyResponsePackets::Single(compose_fragment(0, udp_len)?))
+        Ok(UdpProxyResponsePackets::Single(compose_fragment(
+            0, udp_len,
+        )?))
     } else {
         let mut packets = Vec::with_capacity(total_pieces);
         let mut off = 0;
@@ -683,7 +667,10 @@ mod tests {
         let UdpProxyPayload::InPacket { offset, len } = payload else {
             panic!("expected in-packet payload");
         };
-        assert_eq!(offset, smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN);
+        assert_eq!(
+            offset,
+            smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN
+        );
         assert_eq!(len, 7);
 
         let packets = engine
@@ -722,10 +709,7 @@ mod tests {
                 udp.set_dst_port(53);
                 udp.set_len(udp_len as u16);
                 udp.payload_mut().copy_from_slice(&payload);
-                udp.fill_checksum(
-                    &IpAddress::Ipv4(src.into()),
-                    &IpAddress::Ipv4(dst.into()),
-                );
+                udp.fill_checksum(&IpAddress::Ipv4(src.into()), &IpAddress::Ipv4(dst.into()));
             }
             let theirs = u16::from_be_bytes([buf[6], buf[7]]);
             assert_eq!(ours, theirs, "checksum mismatch for payload len {len}");
@@ -803,14 +787,11 @@ mod tests {
         for &payload_len in &[1232usize, 1248, 1249, 2000, 4000] {
             let payload: Vec<u8> = (0..payload_len).map(|i| (i * 13 + 7) as u8).collect();
 
-            let new = compose_udp_ipv4_response(
-                &entry, &src_v4, &nat_src_v4, &payload, 1256, 42,
-            )
-            .unwrap();
-            let legacy = compose_udp_ipv4_response_legacy(
-                &entry, &src_v4, &nat_src_v4, &payload, 1256, 42,
-            )
-            .unwrap();
+            let new = compose_udp_ipv4_response(&entry, &src_v4, &nat_src_v4, &payload, 1256, 42)
+                .unwrap();
+            let legacy =
+                compose_udp_ipv4_response_legacy(&entry, &src_v4, &nat_src_v4, &payload, 1256, 42)
+                    .unwrap();
 
             let new: Vec<Vec<u8>> = new.into_iter().map(|p| p.inner().to_vec()).collect();
             let legacy: Vec<Vec<u8>> = legacy.into_iter().map(|p| p.inner().to_vec()).collect();
@@ -832,15 +813,8 @@ mod tests {
         );
         let src_v4 = SocketAddrV4::new("10.0.0.5".parse().unwrap(), 12345);
         let nat_src_v4 = SocketAddrV4::new("10.144.144.206".parse().unwrap(), 53864);
-        let packets = compose_udp_ipv4_response(
-            &entry,
-            &src_v4,
-            &nat_src_v4,
-            &[0u8; 1232],
-            1256,
-            1,
-        )
-        .unwrap();
+        let packets =
+            compose_udp_ipv4_response(&entry, &src_v4, &nat_src_v4, &[0u8; 1232], 1256, 1).unwrap();
         assert!(matches!(packets, UdpProxyResponsePackets::Single(_)));
         assert_eq!(packets.into_iter().count(), 1);
     }

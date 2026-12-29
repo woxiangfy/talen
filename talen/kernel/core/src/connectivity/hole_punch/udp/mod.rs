@@ -21,12 +21,12 @@ pub(crate) use client::{
 };
 pub(crate) use common::{BLACKLIST_TIMEOUT_SEC, UdpNatType};
 pub(crate) use connector::{PunchFailureLog, UdpHolePunchConnector, UdpSymPunchLock};
+#[cfg(test)]
+pub(crate) use direct::DIRECT_MAX_CANDIDATES;
 pub(crate) use direct::{
     DirectCheckCoordinator, PeerCheckGuard, candidate_priority, filter_virtual_host_candidates,
     sanitize_direct_candidates,
 };
-#[cfg(test)]
-pub(crate) use direct::DIRECT_MAX_CANDIDATES;
 pub(crate) use punch_listener::{
     MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS, ReusableUdpPunchListener, can_reuse_port_mapping_listener,
     can_reuse_public_listener, select_reusable_port_mapping_listener_idx,
@@ -45,14 +45,14 @@ pub(crate) use rpc::{
 pub(crate) use runtime::{
     DirectCandidate, DirectCandidateKind, DirectCheckSetup, DirectCheckSocket,
     ExchangeDirectCandidates, ExchangeDirectCandidatesResult, LearnedReflectEndpointIpv4s,
-    ProtocolUdpHolePunchTransportSink, ReflectProbe,
-    ReflectProbeFailureReport, ReflectProbeResult, ReflectorPublicIpFetcher, SelectPunchListener,
-    SelectPunchListenerResponse, SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse,
-    SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
-    SendPunchPacketHardSymResponse, UdpHolePunchInbound, UdpHolePunchPeerSource,
-    UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchSignaling, UdpHolePunchTransportSink,
-    UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr,
-    should_blacklist_signal_error, usable_reflect_endpoint_ipv4,
+    ProtocolUdpHolePunchTransportSink, ReflectProbe, ReflectProbeFailureReport, ReflectProbeResult,
+    ReflectorPublicIpFetcher, SelectPunchListener, SelectPunchListenerResponse,
+    SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse, SendPunchPacketCone,
+    SendPunchPacketEasySym, SendPunchPacketHardSym, SendPunchPacketHardSymResponse,
+    UdpHolePunchInbound, UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignalError,
+    UdpHolePunchSignaling, UdpHolePunchTransportSink, UdpPunchAcceptor, UdpPunchListener,
+    UdpPunchSocket, UdpResolvedPublicAddr, should_blacklist_signal_error,
+    usable_reflect_endpoint_ipv4,
 };
 pub(crate) use server::UdpHolePunchServer;
 pub(crate) use socket_array::UdpSocketArray;

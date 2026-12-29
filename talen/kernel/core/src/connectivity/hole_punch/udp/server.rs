@@ -26,6 +26,8 @@ use crate::{
     },
 };
 
+use crate::connectivity::hole_punch::responder_guard::ResponderGuard;
+
 use super::{
     ExchangeDirectCandidates, ExchangeDirectCandidatesResult, MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
     ReflectProbe, ReflectProbeFailureReport, ReflectProbeResult, ReusableUdpPunchListener,
@@ -76,6 +78,7 @@ where
     shuffled_port_vec: Arc<Vec<u16>>,
     admission: RwLock<()>,
     stopping: AtomicBool,
+    responder_guard: Arc<ResponderGuard>,
 }
 
 impl<R, T> UdpHolePunchServer<R, T>
@@ -111,6 +114,7 @@ where
             shuffled_port_vec: Arc::new(shuffled_port_vec),
             admission: RwLock::new(()),
             stopping: AtomicBool::new(true),
+            responder_guard: Arc::new(ResponderGuard::new(std::time::Instant::now())),
         }
     }
 
@@ -171,6 +175,16 @@ where
         } else {
             Err(UdpHolePunchSignalError::RemoteRejected(
                 "in-band direct disabled".into(),
+            ))
+        }
+    }
+
+    fn require_inband_direct_initiator(&self) -> Result<(), UdpHolePunchSignalError> {
+        if self.common.runtime.initiates_inband_direct() {
+            Ok(())
+        } else {
+            Err(UdpHolePunchSignalError::RemoteRejected(
+                "legacy punch disabled for passive node".into(),
             ))
         }
     }
@@ -301,7 +315,7 @@ where
         request: SelectPunchListener,
     ) -> Result<SelectPunchListenerResponse, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
-        self.require_inband_direct()?;
+        self.require_inband_direct_initiator()?;
         let selected = self
             .common
             .select_listener(request.force_new, request.prefer_port_mapping)
@@ -328,7 +342,7 @@ where
         request: SendPunchPacketCone,
     ) -> Result<(), UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
-        self.require_inband_direct()?;
+        self.require_inband_direct_initiator()?;
         let (listener, observer) = self
             .common
             .observe_hole_punch(&request.listener_mapped_addr, request.transaction_id)
@@ -344,7 +358,7 @@ where
         request: SendPunchPacketHardSym,
     ) -> Result<SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
-        self.require_inband_direct()?;
+        self.require_inband_direct_initiator()?;
         let _locked = self
             .sym_punch_lock
             .try_lock()
@@ -359,7 +373,7 @@ where
         request: SendPunchPacketEasySym,
     ) -> Result<(), UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
-        self.require_inband_direct()?;
+        self.require_inband_direct_initiator()?;
         let _locked = self
             .sym_punch_lock
             .try_lock()
@@ -374,7 +388,7 @@ where
         request: SendPunchPacketBothEasySym,
     ) -> Result<SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
-        self.require_inband_direct()?;
+        self.require_inband_direct_initiator()?;
         let _locked = self
             .sym_punch_lock
             .try_lock()
@@ -407,8 +421,7 @@ where
             self.common
                 .runtime
                 .record_reflect_endpoint_ipv4s(&request.reflector_endpoint_ipv4s);
-            let (udp_listeners, interface_ipv4s) =
-                self.common.runtime.local_reflect_addrs().await;
+            let (udp_listeners, interface_ipv4s) = self.common.runtime.local_reflect_addrs().await;
             let tcp_listeners = self.common.runtime.local_reflect_tcp_listeners().await;
             let observed = registry.lookup(&request.nonce, owner);
             return Ok(ReflectProbeResult {
@@ -529,6 +542,17 @@ where
     ) -> Result<ExchangeDirectCandidatesResult, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
         self.require_inband_direct()?;
+        if self.common.runtime.initiates_inband_direct()
+            && self
+                .common
+                .runtime
+                .local_peer_id()
+                .is_some_and(|local_peer_id| owner >= local_peer_id)
+        {
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "peer is not the designated udp initiator".into(),
+            ));
+        }
         let runtime = self.common.runtime.clone();
         if runtime.has_direct_peer_connection(owner) {
             tracing::debug!(
@@ -543,6 +567,25 @@ where
             filter_virtual_host_candidates(sanitize_direct_candidates(request.candidates), |ip| {
                 runtime.is_virtual_network_ipv4(ip)
             });
+        if remote_candidates.is_empty() {
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "no usable direct candidates".into(),
+            ));
+        }
+        let responder_guard = self.responder_guard.clone();
+        let guard_enabled = !runtime.initiates_inband_direct();
+        if guard_enabled {
+            if let Err(reject) = responder_guard.try_accept(owner, std::time::Instant::now()) {
+                tracing::debug!(
+                    peer_id = owner,
+                    reason = reject.reason(),
+                    "in-band direct: responder request rejected before candidate preparation"
+                );
+                return Err(UdpHolePunchSignalError::RemoteRejected(
+                    reject.reason().into(),
+                ));
+            }
+        }
         let local = DirectAttemptId::random();
         let setup = tokio::time::timeout(
             DIRECT_PREPARE_RPC_BUDGET,
@@ -563,12 +606,6 @@ where
                 "in-band direct unavailable".into(),
             ));
         };
-        if remote_candidates.is_empty() {
-            setup.socket.finish();
-            return Err(UdpHolePunchSignalError::RemoteRejected(
-                "no usable direct candidates".into(),
-            ));
-        }
         // A superseded client attempt may have finished while we were preparing.
         if runtime.has_direct_peer_connection(owner) {
             setup.socket.finish();
@@ -579,6 +616,7 @@ where
         let socket = setup.socket;
         let candidates = sanitize_direct_candidates(setup.candidates);
         let transport_sink = self.common.transport_sink.clone();
+        let runtime_for_guard = runtime.clone();
         let remote = request.local;
         let coordinator = runtime.direct_check_coordinator();
         let task_coordinator = coordinator.clone();
@@ -597,8 +635,24 @@ where
                 DirectCheckMode::Accept,
             )
             .await;
-            if let Some(coordinator) = &task_coordinator {
-                coordinator.finish_responder(owner, attempt_key);
+            let still_current = match &task_coordinator {
+                Some(coordinator) => coordinator.finish_responder(owner, attempt_key),
+                None => true,
+            };
+            if guard_enabled && still_current {
+                match &result {
+                    Ok(true) => responder_guard.note_success(owner),
+                    Ok(false) => {
+                        if !runtime_for_guard.has_direct_peer_connection(owner) {
+                            responder_guard.note_failure(owner, std::time::Instant::now());
+                        }
+                    }
+                    Err(_) => {
+                        if !runtime_for_guard.has_direct_peer_connection(owner) {
+                            responder_guard.note_failure(owner, std::time::Instant::now());
+                        }
+                    }
+                }
             }
             match result {
                 Ok(true) => {
@@ -2299,8 +2353,7 @@ mod tests {
     async fn reflect_probe_observe_tcp_returns_tcp_listeners_and_scopes_claims() {
         let udp_registry = Arc::new(InbandReflectRegistry::new());
         let tcp_registry = Arc::new(InbandReflectRegistry::new());
-        let tcp_listeners: Vec<url::Url> =
-            vec!["tcp://198.51.100.2:11010".parse().unwrap()];
+        let tcp_listeners: Vec<url::Url> = vec!["tcp://198.51.100.2:11010".parse().unwrap()];
         let runtime = Arc::new(MockRuntime::with_tcp_reflect(
             Vec::new(),
             udp_registry.clone(),
@@ -2647,7 +2700,7 @@ mod tests {
         assert!(matches!(
             direct,
             Err(UdpHolePunchSignalError::RemoteRejected(message))
-                if message == "in-band direct unavailable"
+                if message == "no usable direct candidates"
         ));
     }
 
@@ -2843,8 +2896,10 @@ mod tests {
             result,
             Err(UdpHolePunchSignalError::RemoteRejected(message)) if message == "no usable direct candidates"
         ));
-        assert_eq!(runtime.prepare_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(runtime.socket_dropped.load(Ordering::SeqCst), 1);
+        // Virtual-only remote candidates are rejected before preparing local
+        // candidates, so no check socket is bound.
+        assert_eq!(runtime.prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(runtime.socket_dropped.load(Ordering::SeqCst), 0);
         server.stop().await;
     }
 

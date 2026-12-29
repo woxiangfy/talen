@@ -1,4 +1,4 @@
-use crate::proto::common::PeerFeatureFlag;
+use crate::{config::PeerId, proto::common::PeerFeatureFlag};
 
 #[derive(Debug)]
 pub struct BackOff {
@@ -65,6 +65,51 @@ pub fn should_try_udp_direct(flag: Option<&PeerFeatureFlag>, allow_public_server
 /// TCP direct requires both sides to opt in (`tcp_direct` bit).
 pub fn should_try_tcp_direct(flag: Option<&PeerFeatureFlag>, allow_public_server: bool) -> bool {
     peer_allows_direct(flag, allow_public_server) && flag.is_some_and(|flag| flag.tcp_direct)
+}
+
+/// Designated-initiator rule for one direct method.
+///
+/// If both sides can initiate, the lower peer id drives the exchange. If only
+/// the remote is passive (`direct_passive`, default false for old peers), the
+/// local active side initiates regardless of peer id ordering.
+pub fn should_initiate_direct(
+    local_peer_id: PeerId,
+    peer_id: PeerId,
+    local_can_initiate: bool,
+    remote_eligible: bool,
+    remote_passive: bool,
+) -> bool {
+    local_can_initiate && remote_eligible && (remote_passive || local_peer_id < peer_id)
+}
+
+pub fn should_initiate_udp_direct(
+    local_peer_id: PeerId,
+    peer_id: PeerId,
+    local_can_initiate: bool,
+    flag: Option<&PeerFeatureFlag>,
+) -> bool {
+    should_initiate_direct(
+        local_peer_id,
+        peer_id,
+        local_can_initiate,
+        should_try_udp_direct(flag, false),
+        flag.is_some_and(|flag| flag.direct_passive),
+    )
+}
+
+pub fn should_initiate_tcp_direct(
+    local_peer_id: PeerId,
+    peer_id: PeerId,
+    local_can_initiate: bool,
+    flag: Option<&PeerFeatureFlag>,
+) -> bool {
+    should_initiate_direct(
+        local_peer_id,
+        peer_id,
+        local_can_initiate,
+        should_try_tcp_direct(flag, false),
+        flag.is_some_and(|flag| flag.direct_passive),
+    )
 }
 
 /// Generic direct-connect eligibility for a peer (method-agnostic).
@@ -206,6 +251,39 @@ mod tests {
             ..Default::default()
         };
         assert!(should_try_tcp_direct(Some(&tcp_peer), false));
+    }
+
+    #[test]
+    fn designated_initiator_handles_active_and_passive_peers() {
+        let active = PeerFeatureFlag {
+            support_inband_direct: true,
+            inband_direct: true,
+            tcp_direct: true,
+            ..Default::default()
+        };
+        let passive = PeerFeatureFlag {
+            support_inband_direct: true,
+            inband_direct: true,
+            tcp_direct: true,
+            direct_passive: true,
+            ..Default::default()
+        };
+
+        // Both active: lower peer id initiates.
+        assert!(should_initiate_udp_direct(1, 2, true, Some(&active)));
+        assert!(!should_initiate_udp_direct(2, 1, true, Some(&active)));
+        assert!(should_initiate_tcp_direct(1, 2, true, Some(&active)));
+        assert!(!should_initiate_tcp_direct(2, 1, true, Some(&active)));
+
+        // Remote passive: local active initiates regardless of peer id order.
+        assert!(should_initiate_udp_direct(2, 1, true, Some(&passive)));
+        assert!(should_initiate_tcp_direct(2, 1, true, Some(&passive)));
+        assert!(should_initiate_udp_direct(1, 2, true, Some(&passive)));
+
+        // Local passive never initiates.
+        assert!(!should_initiate_udp_direct(1, 2, false, Some(&active)));
+        assert!(!should_initiate_tcp_direct(1, 2, false, Some(&active)));
+        assert!(!should_initiate_udp_direct(1, 2, false, Some(&passive)));
     }
 
     #[test]

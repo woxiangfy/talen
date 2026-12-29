@@ -1498,8 +1498,7 @@ mod tests {
             reflector_endpoint_ipv4s: vec![Ipv4Addr::new(203, 0, 113, 10).into()],
             observe_tcp: true,
         };
-        let decoded =
-            ReflectProbeRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        let decoded = ReflectProbeRequest::decode(request.encode_to_vec().as_slice()).unwrap();
         assert!(decoded.observe_tcp);
         assert_eq!(decoded.timeout_ms, 3_000);
         assert_eq!(decoded.reflector_endpoint_ipv4s.len(), 1);
@@ -1514,8 +1513,7 @@ mod tests {
             unstable_reason: String::new(),
             tcp_listeners: vec![tcp_listener.clone().into()],
         };
-        let decoded =
-            ReflectProbeResponse::decode(response.encode_to_vec().as_slice()).unwrap();
+        let decoded = ReflectProbeResponse::decode(response.encode_to_vec().as_slice()).unwrap();
         assert_eq!(
             decoded
                 .tcp_listeners

@@ -169,11 +169,7 @@ impl VirtualTcpSocket for RuntimeTcpSocket {
         }
     }
 
-    fn poll_peek(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_peek(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut read_buf = tokio::io::ReadBuf::new(buf);
         match &self.inner {
             RuntimeTcpSocketInner::Tcp(stream) => stream.poll_peek(cx, &mut read_buf),

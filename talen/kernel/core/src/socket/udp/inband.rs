@@ -50,7 +50,9 @@ pub fn parse_inband_probe_packet(data: &[u8]) -> Option<InbandProbeNonce> {
     parse_inband_probe_nonce(&data[INBAND_PROBE_MAGIC.len()..])
 }
 
-pub fn build_inband_tcp_probe_packet(nonce: &InbandProbeNonce) -> [u8; INBAND_TCP_PROBE_PACKET_LEN] {
+pub fn build_inband_tcp_probe_packet(
+    nonce: &InbandProbeNonce,
+) -> [u8; INBAND_TCP_PROBE_PACKET_LEN] {
     let mut packet = [0u8; INBAND_TCP_PROBE_PACKET_LEN];
     packet[..INBAND_TCP_PROBE_MAGIC.len()].copy_from_slice(&INBAND_TCP_PROBE_MAGIC);
     packet[INBAND_TCP_PROBE_MAGIC.len()..].copy_from_slice(nonce);

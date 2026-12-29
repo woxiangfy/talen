@@ -3,7 +3,10 @@ use crate::{
     proto::common::{NatType, PeerFeatureFlag},
 };
 
-use super::{super::policy::should_try_udp_direct, UdpNatType};
+use super::{
+    super::policy::{should_initiate_udp_direct, should_try_udp_direct},
+    UdpNatType,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpPunchCandidate {
@@ -43,7 +46,7 @@ where
     I: IntoIterator<Item = UdpPunchCandidate>,
     F: Fn(PeerId) -> bool,
 {
-    if !policy.allows_udp() {
+    if !policy.initiates_udp() {
         return Vec::new();
     }
 
@@ -55,6 +58,14 @@ where
                 return None;
             }
             if !should_try_udp_direct(candidate.feature_flag.as_ref(), false) {
+                return None;
+            }
+            if !should_initiate_udp_direct(
+                my_peer_id,
+                peer_id,
+                policy.initiates_udp(),
+                candidate.feature_flag.as_ref(),
+            ) {
                 return None;
             }
             if !policy.preconnect && !candidate.has_recent_traffic {
@@ -80,6 +91,7 @@ mod tests {
     fn udp_policy(preconnect: bool) -> P2pPolicy {
         P2pPolicy {
             mode: P2pMode::Direct,
+            passive: false,
             udp_method: true,
             tcp_method: false,
             udp_reflector: false,
@@ -152,6 +164,46 @@ mod tests {
 
         let tasks = collect(udp_policy(true), vec![idle, active]);
         assert_eq!(tasks.len(), 2);
+    }
+
+    #[test]
+    fn passive_policy_collects_no_tasks_but_active_side_initiates_to_passive_peer() {
+        let passive_policy = P2pPolicy {
+            mode: P2pMode::Off,
+            passive: true,
+            udp_method: true,
+            ..P2pPolicy::default()
+        };
+        let active_peer = candidate(2, Some(opted_in_flag()));
+        assert!(collect(passive_policy.clone(), vec![active_peer.clone()]).is_empty());
+
+        let passive_peer_flag = PeerFeatureFlag {
+            support_inband_direct: true,
+            inband_direct: true,
+            direct_passive: true,
+            ..Default::default()
+        };
+        let passive_peer = candidate(2, Some(passive_peer_flag));
+        // Local active peer (id 9) initiates to the lower-id passive peer.
+        let tasks = collect_udp_punch_tasks(
+            9,
+            NatType::PortRestricted.into(),
+            udp_policy(true),
+            vec![passive_peer],
+            |_| false,
+        );
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].dst_peer_id, 2);
+
+        // Both active: higher id still answers only.
+        let tasks = collect_udp_punch_tasks(
+            9,
+            NatType::PortRestricted.into(),
+            udp_policy(true),
+            vec![active_peer],
+            |_| false,
+        );
+        assert!(tasks.is_empty());
     }
 
     #[test]

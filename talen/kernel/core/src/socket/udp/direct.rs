@@ -293,7 +293,9 @@ impl DirectCheckRegistry {
                         true
                     }
                 });
-                Some(build_direct_probe_packet(&DirectProbePacket::reply_to(packet)))
+                Some(build_direct_probe_packet(&DirectProbePacket::reply_to(
+                    packet,
+                )))
             }
             DirectProbeKind::Reply => {
                 let _ = attempt.verified.send_if_modified(|verified| {

@@ -604,7 +604,6 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
         Vec::new()
     }
 
-
     /// Reflector health declaration: `true` when this node has detected
     /// sustained inbound UDP probe failures and temporarily stops serving.
     fn set_reflector_degraded(&self, _degraded: bool) {}
@@ -642,10 +641,23 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// Whether this node explicitly opted into UDP hole punching / in-band
-    /// direct (`p2p.allows_udp()`). Servers reject punch requests when off.
+    /// Whether this node accepts inbound UDP hole punching / in-band direct
+    /// (`p2p.accepts_udp()`). Servers reject punch requests when off.
     fn inband_direct_enabled(&self) -> bool {
         true
+    }
+
+    /// Whether this node initiates its own UDP punch attempts
+    /// (`p2p.initiates_udp()`). Passive nodes only accept inbound requests and
+    /// keep legacy NAT-matrix punch handlers disabled.
+    fn initiates_inband_direct(&self) -> bool {
+        true
+    }
+
+    /// Local peer id for designated-initiator validation; `None` in test mocks
+    /// skips the server-side id check.
+    fn local_peer_id(&self) -> Option<crate::config::PeerId> {
+        None
     }
 
     /// Local UDP listener URLs and interface IPv4s handed to a peer that is

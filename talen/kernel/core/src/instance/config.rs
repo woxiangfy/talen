@@ -220,8 +220,8 @@ impl CoreInstanceConfig {
                 target: "p2p",
                 "legacy flags mapped: mode={} (udp_method={}, tcp_method={}); remove deprecated flags in the next release",
                 p2p.mode,
-                p2p.allows_udp(),
-                p2p.allows_tcp()
+                p2p.accepts_udp(),
+                p2p.accepts_tcp()
             );
         }
         tracing::info!(target: "p2p", "{}", p2p.startup_summary(udp_listener_count));
@@ -234,13 +234,13 @@ impl CoreInstanceConfig {
         // Apply the resolved policy to the effective flags so downstream
         // components keep one source of truth (the snapshot carries `p2p`
         // explicitly; these fields preserve legacy consumers).
-        flags.inband_direct = p2p.allows_udp();
+        flags.inband_direct = p2p.accepts_udp();
         flags.inband_reflector = p2p.serves_udp_reflector();
-        flags.disable_p2p = !p2p.allows_direct();
+        flags.disable_p2p = !p2p.accepts_direct();
         flags.need_p2p = false;
         flags.disable_udp_hole_punching = false;
         flags.disable_sym_hole_punching = false;
-        flags.disable_tcp_hole_punching = !p2p.allows_tcp();
+        flags.disable_tcp_hole_punching = !p2p.accepts_tcp();
         flags.lazy_p2p = !p2p.preconnect;
         flags.p2p_only = !p2p.fallback;
         flags.disable_upnp = !p2p.udp_port_mapping_active();
@@ -1004,6 +1004,43 @@ data_compress_algo = "Zstd"
                 CompressionAlgoPb::None as i32
             }
         );
+    }
+
+    #[test]
+    fn passive_p2p_section_mirrors_accept_bits_without_legacy_active_flags() {
+        let config = TomlConfig::new_from_str(
+            r#"
+[network_identity]
+network_name = "p2p"
+network_secret = "secret"
+
+[p2p]
+mode = "off"
+passive = true
+"#,
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        let policy = normalized.peer.snapshot.p2p;
+        assert!(policy.passive);
+        assert!(policy.accepts_direct());
+        assert!(policy.accepts_udp());
+        assert!(!policy.accepts_tcp());
+        assert!(!policy.initiates_direct());
+        assert!(!policy.initiates_udp());
+
+        let features = normalized.peer.snapshot.runtime.feature_flags;
+        assert!(features.support_inband_direct);
+        assert!(features.inband_direct);
+        assert!(features.direct_passive);
+        assert!(!features.tcp_direct);
+        assert!(!features.disable_p2p);
+
+        let flags = &normalized.peer.snapshot.flags;
+        assert!(flags.inband_direct);
+        assert!(!flags.disable_p2p);
+        assert!(flags.lazy_p2p);
+        assert!(flags.disable_tcp_hole_punching);
     }
 
     #[test]

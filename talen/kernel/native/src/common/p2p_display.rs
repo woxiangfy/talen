@@ -10,8 +10,8 @@
 use crate::proto::common::PeerFeatureFlag;
 
 /// Renders the advertised P2P role:
-/// `off`, `direct(udp)`, `reflector`, `both(udp+tcp)`, `reflector(degraded)`,
-/// or `legacy` when the peer predates in-band direct.
+/// `off`, `direct(udp)`, `passive(udp)`, `reflector`, `passive-reflector(udp)`,
+/// `both(udp+tcp)`, or `legacy` when the peer predates in-band direct.
 pub fn p2p_mode_label(flag: &PeerFeatureFlag) -> String {
     if !flag.support_inband_direct {
         return "legacy".to_owned();
@@ -32,11 +32,13 @@ pub fn p2p_mode_label(flag: &PeerFeatureFlag) -> String {
         details.push("degraded");
     }
 
-    let base = match (direct, reflector) {
-        (false, false) => "off",
-        (true, false) => "direct",
-        (false, true) => "reflector",
-        (true, true) => "both",
+    let base = match (direct, reflector, flag.direct_passive) {
+        (false, false, _) => "off",
+        (true, false, false) => "direct",
+        (false, true, _) => "reflector",
+        (true, true, false) => "both",
+        (true, false, true) => "passive",
+        (true, true, true) => "passive-reflector",
     };
     if details.is_empty() {
         base.to_owned()
@@ -95,6 +97,29 @@ mod tests {
             ..opted(true)
         };
         assert_eq!(p2p_mode_label(&tcp_only), "direct(tcp)");
+
+        let passive_udp = PeerFeatureFlag {
+            inband_direct: true,
+            direct_passive: true,
+            ..opted(true)
+        };
+        assert_eq!(p2p_mode_label(&passive_udp), "passive(udp)");
+
+        let passive_both = PeerFeatureFlag {
+            inband_direct: true,
+            tcp_direct: true,
+            direct_passive: true,
+            ..opted(true)
+        };
+        assert_eq!(p2p_mode_label(&passive_both), "passive(udp+tcp)");
+
+        let passive_reflector = PeerFeatureFlag {
+            inband_direct: true,
+            inband_reflector: true,
+            direct_passive: true,
+            ..opted(true)
+        };
+        assert_eq!(p2p_mode_label(&passive_reflector), "passive-reflector(udp)");
     }
 
     #[test]

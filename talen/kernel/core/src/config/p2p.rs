@@ -84,6 +84,11 @@ impl FromStr for P2pMode {
 pub struct P2pConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<P2pMode>,
+    /// Accept inbound hole-punch requests without initiating any direct
+    /// attempts. Only meaningful with `mode = "off"/"reflector"`; methods
+    /// select which protocols are accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_method: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,12 +109,14 @@ impl P2pConfig {
     /// Canonical form for `dump()` / config export: only fields that deviate
     /// from their default (or are meaningful for the chosen mode) are kept.
     pub fn normalized_for_dump(&self) -> Self {
-        let allows_direct = self.mode.map(P2pMode::allows_direct).unwrap_or(false);
+        let accepts_direct =
+            self.mode.map(P2pMode::allows_direct).unwrap_or(false) || self.passive.unwrap_or(false);
         let mut out = Self {
             mode: self.mode,
+            passive: (self.passive == Some(true)).then_some(true),
             ..Self::default()
         };
-        if allows_direct {
+        if accepts_direct {
             if self.udp_method == Some(false) {
                 out.udp_method = Some(false);
             }
@@ -138,9 +145,14 @@ impl P2pConfig {
 #[serde(default)]
 pub struct P2pPolicy {
     pub mode: P2pMode,
-    /// Effective value; always `false` when `mode` does not allow direct.
+    /// Accept inbound direct/punch requests without initiating any local
+    /// attempts. Valid only when `mode` does not allow direct.
+    pub passive: bool,
+    /// Effective value; always `false` when the node neither allows direct nor
+    /// is passive.
     pub udp_method: bool,
-    /// Effective value; always `false` when `mode` does not allow direct.
+    /// Effective value; always `false` when the node neither allows direct nor
+    /// is passive.
     pub tcp_method: bool,
     /// `true` = proactively punch for all eligible peers in the background;
     /// `false` (default) = only for peers this node recently sent data to.
@@ -164,6 +176,7 @@ impl Default for P2pPolicy {
     fn default() -> Self {
         Self {
             mode: P2pMode::Off,
+            passive: false,
             udp_method: false,
             tcp_method: false,
             preconnect: false,
@@ -176,16 +189,47 @@ impl Default for P2pPolicy {
 }
 
 impl P2pPolicy {
+    /// Whether this node initiates direct connections (mode allows direct).
+    pub fn initiates_direct(&self) -> bool {
+        self.mode.allows_direct()
+    }
+
+    /// Whether this node participates in direct connections at all (actively
+    /// or passively).
+    pub fn accepts_direct(&self) -> bool {
+        self.mode.allows_direct() || self.passive
+    }
+
     pub fn allows_direct(&self) -> bool {
         self.mode.allows_direct()
     }
 
     pub fn allows_udp(&self) -> bool {
-        self.mode.allows_direct() && self.udp_method
+        self.initiates_udp()
     }
 
     pub fn allows_tcp(&self) -> bool {
-        self.mode.allows_direct() && self.tcp_method
+        self.initiates_tcp()
+    }
+
+    /// Whether this node accepts inbound UDP direct punch requests.
+    pub fn accepts_udp(&self) -> bool {
+        self.accepts_direct() && self.udp_method
+    }
+
+    /// Whether this node accepts inbound TCP direct punch requests.
+    pub fn accepts_tcp(&self) -> bool {
+        self.accepts_direct() && self.tcp_method
+    }
+
+    /// Whether this node starts local UDP punch attempts.
+    pub fn initiates_udp(&self) -> bool {
+        self.initiates_direct() && !self.passive && self.udp_method
+    }
+
+    /// Whether this node starts local TCP punch attempts.
+    pub fn initiates_tcp(&self) -> bool {
+        self.initiates_direct() && !self.passive && self.tcp_method
     }
 
     pub fn serves_reflector(&self) -> bool {
@@ -206,7 +250,7 @@ impl P2pPolicy {
 
     /// Whether UDP port mapping is actually used by this policy.
     pub fn udp_port_mapping_active(&self) -> bool {
-        self.allows_udp() && self.udp_port_mapping
+        self.accepts_udp() && self.udp_port_mapping
     }
 
     /// Policy derived from already-normalized effective legacy flags.
@@ -230,6 +274,7 @@ impl P2pPolicy {
         };
         Self {
             mode,
+            passive: false,
             udp_method: mode.allows_direct() && udp,
             tcp_method: mode.allows_direct() && tcp,
             preconnect: mode.allows_direct() && !flags.lazy_p2p,
@@ -246,7 +291,7 @@ impl P2pPolicy {
     /// One-line startup summary (info level), reflecting effective values.
     pub fn startup_summary(&self, udp_listeners: usize) -> String {
         let method_or_inactive = |enabled: bool| {
-            if self.allows_direct() {
+            if self.accepts_direct() {
                 enabled.to_string()
             } else {
                 "inactive".to_owned()
@@ -254,22 +299,23 @@ impl P2pPolicy {
         };
         let mapping = if self.udp_port_mapping_active() {
             "true".to_owned()
-        } else if self.allows_direct() && self.allows_udp() {
+        } else if self.accepts_direct() && self.accepts_udp() {
             "false".to_owned()
         } else {
             "inactive".to_owned()
         };
         let mut summary = format!(
-            "mode={} udp_method={} tcp_method={} preconnect={} fallback={} udp_port_mapping={} udp_listeners={}",
+            "mode={} passive={} udp_method={} tcp_method={} preconnect={} fallback={} udp_port_mapping={} udp_listeners={}",
             self.mode,
-            method_or_inactive(self.allows_udp()),
-            method_or_inactive(self.allows_tcp()),
+            self.passive,
+            method_or_inactive(self.accepts_udp()),
+            method_or_inactive(self.accepts_tcp()),
             self.preconnect,
             self.fallback,
             mapping,
             udp_listeners,
         );
-        if self.allows_tcp() {
+        if self.accepts_tcp() {
             summary.push_str(" tcp_observe=reflector");
         }
         summary
@@ -402,6 +448,7 @@ pub fn resolve_p2p_policy(
         reflector_public_ip_urls: Vec::new(),
         policy: P2pPolicy {
             mode,
+            passive: false,
             udp_method,
             tcp_method,
             preconnect,
@@ -461,29 +508,40 @@ fn resolve_explicit(
     upnp_supported: bool,
 ) -> anyhow::Result<(P2pPolicy, Vec<String>)> {
     let mode = cfg.mode.unwrap_or(P2pMode::Off);
+    let passive = cfg.passive.unwrap_or(false);
     let allows_direct = mode.allows_direct();
 
-    if !allows_direct && (cfg.udp_method.is_some() || cfg.tcp_method.is_some()) {
+    if passive && allows_direct {
         bail!(
-            "udp_method/tcp_method only apply to mode \"direct\" or \"both\"; \
-             remove the method field or change mode (methods control direct connection methods only, \
-             not the reflector service)"
+            "passive = true conflicts with mode \"{mode}\"; use mode \"off\"/\"reflector\" \
+             for accept-only, or remove passive for active direct"
         );
     }
 
-    let udp_method = if allows_direct {
+    let accepts_direct = allows_direct || passive;
+    if !accepts_direct && (cfg.udp_method.is_some() || cfg.tcp_method.is_some()) {
+        bail!(
+            "udp_method/tcp_method only apply to mode \"direct\" or \"both\" (or passive = true); \
+             remove the method field or change mode/passive \
+             (methods control direct connection methods only, not the reflector service)"
+        );
+    }
+
+    let udp_method = if accepts_direct {
         cfg.udp_method.unwrap_or(true)
     } else {
         false
     };
-    let tcp_method = if allows_direct {
+    let tcp_method = if accepts_direct {
         cfg.tcp_method.unwrap_or(false)
     } else {
         false
     };
 
-    if allows_direct && !udp_method && !tcp_method {
-        bail!("at least one of udp_method / tcp_method must be true when mode allows direct");
+    if accepts_direct && !udp_method && !tcp_method {
+        bail!(
+            "at least one of udp_method / tcp_method must be true when mode allows direct or passive = true"
+        );
     }
 
     if tcp_method && !tcp_build_supported {
@@ -494,6 +552,9 @@ fn resolve_explicit(
     }
 
     let preconnect = cfg.preconnect.unwrap_or(false);
+    if preconnect && passive {
+        bail!("preconnect = true conflicts with passive = true (passive never initiates)");
+    }
     if preconnect && !allows_direct {
         bail!("preconnect = true requires mode \"direct\" or \"both\" (or remove preconnect)");
     }
@@ -514,6 +575,7 @@ fn resolve_explicit(
     Ok((
         P2pPolicy {
             mode,
+            passive,
             udp_method,
             tcp_method,
             preconnect,
@@ -1017,23 +1079,181 @@ udp_port_mapping = false
     fn startup_summary_reports_effective_values() {
         assert_eq!(
             P2pPolicy::default().startup_summary(0),
-            "mode=off udp_method=inactive tcp_method=inactive preconnect=false fallback=true udp_port_mapping=inactive udp_listeners=0"
+            "mode=off passive=false udp_method=inactive tcp_method=inactive preconnect=false fallback=true udp_port_mapping=inactive udp_listeners=0"
         );
         assert_eq!(
             direct_policy(true, false).startup_summary(1),
-            "mode=direct udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=true udp_listeners=1"
+            "mode=direct passive=false udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=true udp_listeners=1"
         );
         let mut no_mapping = direct_policy(true, false);
         no_mapping.udp_port_mapping = false;
         assert_eq!(
             no_mapping.startup_summary(2),
-            "mode=direct udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=false udp_listeners=2"
+            "mode=direct passive=false udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=false udp_listeners=2"
         );
         let tcp_only = direct_policy(false, true);
         assert_eq!(
             tcp_only.startup_summary(0),
-            "mode=direct udp_method=false tcp_method=true preconnect=false fallback=true udp_port_mapping=inactive udp_listeners=0 tcp_observe=reflector"
+            "mode=direct passive=false udp_method=false tcp_method=true preconnect=false fallback=true udp_port_mapping=inactive udp_listeners=0 tcp_observe=reflector"
         );
+        let passive = resolve(
+            Some(&P2pConfig {
+                passive: Some(true),
+                ..Default::default()
+            }),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            true,
+        )
+        .unwrap()
+        .policy;
+        assert_eq!(
+            passive.startup_summary(0),
+            "mode=off passive=true udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=true udp_listeners=0"
+        );
+    }
+
+    #[test]
+    fn passive_mode_semantics_and_validation() {
+        let passive_udp = resolve(
+            Some(&P2pConfig {
+                passive: Some(true),
+                ..Default::default()
+            }),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            true,
+        )
+        .unwrap()
+        .policy;
+        assert!(passive_udp.accepts_direct());
+        assert!(passive_udp.accepts_udp());
+        assert!(!passive_udp.accepts_tcp());
+        assert!(!passive_udp.initiates_direct());
+        assert!(!passive_udp.initiates_udp());
+        assert!(!passive_udp.initiates_tcp());
+        assert!(!passive_udp.serves_reflector());
+        assert_eq!(
+            passive_udp
+                .startup_summary(0)
+                .split_whitespace()
+                .find(|part| part.starts_with("passive=")),
+            Some("passive=true")
+        );
+
+        let passive_both = resolve(
+            Some(&P2pConfig {
+                passive: Some(true),
+                tcp_method: Some(true),
+                ..Default::default()
+            }),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            true,
+        )
+        .unwrap()
+        .policy;
+        assert!(passive_both.accepts_udp());
+        assert!(passive_both.accepts_tcp());
+        assert!(!passive_both.initiates_tcp());
+
+        let passive_tcp_only = resolve(
+            Some(&P2pConfig {
+                passive: Some(true),
+                udp_method: Some(false),
+                tcp_method: Some(true),
+                ..Default::default()
+            }),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            true,
+        )
+        .unwrap()
+        .policy;
+        assert!(!passive_tcp_only.accepts_udp());
+        assert!(passive_tcp_only.accepts_tcp());
+
+        let conflict = resolve(
+            Some(&P2pConfig {
+                mode: Some(P2pMode::Direct),
+                passive: Some(true),
+                ..Default::default()
+            }),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            conflict.contains("passive = true conflicts with mode"),
+            "{conflict}"
+        );
+
+        let preconnect_conflict = resolve(
+            Some(&P2pConfig {
+                passive: Some(true),
+                preconnect: Some(true),
+                ..Default::default()
+            }),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            preconnect_conflict.contains("preconnect = true conflicts with passive = true"),
+            "{preconnect_conflict}"
+        );
+
+        let fallback_conflict = resolve(
+            Some(&P2pConfig {
+                passive: Some(true),
+                fallback: Some(false),
+                ..Default::default()
+            }),
+            &Flags::default(),
+            &FlagsPatch::default(),
+            true,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            fallback_conflict.contains("fallback = false requires"),
+            "{fallback_conflict}"
+        );
+
+        let reflector_passive = P2pPolicy {
+            mode: P2pMode::Reflector,
+            passive: true,
+            udp_method: true,
+            tcp_method: true,
+            udp_reflector: true,
+            tcp_reflector: true,
+            ..Default::default()
+        };
+        assert!(reflector_passive.serves_reflector());
+        assert!(reflector_passive.accepts_udp());
+        assert!(reflector_passive.accepts_tcp());
+        assert!(!reflector_passive.initiates_udp());
+
+        let dump = P2pConfig {
+            passive: Some(true),
+            tcp_method: Some(true),
+            ..Default::default()
+        }
+        .normalized_for_dump();
+        assert_eq!(dump.passive, Some(true));
+        assert_eq!(dump.tcp_method, Some(true));
+        assert_eq!(dump.udp_method, None);
     }
 
     #[test]
@@ -1113,16 +1333,7 @@ udp_port_mapping = false
         // enables TCP observation without claiming UDP reflection.
         let mut flags = Flags::default();
         flags.inband_reflector = true;
-        let resolved = resolve_p2p_policy(
-            None,
-            &flags,
-            &patch,
-            false,
-            true,
-            true,
-            true,
-        )
-        .unwrap();
+        let resolved = resolve_p2p_policy(None, &flags, &patch, false, true, true, true).unwrap();
         assert_eq!(resolved.policy.mode, P2pMode::Reflector);
         assert!(resolved.policy.serves_tcp_reflector());
         assert!(!resolved.policy.serves_udp_reflector());

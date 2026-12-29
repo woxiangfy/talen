@@ -35,7 +35,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 use strum::VariantArray;
-use talen_core::config::{DhcpConfig, EncryptionAlgorithm, P2pConfig, P2pMode};
+use talen_core::config::{DhcpConfig, EncryptionAlgorithm, P2pMode};
 use tokio::io::AsyncReadExt;
 
 use crate::tunnel::IpScheme;
@@ -425,6 +425,16 @@ struct NetworkOptions {
         help = t!("core_clap.p2p_mode").to_string()
     )]
     p2p_mode: Option<P2pMode>,
+
+    #[arg(
+        long = "p2p-passive",
+        env = "ET_P2P_PASSIVE",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help = t!("core_clap.p2p_passive").to_string()
+    )]
+    p2p_passive: Option<bool>,
 
     #[arg(
         long = "p2p-udp-method",
@@ -996,6 +1006,7 @@ impl NetworkOptions {
 
         let p2p_udp_port_mapping = self.no_p2p_udp_port_mapping.then_some(false);
         let p2p_override = self.p2p_mode.is_some()
+            || self.p2p_passive.is_some()
             || self.p2p_udp_method.is_some()
             || self.p2p_tcp_method.is_some()
             || self.p2p_preconnect.is_some()
@@ -1005,6 +1016,9 @@ impl NetworkOptions {
             let mut p2p = cfg.get_p2p_config().unwrap_or_default();
             if self.p2p_mode.is_some() {
                 p2p.mode = self.p2p_mode;
+            }
+            if self.p2p_passive.is_some() {
+                p2p.passive = self.p2p_passive;
             }
             if self.p2p_udp_method.is_some() {
                 p2p.udp_method = self.p2p_udp_method;

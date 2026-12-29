@@ -153,7 +153,11 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
         // allocation: zero copy, zero allocation.
         let payload: Bytes = match payload {
             UdpProxyPayload::InPacket { offset, len } => {
-                debug_assert_eq!(packet.batch_len(), 1, "batched packet in udp proxy data path");
+                debug_assert_eq!(
+                    packet.batch_len(),
+                    1,
+                    "batched packet in udp proxy data path"
+                );
                 let mut buf = packet.payload_bytes();
                 buf.advance(offset);
                 buf.split_to(len).freeze()
@@ -183,7 +187,12 @@ impl<R: UdpProxyRuntime + 'static> Drop for UdpProxyService<R> {
 }
 
 impl<R: UdpProxyRuntime + 'static> UdpProxyResponseSink for UdpProxyService<R> {
-    fn handle_socket_response(&self, entry_id: UdpNatEntryId, src: std::net::SocketAddr, payload: &[u8]) {
+    fn handle_socket_response(
+        &self,
+        entry_id: UdpNatEntryId,
+        src: std::net::SocketAddr,
+        payload: &[u8],
+    ) {
         let packets = match self.engine.handle_socket_response(
             entry_id,
             src,

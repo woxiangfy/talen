@@ -603,13 +603,13 @@ where
         // `udp_method = true` starts punch attempts. A reflector-only node
         // still registers the RPC service so it can answer ReflectProbe
         // without joining punch tasks. `off` registers nothing.
-        if !policy.allows_udp() && !policy.serves_reflector() {
+        if !policy.accepts_udp() && !policy.serves_reflector() {
             return Ok(());
         }
         self.server.start().await;
         self.peer_source
             .register_rpc_service(UdpHolePunchRpcServer::new(Arc::downgrade(&self.server)));
-        if policy.allows_udp() {
+        if policy.initiates_udp() {
             self.client.run_as_client();
         }
         self.start_reflector_public_ip_probe_task();
@@ -1223,7 +1223,7 @@ where
     ) -> Option<SocketAddr> {
         // In-band reflection only runs for nodes that explicitly opted into
         // UDP punching; otherwise the node stays passive.
-        if !self.peer_source.p2p_policy().allows_udp() {
+        if !self.peer_source.p2p_policy().accepts_udp() {
             return None;
         }
         *self.last_reflect_failure.lock() = None;
@@ -1443,7 +1443,17 @@ where
     }
 
     fn inband_direct_enabled(&self) -> bool {
-        self.peer_source.p2p_policy().allows_udp()
+        self.peer_source.p2p_policy().accepts_udp()
+    }
+
+    fn initiates_inband_direct(&self) -> bool {
+        self.peer_source.p2p_policy().initiates_udp()
+    }
+
+    fn local_peer_id(&self) -> Option<crate::config::PeerId> {
+        Some(<P as UdpHolePunchPeerSource>::local_peer_id(
+            self.peer_source.as_ref(),
+        ))
     }
 
     async fn local_reflect_addrs(&self) -> (Vec<url::Url>, Vec<Ipv4Addr>) {
@@ -1597,7 +1607,7 @@ where
         &self,
         local: DirectAttemptId,
     ) -> anyhow::Result<Option<DirectCheckSetup>> {
-        if !self.peer_source.p2p_policy().allows_udp() {
+        if !self.peer_source.p2p_policy().accepts_udp() {
             tracing::debug!(
                 "in-band direct: punching is not enabled by the effective p2p policy; skipping check"
             );

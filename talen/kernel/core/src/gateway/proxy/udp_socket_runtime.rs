@@ -262,7 +262,8 @@ where
             // exactly as before: same behavior, bounded resident memory.
             // The buffer is not re-zeroed between iterations: recv_from only
             // writes bytes that are subsequently read via buffer[..length].
-            let mut hoisted_buffer = buffer_permit.map(|permit| (permit, vec![0u8; UDP_PROXY_RECEIVE_BUFFER_SIZE]));
+            let mut hoisted_buffer =
+                buffer_permit.map(|permit| (permit, vec![0u8; UDP_PROXY_RECEIVE_BUFFER_SIZE]));
             loop {
                 let mut fallback_buffer: Vec<u8>;
                 let buffer: &mut [u8] = match hoisted_buffer.as_mut() {
@@ -513,11 +514,7 @@ where
         // permit (if acquired) lives as long as the receive task, so aborts
         // and task exit return it automatically. On budget exhaustion the
         // receiver falls back to per-datagram allocation.
-        let buffer_permit = self
-            .receive_buffer_permits
-            .clone()
-            .try_acquire_owned()
-            .ok();
+        let buffer_permit = self.receive_buffer_permits.clone().try_acquire_owned().ok();
         {
             let mut state = slot.state.lock().unwrap();
             if slot.closed.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {
@@ -530,7 +527,12 @@ where
                     "UDP proxy socket entry was closed while being created"
                 )));
             }
-            candidate.start_receive_task(entry_id, response_sink, self.receive_timeout, buffer_permit);
+            candidate.start_receive_task(
+                entry_id,
+                response_sink,
+                self.receive_timeout,
+                buffer_permit,
+            );
             state.entry = Some(candidate.clone());
         }
         slot.changed.notify_waiters();
@@ -725,12 +727,7 @@ mod tests {
     }
 
     impl UdpProxyResponseSink for RecordingResponseSink {
-        fn handle_socket_response(
-            &self,
-            entry_id: UdpNatEntryId,
-            src: SocketAddr,
-            payload: &[u8],
-        ) {
+        fn handle_socket_response(&self, entry_id: UdpNatEntryId, src: SocketAddr, payload: &[u8]) {
             self.responses
                 .lock()
                 .unwrap()

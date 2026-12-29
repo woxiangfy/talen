@@ -348,7 +348,7 @@ listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
 mode = "reflector"
 ```
 
-启动日志会打印 `p2p: mode=... udp_method=... tcp_method=... preconnect=... fallback=... udp_port_mapping=... udp_listeners=...`，以它为准。可选的 `preconnect`、`fallback`、`udp_port_mapping`、`udp_method`、`tcp_method` 与旧配置迁移见 `docs/p2p-configuration.md`。
+启动日志会打印 `p2p: mode=... passive=... udp_method=... tcp_method=... preconnect=... fallback=... udp_port_mapping=... udp_listeners=...`，以它为准。可选的 `passive`、`preconnect`、`fallback`、`udp_port_mapping`、`udp_method`、`tcp_method` 与旧配置迁移见 `docs/p2p-configuration.md`。
 
 ---
 

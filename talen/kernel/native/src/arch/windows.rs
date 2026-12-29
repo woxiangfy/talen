@@ -668,10 +668,7 @@ mod tests {
             add_result
         );
 
-        println!(
-            "✓ Added firewall rule for interface: {}",
-            test_interface
-        );
+        println!("✓ Added firewall rule for interface: {}", test_interface);
 
         // Verify the single rule was created with the expected name.
         let rules = list_interface_firewall_rules(test_interface).unwrap();
