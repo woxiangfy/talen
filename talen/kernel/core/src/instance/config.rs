@@ -1064,8 +1064,8 @@ udp_port_mapping = false
         let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
         let policy = normalized.peer.snapshot.p2p;
         assert_eq!(policy.mode, P2pMode::Direct);
-        assert!(policy.allows_udp());
-        assert!(!policy.allows_tcp());
+        assert!(policy.initiates_udp());
+        assert!(!policy.initiates_tcp());
         assert!(policy.preconnect);
         assert!(!policy.fallback);
         assert!(!policy.udp_port_mapping);
@@ -1106,7 +1106,7 @@ mode = "both"
         let normalized = CoreInstanceConfig::from_toml(&both).unwrap();
         let policy = normalized.peer.snapshot.p2p;
         assert_eq!(policy.mode, P2pMode::Both);
-        assert!(policy.allows_udp());
+        assert!(policy.initiates_udp());
         assert!(policy.serves_reflector());
         assert!(policy.fallback);
         assert!(!policy.preconnect);
@@ -1218,8 +1218,8 @@ disable_upnp = true
         let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
         let policy = normalized.peer.snapshot.p2p;
         assert_eq!(policy.mode, P2pMode::Direct);
-        assert!(!policy.allows_udp());
-        assert!(policy.allows_tcp());
+        assert!(!policy.accepts_udp());
+        assert!(policy.initiates_tcp());
         assert!(!policy.serves_tcp_reflector());
         let features = normalized.peer.snapshot.runtime.feature_flags;
         assert!(features.support_inband_direct);
@@ -1250,7 +1250,7 @@ disable_upnp = true
         let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
         let policy = normalized.peer.snapshot.p2p;
         assert_eq!(policy.mode, P2pMode::Direct);
-        assert!(policy.allows_udp());
+        assert!(policy.initiates_udp());
         assert!(!policy.preconnect);
         assert!(policy.fallback);
         assert!(policy.udp_port_mapping);
@@ -1290,8 +1290,8 @@ disable_upnp = true
         let normalized = CoreInstanceConfig::from_toml(&legacy).unwrap();
         let policy = normalized.peer.snapshot.p2p;
         assert_eq!(policy.mode, P2pMode::Both);
-        assert!(policy.allows_udp());
-        assert_eq!(policy.allows_tcp(), cfg!(feature = "tcp-hole-punch"));
+        assert!(policy.initiates_udp());
+        assert_eq!(policy.initiates_tcp(), cfg!(feature = "tcp-hole-punch"));
         assert!(!policy.preconnect);
         assert!(!policy.fallback);
         assert!(!policy.udp_port_mapping);

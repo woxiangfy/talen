@@ -25,7 +25,10 @@ pub fn p2p_mode_label(flag: &PeerFeatureFlag) -> String {
         methods.push("tcp");
     }
     let direct = !methods.is_empty();
-    let reflector = flag.inband_reflector;
+    // UDP (`inband_reflector`) and TCP (`inband_tcp_reflector`) reflection are
+    // advertised separately: a `tcp://`-only reflector has no UDP reflector
+    // bit, so both must be considered to label its role.
+    let reflector = flag.inband_reflector || flag.inband_tcp_reflector;
 
     let mut details = methods;
     if reflector && flag.inband_reflector_degraded {
@@ -120,6 +123,23 @@ mod tests {
             ..opted(true)
         };
         assert_eq!(p2p_mode_label(&passive_reflector), "passive-reflector(udp)");
+
+        let tcp_reflector = PeerFeatureFlag {
+            inband_tcp_reflector: true,
+            ..opted(true)
+        };
+        assert_eq!(p2p_mode_label(&tcp_reflector), "reflector");
+
+        let passive_tcp_reflector = PeerFeatureFlag {
+            tcp_direct: true,
+            inband_tcp_reflector: true,
+            direct_passive: true,
+            ..opted(true)
+        };
+        assert_eq!(
+            p2p_mode_label(&passive_tcp_reflector),
+            "passive-reflector(tcp)"
+        );
     }
 
     #[test]

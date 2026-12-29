@@ -189,27 +189,16 @@ impl Default for P2pPolicy {
 }
 
 impl P2pPolicy {
-    /// Whether this node initiates direct connections (mode allows direct).
+    /// Whether this node initiates direct connections (`mode` allows direct
+    /// and the node is not passive).
     pub fn initiates_direct(&self) -> bool {
-        self.mode.allows_direct()
+        self.mode.allows_direct() && !self.passive
     }
 
     /// Whether this node participates in direct connections at all (actively
     /// or passively).
     pub fn accepts_direct(&self) -> bool {
         self.mode.allows_direct() || self.passive
-    }
-
-    pub fn allows_direct(&self) -> bool {
-        self.mode.allows_direct()
-    }
-
-    pub fn allows_udp(&self) -> bool {
-        self.initiates_udp()
-    }
-
-    pub fn allows_tcp(&self) -> bool {
-        self.initiates_tcp()
     }
 
     /// Whether this node accepts inbound UDP direct punch requests.
@@ -224,12 +213,12 @@ impl P2pPolicy {
 
     /// Whether this node starts local UDP punch attempts.
     pub fn initiates_udp(&self) -> bool {
-        self.initiates_direct() && !self.passive && self.udp_method
+        self.initiates_direct() && self.udp_method
     }
 
     /// Whether this node starts local TCP punch attempts.
     pub fn initiates_tcp(&self) -> bool {
-        self.initiates_direct() && !self.passive && self.tcp_method
+        self.initiates_direct() && self.tcp_method
     }
 
     pub fn serves_reflector(&self) -> bool {
@@ -676,8 +665,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(direct.policy, direct_policy(true, false));
-        assert!(direct.policy.allows_udp());
-        assert!(!direct.policy.allows_tcp());
+        assert!(direct.policy.initiates_udp());
+        assert!(!direct.policy.initiates_tcp());
 
         let reflector = resolve(
             Some(&config(P2pMode::Reflector)),
@@ -697,7 +686,7 @@ mod tests {
         );
         assert!(reflector.policy.serves_reflector());
         assert!(reflector.policy.serves_udp_reflector());
-        assert!(!reflector.policy.allows_direct());
+        assert!(!reflector.policy.initiates_direct());
 
         let both = resolve(
             Some(&config(P2pMode::Both)),
@@ -820,7 +809,7 @@ mod tests {
         assert_eq!(tcp_only.policy.mode, P2pMode::Direct);
         assert!(!tcp_only.policy.udp_method);
         assert!(tcp_only.policy.tcp_method);
-        assert!(tcp_only.policy.allows_tcp());
+        assert!(tcp_only.policy.initiates_tcp());
         let error = resolve(
             Some(&cfg),
             &Flags::default(),
@@ -1254,6 +1243,22 @@ udp_port_mapping = false
         assert_eq!(dump.passive, Some(true));
         assert_eq!(dump.tcp_method, Some(true));
         assert_eq!(dump.udp_method, None);
+
+        // A passive policy never initiates even if a hand-built struct carries
+        // an active mode alongside `passive = true`.
+        let inconsistent = P2pPolicy {
+            mode: P2pMode::Direct,
+            passive: true,
+            udp_method: true,
+            tcp_method: true,
+            ..Default::default()
+        };
+        assert!(inconsistent.accepts_direct());
+        assert!(inconsistent.accepts_udp());
+        assert!(inconsistent.accepts_tcp());
+        assert!(!inconsistent.initiates_direct());
+        assert!(!inconsistent.initiates_udp());
+        assert!(!inconsistent.initiates_tcp());
     }
 
     #[test]
@@ -1516,8 +1521,8 @@ udp_port_mapping = false
         assert!(tcp_only.policy.serves_reflector());
         assert!(tcp_only.policy.serves_tcp_reflector());
         assert!(!tcp_only.policy.serves_udp_reflector());
-        assert!(!tcp_only.policy.allows_udp());
-        assert!(!tcp_only.policy.allows_tcp());
+        assert!(!tcp_only.policy.accepts_udp());
+        assert!(!tcp_only.policy.initiates_tcp());
 
         let udp_only = resolve_p2p_policy(
             Some(&config(P2pMode::Reflector)),
@@ -1545,7 +1550,7 @@ udp_port_mapping = false
         .unwrap();
         assert!(both.policy.serves_tcp_reflector());
         assert!(both.policy.serves_udp_reflector());
-        assert!(both.policy.allows_udp());
+        assert!(both.policy.initiates_udp());
     }
 
     #[test]

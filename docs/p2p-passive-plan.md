@@ -493,3 +493,14 @@ per-peer 限流挡不住“很多不同 peer 各发起一次/频繁发起”，�
   - `cargo test -p talen-core --lib connectivity::hole_punch`：158 passed（含新增 passive 配置/仲裁/任务收集/冷却桶/TCP 被动服务端测试）
   - `cargo check -p talen-native --lib`：通过
   - 注：`talen-native` 单测二进制在本机启动时因缺少运行时 DLL 未能执行；仅完成编译验证。
+
+### 复审补丁（2026-12-30，v0.1.21）
+
+对被动模式落地代码做全面复审后修补以下问题：
+
+- **策略 API 二义性**：删除 `P2pPolicy::allows_direct/allows_udp/allows_tcp`（名字像“接受”，实际语义是“发起”），全部调用点改为显式 `initiates_*` / `accepts_*`；`initiates_direct()` 增加 `&& !self.passive` 防御，避免手工构造的 `P2pPolicy` 同时带 active mode 与 passive 时误发起。
+- **冷却覆盖缺口**：被动 responder 请求通过 `try_accept` 消耗全局令牌后，若候选准备超时/报错就直接返回，未写 per-peer 冷却，故障对端可持续驱动重型准备（虽受全局桶限制）。现在 UDP/TCP 在校验通过后的准备超时/错误均写入失败冷却；`None`（本地无 permit/不可用）、服务关闭仍按本地控制拒绝不写；准备期间发现已直连则清除冷却。
+- **注册时序竞态**：UDP/TCP responder 任务在 `register_responder` 之前就可能运行并完成，导致 `finish_responder` 返回 false（跳过冷却记账）并残留 responder 记录。改为 `oneshot` 门闩：先创建 `begin_check`、注册 responder 后再放行任务体。
+- **UDP 替换时机**：新入站候选交换现在与 TCP 一致，在候选准备前先 `abort_responder`，避免旧检查在准备窗口内继续占用检查 socket / 探测循环叠加开销。
+- **TCP-only 反射点展示**：`p2p_display` 之前只看 `inband_reflector`（UDP 反射位），只带 `tcp://` listener 的反射点被显示成 `off`；改为 `inband_reflector || inband_tcp_reflector`，`passive` + TCP-only 反射点显示 `passive-reflector(tcp)`。
+- 补充回归测试：UDP 主动节点 designated-initiator 拒绝/接受、被动节点接受高 peer_id 主动方、做准备超时后冷却拦截重试（不再调用 prepare）；`P2pPolicy` 不一致构造防御；TCP-only 反射点与被动 TCP-only 反射点展示。

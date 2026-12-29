@@ -30,7 +30,8 @@ pub struct UdpPunchTaskInfo {
 /// Select peers to attempt an in-band UDP direct connection with.
 ///
 /// Rules (`docs/p2p-config-redesign.md` §2.3):
-/// - requires `mode` allowing direct and `udp_method = true`;
+/// - requires `initiates_udp()` (`mode` allows direct, not passive, and
+///   `udp_method = true`);
 /// - the peer must explicitly opt in (`support_inband_direct` + `inband_direct`)
 ///   and not advertise `disable_p2p`; public servers are never targets;
 /// - `preconnect = false` (default) only selects peers with recent outbound

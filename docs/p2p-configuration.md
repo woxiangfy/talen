@@ -98,7 +98,7 @@ udp_port_mapping = false
 p2p: mode=direct passive=false udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=true udp_listeners=1
 ```
 
-`peers` 表格里的 `p2p` 列给出每个节点自报的 `[p2p] mode`：`off`、`direct(udp)`、`passive(udp)`、`passive-reflector(udp)`、`reflector`、`both(udp)` 等；老版本节点（不支持带内直连）显示 `legacy`。它和 `direct` 列（当前是否真的直连）配合使用：`p2p=direct(...)` 却 `relay` 才说明打洞或反射点有问题；`legacy` 节点不会参与带内直连。`nat` 列已不再参与直连决策，只在 JSON 输出里保留兼容。
+`peers` 表格里的 `p2p` 列给出每个节点自报的 `[p2p] mode`：`off`、`direct(udp)`、`passive(udp)`、`passive-reflector(udp)`、`reflector`（仅配 `tcp://` listener 的反射点同样显示为 `reflector`，被动 TCP 反射点显示 `passive-reflector(tcp)`）、`both(udp)` 等；老版本节点（不支持带内直连）显示 `legacy`。它和 `direct` 列（当前是否真的直连）配合使用：`p2p=direct(...)` 却 `relay` 才说明打洞或反射点有问题；`legacy` 节点不会参与带内直连。`nat` 列已不再参与直连决策，只在 JSON 输出里保留兼容。
 
 - 没直连：两端是否都能接受该手段（主动端 `mode` 含 `direct`，被动端 `passive = true`，且同一手段都启用）、是否至少有一方是主动端（双方都被动不会发起）、网内是否有公网 `mode` 含 `reflector` 的节点且有与所用手段对应的可达 listener（UDP 需要 `udp://`，TCP 需要 `tcp://`）。
 - 混合版本：旧版本节点不理解 `direct_passive` 能力位，只会按旧规则由低 peer_id 发起；若旧版本主动节点 peer_id 更高、新版本被动节点 peer_id 更低，则旧节点不会发起，无法建立直连（回落中继）。反之旧节点低 peer_id 时可正常发起、新被动节点应答。

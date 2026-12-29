@@ -1434,6 +1434,16 @@ where
                 ));
             }
         }
+        // A responder request that already passed the guard and then fails
+        // during candidate preparation (timed out / errored) is a terminal
+        // failure for this peer, so it must enter the same cooldown as a failed
+        // check; `None` (no permit / locally unavailable) is a local control
+        // rejection and intentionally does not.
+        let note_prepare_failure = || {
+            if guard_enabled {
+                responder_guard.note_failure(owner, std::time::Instant::now());
+            }
+        };
         // This request supersedes any responder check still running for the
         // initiator (it is retrying with a new attempt). Stop the old check
         // before preparing candidates so it stops holding its candidate port
@@ -1457,9 +1467,11 @@ where
                 budget_ms = TCP_PREPARE_RPC_BUDGET.as_millis() as u64,
                 "tcp direct: preparing responder candidates exceeded RPC budget"
             );
+            note_prepare_failure();
             UdpHolePunchSignalError::Timeout
         })?
         .map_err(|error| {
+            note_prepare_failure();
             UdpHolePunchSignalError::RemoteRejected(format!(
                 "prepare tcp candidates failed: {error}"
             ))
@@ -1467,6 +1479,9 @@ where
         .ok_or_else(|| UdpHolePunchSignalError::RemoteRejected("tcp direct unavailable".into()))?;
         // A superseded client attempt may have finished while we prepared.
         if self.peer_source.has_direct_peer_connection(owner) {
+            if guard_enabled {
+                responder_guard.note_success(owner);
+            }
             return Err(UdpHolePunchSignalError::RemoteRejected(
                 "peer already connected".into(),
             ));
@@ -1494,6 +1509,10 @@ where
         let check_guard = self.coordinator.begin_check(owner);
         let task_coordinator = coordinator.clone();
         let peer_source_for_guard = self.peer_source.clone();
+        // Gate the spawned task until its responder registration is in place:
+        // an instantly finishing check must observe itself as the registered
+        // responder so its terminal state reaches the guard.
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
         // Spawn inside `self.tasks` (reaped in the background) so `stop()`
         // actually aborts and joins live responder checks, releasing their
         // candidate listeners, handshake tasks and concurrency permits. Check
@@ -1504,6 +1523,9 @@ where
                 None
             } else {
                 Some(tasks.spawn(async move {
+                    if start_rx.await.is_err() {
+                        return;
+                    }
                     let _permit = _permit;
                     let cancel = check_guard.cancel_token();
                     let result = run_tcp_check(
@@ -1559,6 +1581,7 @@ where
         };
         self.coordinator
             .register_responder(owner, attempt_key, abort_handle);
+        let _ = start_tx.send(());
         Ok(ExchangeDirectCandidatesResponse {
             attempt_id: local_attempt.attempt_id,
             token: local_attempt.token.to_vec(),

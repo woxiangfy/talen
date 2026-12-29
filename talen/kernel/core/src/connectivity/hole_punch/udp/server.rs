@@ -586,6 +586,25 @@ where
                 ));
             }
         }
+        // A responder request that already passed the guard and then fails
+        // during candidate preparation (timed out / errored) is a terminal
+        // failure for this peer, so it must enter the same cooldown as a failed
+        // check; otherwise a broken peer can keep driving expensive
+        // preparation up to the global bucket rate. Local control rejections
+        // (`None` = no permit / policy disabled) intentionally do not.
+        let note_prepare_failure = || {
+            if guard_enabled {
+                responder_guard.note_failure(owner, std::time::Instant::now());
+            }
+        };
+        // This request supersedes any responder check still running for the
+        // initiator (it is retrying with a new attempt). Stop the old check
+        // before preparing candidates so it stops holding its candidate socket
+        // and probe loop during preparation, matching the TCP responder path.
+        let coordinator = runtime.direct_check_coordinator();
+        if let Some(coordinator) = &coordinator {
+            coordinator.abort_responder(owner);
+        }
         let local = DirectAttemptId::random();
         let setup = tokio::time::timeout(
             DIRECT_PREPARE_RPC_BUDGET,
@@ -598,9 +617,13 @@ where
                 budget_ms = DIRECT_PREPARE_RPC_BUDGET.as_millis() as u64,
                 "in-band direct: preparing responder candidates exceeded RPC budget"
             );
+            note_prepare_failure();
             UdpHolePunchSignalError::Timeout
         })?
-        .map_err(Self::anyhow_to_signal_error)?;
+        .map_err(|error| {
+            note_prepare_failure();
+            Self::anyhow_to_signal_error(error)
+        })?;
         let Some(setup) = setup else {
             return Err(UdpHolePunchSignalError::RemoteRejected(
                 "in-band direct unavailable".into(),
@@ -609,6 +632,9 @@ where
         // A superseded client attempt may have finished while we were preparing.
         if runtime.has_direct_peer_connection(owner) {
             setup.socket.finish();
+            if guard_enabled {
+                responder_guard.note_success(owner);
+            }
             return Err(UdpHolePunchSignalError::RemoteRejected(
                 "peer already connected".into(),
             ));
@@ -618,13 +644,20 @@ where
         let transport_sink = self.common.transport_sink.clone();
         let runtime_for_guard = runtime.clone();
         let remote = request.local;
-        let coordinator = runtime.direct_check_coordinator();
         let task_coordinator = coordinator.clone();
         let attempt_key = local.attempt_id;
+        let check_guard = task_coordinator
+            .as_ref()
+            .map(|coordinator| coordinator.begin_check(owner));
+        // Gate the spawned task until its responder registration is in place:
+        // an instantly finishing check must observe itself as the registered
+        // responder so its terminal state reaches the guard, and a superseded
+        // attempt cannot race its replacement.
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
-            let check_guard = task_coordinator
-                .as_ref()
-                .map(|coordinator| coordinator.begin_check(owner));
+            if start_rx.await.is_err() {
+                return;
+            }
             let result = run_direct_attempt_with_guard(
                 local,
                 remote,
@@ -642,12 +675,7 @@ where
             if guard_enabled && still_current {
                 match &result {
                     Ok(true) => responder_guard.note_success(owner),
-                    Ok(false) => {
-                        if !runtime_for_guard.has_direct_peer_connection(owner) {
-                            responder_guard.note_failure(owner, std::time::Instant::now());
-                        }
-                    }
-                    Err(_) => {
+                    Ok(false) | Err(_) => {
                         if !runtime_for_guard.has_direct_peer_connection(owner) {
                             responder_guard.note_failure(owner, std::time::Instant::now());
                         }
@@ -676,6 +704,7 @@ where
         if let Some(coordinator) = coordinator {
             coordinator.register_responder(owner, attempt_key, handle.abort_handle());
         }
+        let _ = start_tx.send(());
         Ok(ExchangeDirectCandidatesResult {
             remote: local,
             candidates,
@@ -2745,6 +2774,8 @@ mod tests {
 
     struct DirectExchangeRuntime {
         coordinator: Arc<super::super::direct::DirectCheckCoordinator>,
+        initiates_inband_direct: bool,
+        local_peer_id: Option<crate::config::PeerId>,
         prepare_delay: Duration,
         prepare_calls: AtomicUsize,
         already_connected: AtomicBool,
@@ -2755,6 +2786,14 @@ mod tests {
     #[async_trait]
     impl UdpHolePunchRuntime for DirectExchangeRuntime {
         type Socket = MockSocket;
+
+        fn initiates_inband_direct(&self) -> bool {
+            self.initiates_inband_direct
+        }
+
+        fn local_peer_id(&self) -> Option<crate::config::PeerId> {
+            self.local_peer_id
+        }
 
         fn direct_check_coordinator(
             &self,
@@ -2853,8 +2892,17 @@ mod tests {
     }
 
     fn exchange_runtime() -> Arc<DirectExchangeRuntime> {
+        exchange_runtime_with(true, None)
+    }
+
+    fn exchange_runtime_with(
+        initiates_inband_direct: bool,
+        local_peer_id: Option<crate::config::PeerId>,
+    ) -> Arc<DirectExchangeRuntime> {
         Arc::new(DirectExchangeRuntime {
             coordinator: Arc::new(super::super::direct::DirectCheckCoordinator::new()),
+            initiates_inband_direct,
+            local_peer_id,
             prepare_delay: Duration::ZERO,
             prepare_calls: AtomicUsize::new(0),
             already_connected: AtomicBool::new(false),
@@ -2922,6 +2970,84 @@ mod tests {
             started.elapsed(),
             Duration::from_millis(DIRECT_PREPARE_RPC_BUDGET.as_millis() as u64)
         );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn exchange_direct_candidates_enforces_designated_initiator_for_active_nodes() {
+        // Active node (local id 2) rejects exchange from a non-designated
+        // higher owner and accepts the lower designated owner.
+        let active = exchange_runtime_with(true, Some(2));
+        let server = direct_exchange_server(active.clone());
+        server.start().await;
+        let rejected = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            9,
+            exchange_request("192.168.1.5"),
+        )
+        .await;
+        assert!(matches!(
+            rejected,
+            Err(UdpHolePunchSignalError::RemoteRejected(message))
+                if message == "peer is not the designated udp initiator"
+        ));
+        assert_eq!(active.prepare_calls.load(Ordering::SeqCst), 0);
+        let accepted = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            1,
+            exchange_request("192.168.1.5"),
+        )
+        .await;
+        assert!(accepted.is_ok());
+        assert_eq!(active.prepare_calls.load(Ordering::SeqCst), 1);
+        server.stop().await;
+
+        // Passive node (local id 2) accepts the exchange from any active
+        // owner, including a higher peer id.
+        let passive = exchange_runtime_with(false, Some(2));
+        let server = direct_exchange_server(passive.clone());
+        server.start().await;
+        let accepted = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            9,
+            exchange_request("192.168.1.5"),
+        )
+        .await;
+        assert!(accepted.is_ok());
+        assert_eq!(passive.prepare_calls.load(Ordering::SeqCst), 1);
+        server.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exchange_direct_candidates_prepare_failure_records_passive_cooldown() {
+        let mut passive = exchange_runtime_with(false, Some(2));
+        Arc::get_mut(&mut passive).unwrap().prepare_delay = Duration::from_secs(20);
+        let server = direct_exchange_server(passive.clone());
+        server.start().await;
+
+        let first = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            9,
+            exchange_request("192.168.1.5"),
+        )
+        .await;
+        assert_eq!(first.unwrap_err(), UdpHolePunchSignalError::Timeout);
+        assert_eq!(passive.prepare_calls.load(Ordering::SeqCst), 1);
+
+        // The failed preparation put peer 9 into cooldown, so the retry is
+        // rejected before touching candidate preparation again.
+        let second = UdpHolePunchInbound::exchange_direct_candidates(
+            &server,
+            9,
+            exchange_request("192.168.1.5"),
+        )
+        .await;
+        assert!(matches!(
+            second,
+            Err(UdpHolePunchSignalError::RemoteRejected(message))
+                if message == "peer recently failed direct check; responder cooldown active"
+        ));
+        assert_eq!(passive.prepare_calls.load(Ordering::SeqCst), 1);
         server.stop().await;
     }
 

@@ -338,13 +338,13 @@ where
                 let static_allowed = should_background_p2p_with_peer(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
-                    policy.allows_direct(),
+                    policy.initiates_direct(),
                     policy.preconnect,
                 );
                 let dynamic_allowed = should_try_p2p_with_peer(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
-                    policy.allows_direct(),
+                    policy.initiates_direct(),
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 route.peer_id != my_peer_id
                     && (static_allowed || dynamic_allowed)
