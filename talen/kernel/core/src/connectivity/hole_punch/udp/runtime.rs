@@ -717,6 +717,14 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         false
     }
 
+    /// Whether this node actually configures UDP port mapping (UPnP/NAT-PMP).
+    /// When disabled, a legacy peer's `prefer_port_mapping` request must not
+    /// keep creating fresh punch listeners: every new socket gets a new NAT
+    /// mapping port and the listener pool churns forever.
+    fn udp_port_mapping_active(&self) -> bool {
+        true
+    }
+
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>>;
 
     async fn bind_direct_connect_udp(&self) -> anyhow::Result<Arc<Self::Socket>> {

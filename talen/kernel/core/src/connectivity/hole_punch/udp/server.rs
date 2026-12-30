@@ -886,6 +886,11 @@ where
         force_new_listener: bool,
         prefer_port_mapping: bool,
     ) -> Option<SelectedUdpPunchListener<R::Socket>> {
+        // A legacy client always asks for port mapping; when this node has
+        // port mapping disabled no listener can ever get a lease. Honoring the
+        // hint would create a brand-new socket (and NAT mapping port) on every
+        // request, so treat it as a no-op and reuse a stable public listener.
+        let prefer_port_mapping = prefer_port_mapping && self.runtime.udp_port_mapping_active();
         let mut force_new_listener = force_new_listener;
 
         loop {
@@ -1487,6 +1492,7 @@ mod tests {
         learned_reflect_ipv4s: LearnedReflectEndpointIpv4s,
         reflector_health:
             Option<Arc<crate::connectivity::hole_punch::udp::ReflectorProbeHealthState>>,
+        port_mapping_active: bool,
     }
 
     impl MockRuntime {
@@ -1498,6 +1504,7 @@ mod tests {
                 tcp_listeners: Vec::new(),
                 learned_reflect_ipv4s: Default::default(),
                 reflector_health: None,
+                port_mapping_active: true,
             }
         }
 
@@ -1506,12 +1513,8 @@ mod tests {
             registry: Arc<InbandReflectRegistry>,
         ) -> Self {
             Self {
-                listeners: StdMutex::new(listeners.into()),
                 reflect: Some(registry),
-                tcp_reflect: None,
-                tcp_listeners: Vec::new(),
-                learned_reflect_ipv4s: Default::default(),
-                reflector_health: None,
+                ..Self::new(listeners)
             }
         }
 
@@ -1522,12 +1525,10 @@ mod tests {
             tcp_listeners: Vec<url::Url>,
         ) -> Self {
             Self {
-                listeners: StdMutex::new(listeners.into()),
                 reflect: Some(udp_registry),
                 tcp_reflect: Some(tcp_registry),
                 tcp_listeners,
-                learned_reflect_ipv4s: Default::default(),
-                reflector_health: None,
+                ..Self::new(listeners)
             }
         }
 
@@ -1536,15 +1537,17 @@ mod tests {
             registry: Arc<InbandReflectRegistry>,
         ) -> Self {
             Self {
-                listeners: StdMutex::new(listeners.into()),
                 reflect: Some(registry),
-                tcp_reflect: None,
-                tcp_listeners: Vec::new(),
-                learned_reflect_ipv4s: Default::default(),
                 reflector_health: Some(Arc::new(
                     crate::connectivity::hole_punch::udp::ReflectorProbeHealthState::new(),
                 )),
+                ..Self::new(listeners)
             }
+        }
+
+        fn with_port_mapping_active(mut self, active: bool) -> Self {
+            self.port_mapping_active = active;
+            self
         }
     }
 
@@ -1558,6 +1561,10 @@ mod tests {
 
         fn tcp_inband_reflect_registry(&self) -> Option<Arc<InbandReflectRegistry>> {
             self.tcp_reflect.clone()
+        }
+
+        fn udp_port_mapping_active(&self) -> bool {
+            self.port_mapping_active
         }
 
         async fn local_reflect_tcp_listeners(&self) -> Vec<url::Url> {
@@ -1781,6 +1788,32 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 10000))
         );
         assert!(common.find_listener(&selected.mapped_addr).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn select_listener_reuses_listener_when_port_mapping_disabled() {
+        let runtime = Arc::new(
+            MockRuntime::new(vec![
+                listener(10000, Vec::new()),
+                listener(10001, Vec::new()),
+            ])
+            .with_port_mapping_active(false),
+        );
+        let sink = Arc::new(MockSink::default());
+        let common = UdpHolePunchServerCommon::new(runtime.clone(), mock_stun(), sink);
+
+        let first = common.select_listener(false, true).await.unwrap();
+        let second = common.select_listener(false, true).await.unwrap();
+
+        assert_eq!(
+            first.mapped_addr,
+            SocketAddr::from(([203, 0, 113, 1], 10000))
+        );
+        assert_eq!(second.mapped_addr, first.mapped_addr);
+        // The second request must reuse the listener instead of burning a
+        // fresh socket (and new NAT mapping port) for a lease that can never
+        // exist while UDP port mapping is disabled.
+        assert_eq!(runtime.listeners.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

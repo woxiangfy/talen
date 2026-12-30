@@ -150,6 +150,35 @@ fn inband_probe_targets(listeners: &[url::Url], interface_ipv4s: &[Ipv4Addr]) ->
     inband_probe_targets_for("udp", listeners, interface_ipv4s)
 }
 
+/// Drop reflector interface IPv4s that belong to this node's own overlay /
+/// virtual networks: probing them traverses our TUN, so the reflector only
+/// observes the private overlay source instead of the public mapping.
+pub(crate) fn usable_reflect_probe_interface_ipv4s(
+    interface_ipv4s: &[Ipv4Addr],
+    is_virtual_ipv4: impl Fn(&Ipv4Addr) -> bool,
+) -> Vec<Ipv4Addr> {
+    interface_ipv4s
+        .iter()
+        .copied()
+        .filter(|ip| !is_virtual_ipv4(ip))
+        .collect()
+}
+
+/// Post-filter synthesized probe targets (e.g. concrete listener URL hosts
+/// that may still be inside a virtual network).
+pub(crate) fn filter_reflect_probe_targets(
+    targets: Vec<SocketAddr>,
+    is_virtual_ipv4: impl Fn(&Ipv4Addr) -> bool,
+) -> Vec<SocketAddr> {
+    targets
+        .into_iter()
+        .filter(|target| match target.ip() {
+            IpAddr::V4(ip) => !is_virtual_ipv4(&ip),
+            IpAddr::V6(_) => true,
+        })
+        .collect()
+}
+
 /// Try reflectors in preference order, up to [`INBAND_REFLECT_MAX_REFLECTORS`],
 /// stopping at the first successful observation.
 async fn try_inband_reflectors<F, Fut>(
@@ -214,6 +243,7 @@ async fn reflect_observe_via<S, G>(
     socket: &Arc<S>,
     signaling: &G,
     peer_id: crate::config::PeerId,
+    is_virtual_ipv4: impl Fn(&Ipv4Addr) -> bool,
 ) -> ReflectObserveOutcome
 where
     S: VirtualUdpSocket + 'static,
@@ -246,13 +276,19 @@ where
     if let Some(observed) = reply.observed {
         return classify_observed_addr(observed);
     }
-    let targets = inband_probe_targets(&reply.udp_listeners, &reply.interface_ipv4s);
+    let interface_ipv4s =
+        usable_reflect_probe_interface_ipv4s(&reply.interface_ipv4s, &is_virtual_ipv4);
+    let targets = filter_reflect_probe_targets(
+        inband_probe_targets(&reply.udp_listeners, &interface_ipv4s),
+        &is_virtual_ipv4,
+    );
     if targets.is_empty() {
         tracing::debug!(
             %peer_id,
             listeners = reply.udp_listeners.len(),
             interface_ipv4s = reply.interface_ipv4s.len(),
-            "in-band reflector returned no probe targets"
+            usable_interface_ipv4s = interface_ipv4s.len(),
+            "in-band reflector returned no usable probe targets (virtual targets filtered)"
         );
         return ReflectObserveOutcome::NoObservation {
             nonce,
@@ -1039,7 +1075,9 @@ where
         }
         let outcome = match tokio::time::timeout(
             INBAND_REFLECT_OBSERVE_TIMEOUT,
-            reflect_observe_via(socket, signaling, peer_id),
+            reflect_observe_via(socket, signaling, peer_id, |ip| {
+                self.peer_source.is_virtual_network_ipv4(ip)
+            }),
         )
         .await
         {
@@ -1498,7 +1536,13 @@ where
         host_ipv4s.sort_unstable();
         host_ipv4s.dedup();
         for ip in host_ipv4s {
-            if !interface_ipv4s.contains(&ip) {
+            // Only globally routable physical addresses are useful probe
+            // targets: private / overlay / virtual interface addresses would
+            // either be unreachable or reflect a non-public source back.
+            if is_public_unicast_reflector_ipv4(ip)
+                && !self.peer_source.is_virtual_network_ipv4(&ip)
+                && !interface_ipv4s.contains(&ip)
+            {
                 interface_ipv4s.push(ip);
             }
         }
@@ -1601,6 +1645,10 @@ where
 
     fn is_virtual_network_ipv4(&self, ip: &Ipv4Addr) -> bool {
         self.peer_source.is_virtual_network_ipv4(ip)
+    }
+
+    fn udp_port_mapping_active(&self) -> bool {
+        self.peer_source.p2p_policy().udp_port_mapping_active()
     }
 
     async fn prepare_direct_check(
@@ -2071,6 +2119,42 @@ mod tests {
             vec![
                 "10.0.0.2:11010".parse().unwrap(),
                 "198.51.100.10:11010".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn reflect_probe_targets_skip_virtual_addresses() {
+        let listeners: Vec<url::Url> = [
+            "udp://0.0.0.0:11010",
+            "udp://203.0.113.7:11010",
+            "udp://172.31.17.99:11010",
+        ]
+        .into_iter()
+        .map(|url| url.parse().unwrap())
+        .collect();
+        let interfaces = [
+            Ipv4Addr::new(172, 31, 17, 88), // talen TUN / virtual subnet
+            Ipv4Addr::new(203, 0, 113, 10), // physical / public interface
+            Ipv4Addr::new(192, 168, 1, 5),  // physical LAN interface
+        ];
+        let is_virtual = |ip: &Ipv4Addr| ip.octets()[..3] == [172, 31, 17];
+        let usable = usable_reflect_probe_interface_ipv4s(&interfaces, is_virtual);
+        assert_eq!(
+            usable,
+            vec![
+                Ipv4Addr::new(203, 0, 113, 10),
+                Ipv4Addr::new(192, 168, 1, 5)
+            ]
+        );
+        let targets =
+            filter_reflect_probe_targets(inband_probe_targets(&listeners, &usable), is_virtual);
+        assert_eq!(
+            targets,
+            vec![
+                "203.0.113.10:11010".parse::<SocketAddr>().unwrap(),
+                "192.168.1.5:11010".parse::<SocketAddr>().unwrap(),
+                "203.0.113.7:11010".parse::<SocketAddr>().unwrap(),
             ]
         );
     }

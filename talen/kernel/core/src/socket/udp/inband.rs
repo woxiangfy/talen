@@ -85,6 +85,35 @@ struct Claim {
     observed: Option<SocketAddr>,
 }
 
+/// Whether `addr` is a globally routable unicast endpoint, i.e. usable as a
+/// public mapping answer (mirrors the caller-side classification).
+fn is_globally_routable_unicast(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let ip = v4.ip();
+            let octets = ip.octets();
+            let shared_address_space = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            !(ip.is_unspecified()
+                || octets[0] == 0
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_link_local()
+                || ip.is_private()
+                || shared_address_space)
+        }
+        SocketAddr::V6(v6) => {
+            let ip = v6.ip();
+            let segments = ip.segments();
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xfe00) == 0xfc00)
+        }
+    }
+}
+
 /// Bounded, expiring table of reflection claims: `nonce -> (owner peer,
 /// observed source address)`. Shared by every UDP listener of one node and
 /// the node's `UdpHolePunchRpc` endpoint.
@@ -148,8 +177,11 @@ impl InbandReflectRegistry {
     }
 
     /// Record the source address a probe with `nonce` arrived from. Probes
-    /// whose nonce has no live claim are ignored. The first observation for a
-    /// claim wins so repeated probes do not make the answer flap.
+    /// whose nonce has no live claim are ignored. The first public observation
+    /// wins so repeated probes do not make the answer flap; a non-public
+    /// observation (e.g. a probe that reached us through the caller's overlay
+    /// / virtual interface) is upgraded when a globally routable probe from
+    /// the same caller arrives, so one misrouted probe cannot poison the claim.
     pub fn record_probe(&self, nonce: &InbandProbeNonce, src: SocketAddr) -> bool {
         self.record_probe_at(Instant::now(), nonce, src)
     }
@@ -163,8 +195,14 @@ impl InbandReflectRegistry {
             claims.remove(nonce);
             return false;
         }
-        if claim.observed.is_none() {
-            claim.observed = Some(src);
+        match claim.observed {
+            None => claim.observed = Some(src),
+            Some(existing)
+                if !is_globally_routable_unicast(existing) && is_globally_routable_unicast(src) =>
+            {
+                claim.observed = Some(src);
+            }
+            Some(_) => {}
         }
         true
     }
@@ -307,6 +345,27 @@ mod tests {
         assert!(!registry.register_at(now, nonce, 11, 500));
         assert!(registry.record_probe_at(now, &nonce, addr(9999)));
         assert_eq!(registry.lookup_at(now, &nonce, 10), Some(addr(4000)));
+    }
+
+    #[test]
+    fn public_observation_upgrades_non_public_observation() {
+        let now = Instant::now();
+        let registry = InbandReflectRegistry::new();
+        let nonce = [4u8; INBAND_PROBE_NONCE_LEN];
+        assert!(registry.register_at(now, nonce, 10, 500));
+        let overlay = "172.31.17.88:61828".parse::<SocketAddr>().unwrap();
+        let public = addr(4000);
+        // A probe that looped through the caller's overlay arrives first and
+        // must not permanently poison the claim.
+        assert!(registry.record_probe_at(now, &nonce, overlay));
+        assert_eq!(registry.lookup_at(now, &nonce, 10), Some(overlay));
+        assert!(registry.record_probe_at(now, &nonce, public));
+        assert_eq!(registry.lookup_at(now, &nonce, 10), Some(public));
+        // Once a public observation is recorded later probes (public or not)
+        // do not make the answer flap.
+        assert!(registry.record_probe_at(now, &nonce, addr(9999)));
+        assert!(registry.record_probe_at(now, &nonce, overlay));
+        assert_eq!(registry.lookup_at(now, &nonce, 10), Some(public));
     }
 
     #[test]

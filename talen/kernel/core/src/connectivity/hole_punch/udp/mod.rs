@@ -12,8 +12,9 @@ mod socket_array;
 mod task;
 
 pub(crate) use binding::{
-    CoreUdpHolePunchService, host_candidate_ipv4s, inband_probe_targets_for,
-    is_public_unicast_observed_addr,
+    CoreUdpHolePunchService, filter_reflect_probe_targets, host_candidate_ipv4s,
+    inband_probe_targets_for, is_public_unicast_observed_addr,
+    usable_reflect_probe_interface_ipv4s,
 };
 pub(crate) use client::{
     UdpBothEasySymPunchClient, UdpHolePunchClientError, UdpHolePunchClientResult,

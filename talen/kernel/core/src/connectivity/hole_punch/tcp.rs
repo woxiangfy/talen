@@ -41,10 +41,11 @@ use crate::{
                 NONPUBLIC_REFLECT_COOLDOWN, NonPublicReflectCooldown, PeerCheckGuard,
                 PunchFailureLog, ReflectProbe, ReflectProbeResult, ReflectorProbeBreaker,
                 UdpHolePunchSignalError, candidate_priority, direct_candidate_from_rpc,
-                direct_candidate_to_rpc, filter_virtual_host_candidates, host_candidate_ipv4s,
-                inband_probe_targets_for, is_public_unicast_observed_addr, map_rpc_error,
-                sanitize_direct_candidates, should_blacklist_signal_error,
-                signal_error_to_rpc_error,
+                direct_candidate_to_rpc, filter_reflect_probe_targets,
+                filter_virtual_host_candidates, host_candidate_ipv4s, inband_probe_targets_for,
+                is_public_unicast_observed_addr, map_rpc_error, sanitize_direct_candidates,
+                should_blacklist_signal_error, signal_error_to_rpc_error,
+                usable_reflect_probe_interface_ipv4s,
             },
         },
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrade, ServerProtocolUpgrader},
@@ -509,14 +510,21 @@ where
     if let Some(observed) = reply.observed {
         return classify_tcp_observed(observed);
     }
-    let mut targets = tcp_reflect_probe_targets(&reply.tcp_listeners, &reply.interface_ipv4s);
+    let interface_ipv4s = usable_reflect_probe_interface_ipv4s(&reply.interface_ipv4s, |ip| {
+        peer_source.is_virtual_network_ipv4(ip)
+    });
+    let mut targets = filter_reflect_probe_targets(
+        tcp_reflect_probe_targets(&reply.tcp_listeners, &interface_ipv4s),
+        |ip| peer_source.is_virtual_network_ipv4(ip),
+    );
     targets.truncate(TCP_REFLECT_MAX_TARGETS);
     if targets.is_empty() {
         tracing::debug!(
             %peer_id,
             tcp_listeners = reply.tcp_listeners.len(),
             interface_ipv4s = reply.interface_ipv4s.len(),
-            "tcp reflector returned no probe targets"
+            usable_interface_ipv4s = interface_ipv4s.len(),
+            "tcp reflector returned no usable probe targets (virtual targets filtered)"
         );
         return TcpReflectOutcome::NoObservation("reflector returned no TCP probe targets");
     }
