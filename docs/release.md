@@ -57,10 +57,10 @@ manifest 版本推导出 tag，不存在时由 `preflight` 自动创建并推送
 
 | 平台 | 文件 | 内容 |
 | --- | --- | --- |
-| Windows x86_64 | `talen-<version>-windows-x86_64.zip` | `tl.exe`（full）、`wintun.dll`、`wintun-LICENSE.txt`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
-| Windows x86_64 | `talen-mini-<version>-windows-x86_64.zip` | `tlm.exe`（mini，无 `ui` 特性）、`wintun.dll`、`wintun-LICENSE.txt`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
-| Linux x86_64 | `talen-<version>-linux-x86_64-musl.tar.gz` | `tl`（full）、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
-| Linux x86_64 | `talen-mini-<version>-linux-x86_64-musl.tar.gz` | `tlm`（mini，无 `ui` 特性）、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Windows x86_64 | `talen-<version>-windows-x86_64.zip` | `tl.exe`（full）、`config.example.toml`、`wintun.dll`、`wintun-LICENSE.txt`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Windows x86_64 | `talen-mini-<version>-windows-x86_64.zip` | `tlm.exe`（mini，无 `ui` 特性）、`config.example.toml`、`wintun.dll`、`wintun-LICENSE.txt`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Linux x86_64 | `talen-<version>-linux-x86_64-musl.tar.gz` | `tl`（full）、`config.example.toml`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
+| Linux x86_64 | `talen-mini-<version>-linux-x86_64-musl.tar.gz` | `tlm`（mini，无 `ui` 特性）、`config.example.toml`、`BUILD-INFO.txt`、`LICENSE`、`NOTICE` |
 
 - 两个变体用**两次构建**产出：`tl` 用默认特性（含 `ui`），`tlm` 用
   `--no-default-features`，否则 mini 包里会带着用不到的管理页代码。构建共用

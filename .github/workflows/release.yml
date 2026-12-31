@@ -374,6 +374,7 @@ jobs:
           for stage in "$full" "$mini"; do
             if [ -f LICENSE ]; then cp LICENSE "$stage/"; fi
             if [ -f NOTICE ]; then cp NOTICE "$stage/"; fi
+            if [ -f config.example.toml ]; then cp config.example.toml "$stage/"; fi
           done
 
           {
@@ -382,7 +383,7 @@ jobs:
             printf 'platform: %s (musl, statically linked, LTO, stripped)\n' "$PLATFORM"
             printf 'commit: %s\n' "$COMMIT"
             printf 'built: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            printf 'contents: tl\n'
+            printf 'contents: tl, config.example.toml\n'
             printf 'run: ./tl --help   # full 需要 root 或 CAP_NET_ADMIN\n'
           } > "$full/BUILD-INFO.txt"
 
@@ -392,7 +393,7 @@ jobs:
             printf 'platform: %s (musl, statically linked, LTO, stripped)\n' "$PLATFORM"
             printf 'commit: %s\n' "$COMMIT"
             printf 'built: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            printf 'contents: tlm\n'
+            printf 'contents: tlm, config.example.toml\n'
             printf 'run: ./tlm --help   # mini 需要 root 或 CAP_NET_ADMIN\n'
           } > "$mini/BUILD-INFO.txt"
 
@@ -435,6 +436,7 @@ jobs:
             Copy-Item 'talen/kernel/native/third_party/WINTUN-LICENSE.txt' "$stage/wintun-LICENSE.txt"
             if (Test-Path 'LICENSE') { Copy-Item 'LICENSE' "$stage/" }
             if (Test-Path 'NOTICE') { Copy-Item 'NOTICE' "$stage/" }
+            if (Test-Path 'config.example.toml') { Copy-Item 'config.example.toml' "$stage/" }
           }
 
           # Run the shipped binaries, from the staged directory, through the
@@ -472,7 +474,7 @@ jobs:
             "platform: $env:PLATFORM (MSVC, static CRT, LTO, stripped)",
             "commit: $env:COMMIT",
             "built: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
-            "contents: tl.exe, wintun.dll (real TUN adapter; must stay next to the exe), wintun-LICENSE.txt"
+            "contents: tl.exe, config.example.toml, wintun.dll (real TUN adapter; must stay next to the exe), wintun-LICENSE.txt"
           ) -join "`n" | Set-Content -Encoding utf8 "$full/BUILD-INFO.txt"
 
           @(
@@ -481,7 +483,7 @@ jobs:
             "platform: $env:PLATFORM (MSVC, static CRT, LTO, stripped)",
             "commit: $env:COMMIT",
             "built: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
-            "contents: tlm.exe, wintun.dll (real TUN adapter; must stay next to the exe), wintun-LICENSE.txt"
+            "contents: tlm.exe, config.example.toml, wintun.dll (real TUN adapter; must stay next to the exe), wintun-LICENSE.txt"
           ) -join "`n" | Set-Content -Encoding utf8 "$mini/BUILD-INFO.txt"
 
           foreach ($stage in @($full, $mini)) {

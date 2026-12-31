@@ -1,0 +1,141 @@
+# Talen 配置文件模板（单实例模式）
+#
+# 使用方法：
+#   1. 复制本文件为 config.toml，放到 tl.exe / tlm.exe 同目录（或通过 --config 指定路径）
+#   2. 按注释修改 instance_name / hostname / ipv4 / network_name / network_secret 等占位值
+#   3. 需要多实例时见文件末尾的 manifest 模式说明
+#
+# 说明：
+#   - 本模板只写常用字段，省略的字段使用内置默认值
+#   - 字符串值支持环境变量展开：${VAR} 或 ${VAR:-默认值}
+#   - 修改配置后需重启节点（或 service restart）生效
+#   - 以 # 开头的整段示例需要取消注释后才会生效；顶层字段（如 routes、instance）必须写在任何 [section] 之前
+
+# ===== 基础设置 =====
+instance_name = "node-a"        # 实例名，多实例场景用于区分实例
+hostname = "node-a"              # 节点主机名，参与路由与查询展示
+ipv4 = "10.144.144.1/24"         # 本机虚拟 IPv4；同网段内各节点不能重复
+# ipv6 = "fd12:3456::1/64"       # 可选：虚拟 IPv6
+
+# 监听地址：tcp/udp 用于节点间组网；需要 UDP 直连时保留 udp://
+listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
+
+# 可选：声明对外公布的监听地址（NAT / 端口映射场景，需填写对端可达的公网地址）
+# mapped_listeners = ["tcp://203.0.113.1:11010", "udp://203.0.113.1:11010"]
+
+# ===== 网络身份（同一网络的所有节点必须一致）=====
+[network_identity]
+network_name = "talen-network"
+# 请替换为至少 16 位随机字符串，不要提交到代码库或外泄
+network_secret = "replace-with-a-random-secret-at-least-16-chars"
+
+# ===== 主动连接的对端（可按需增加多个 [[peer]] 段）=====
+# [[peer]]
+# uri = "tcp://10.0.0.2:11010"   # 对端地址，支持 tcp:// / udp:// / ws:// 等
+
+# ===== 通用开关 =====
+[flags]
+no_tun = false                   # true = 不创建虚拟网卡（仅控制面/中继测试，普通用户可运行）；false 需管理员权限 + wintun.dll
+bind_device = true               # 是否绑定物理网卡；无网卡测试环境建议 false
+mtu = 1380                       # 虚拟网卡 MTU；真实网卡模式不要超过链路 MTU
+# dev_name = "et_talen"          # 虚拟网卡名；留空自动分配 et_1、et_2…
+# enable_encryption = true       # 节点间传输加密，默认开启
+# encryption_algorithm = "aes-gcm"
+# data_compress_algo = "None"    # None / Zstd / Lzo
+# enable_ipv6 = true
+# latency_first = false
+# relay_network_whitelist = "*"
+# relay_all_peer_rpc = false
+# disable_relay_data = false
+# enable_udp_fec = false
+
+# ===== 直连 / 打洞（默认关闭）=====
+[p2p]
+mode = "off"                     # off | direct | reflector | both；off = 只做主动连接/中继，不参与直连
+# 需要直连时：
+#   - 想互连的节点（双方）写 mode = "direct"
+#   - 网内至少一台公网节点写 mode = "reflector"；UDP 需可达的 udp:// listener，TCP 打洞还需 tcp:// listener
+# 可选行为开关（详见 docs/p2p-configuration.md）：
+# passive = false                # 只被动接受入站打洞，不主动发起；仅可与 mode="off"/"reflector" 搭配
+# udp_method = true              # 允许 UDP 直连（默认）
+# tcp_method = false             # 允许 TCP 打洞
+# preconnect = false             # true = 后台为所有可用对端预建连
+# fallback = true                # 直连不可用时回落中继；false 则丢弃
+# udp_port_mapping = true        # 允许 UPnP-IGD / NAT-PMP 自动端口映射
+# reflector_public_ip_urls = ["https://api.example.com/ip"]   # 仅 reflector/both 可用，最多 4 个
+
+# ===== 端到端加密（默认关闭）=====
+[e2e]
+require = false                  # true = 启用；要求 network_secret 非空，且对端也支持该能力
+# algorithms = ["aes-256-gcm", "aes-128-gcm"]   # 算法优先级；两侧无交集时拒绝通信
+# session_max_lifetime_sec = 3600
+# rekey_grace_sec = 30
+# compress_min_payload_bytes = 256
+# pending_queue_max_packets = 16
+# pending_queue_max_bytes = 65536
+# pending_queue_ttl_ms = 2000
+
+# ===== 节点本地卡准入（默认关闭）=====
+[access_control]
+require_card = false             # 作为连接接受方时，要求对端出示本节点签发的卡
+verify_card_on_outbound = false  # 作为主动拨号方时，也要求对端出示本节点签发的卡
+# card_store_file = "access-cards.json"   # 启用任一策略时必须配置；相对路径按实例配置文件目录解析
+
+# ===== 日志（仅入口 config.toml 生效，重启生效）=====
+[console_logger]
+level = "info"                   # off / error / warn / info / debug / trace
+
+[file_logger]
+level = "info"                   # off = 不写文件、不建目录
+# dir = "logs"                   # 缺省：config.toml 所在目录；相对路径相对 config.toml 所在目录
+# file = "talen.log"             # 缺省：talen.log；非默认 pipe 时为 talen-<pipe>.log
+# size_mb = 100                  # 单文件上限（>= 1）
+# count = 10                     # 保留的滚动文件数（>= 1）
+
+# ===== 可选：额外路由 / 出口节点（顶层字段，取消注释后需移到文件顶部）=====
+# routes = ["192.168.0.0/16"]
+# exit_nodes = ["203.0.113.10"]
+
+# ===== 可选：子网代理（把其它网段经由本节点转发）=====
+# [[proxy_network]]
+# cidr = "192.168.1.0/24"
+# allow = ["tcp", "udp", "icmp"]        # 可限制允许的协议；省略表示不限制
+# mapped_cidr = "10.147.223.0/24"       # 可选：映射为另一个同前缀长度网段
+
+# ===== 可选：端口转发 =====
+# [[port_forward]]
+# bind_addr = "0.0.0.0:11011"
+# dst_addr = "10.144.144.2:3389"
+# proto = "tcp"                         # tcp / udp
+
+# ===== 可选：SOCKS5 代理（顶层字段，取消注释后需移到文件顶部）=====
+# socks5_proxy = "socks5://0.0.0.0:1080"
+
+# ===== 可选：VPN 门户（WireGuard 客户端接入）=====
+# [vpn_portal_config]
+# enabled = true
+# wireguard_listen = "0.0.0.0:51820"
+# wireguard_private_key = "replace-with-wireguard-private-key"
+# [[vpn_portal_config.clients]]
+# name = "alice"
+# virtual_ip = "10.144.144.10/24"
+# groups = ["staff"]
+
+# ===== 可选：静态 DNS 记录 =====
+# [dns]
+# domain = "mesh.test"
+# [[dns.zone]]
+# origin = "records.test"
+# records = [
+#   { name = "nas", type = "A", value = "192.0.2.10" },
+# ]
+
+# ===== 多实例（manifest）模式说明 =====
+# 入口 config.toml 只保留 instance 清单与日志段（不能同时写任何网络字段）：
+#   instance = ["a.toml", "b.toml"]
+#   [console_logger]
+#   level = "info"
+#   [file_logger]
+#   level = "info"
+# 每个条目是一份完整的单实例网络配置文件（不含日志段），必须显式写非空且互不重复的 instance_name。
+# 条目相对 config.toml 所在目录解析；实例文件内的相对路径字段（如 card_store_file）相对该实例文件自身目录解析。

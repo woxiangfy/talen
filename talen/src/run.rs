@@ -438,6 +438,37 @@ mod tests {
     }
 
     #[test]
+    fn example_config_template_loads_through_startup_path() {
+        use talen_native::common::config::ConfigLoader as _;
+
+        let path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.example.toml");
+        let (prepared, instances) = prepare(&options(path, LogOverrides::default())).unwrap();
+
+        assert_eq!(prepared.entry.mode(), entry::EntryMode::Single);
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].instance_name, "node-a");
+        let config = &instances[0].config;
+        assert_eq!(config.get_ipv4().unwrap().to_string(), "10.144.144.1/24");
+        assert_eq!(config.get_listener_uris().len(), 2);
+        assert_eq!(
+            config
+                .get_p2p_config()
+                .unwrap()
+                .mode
+                .map(|mode| mode.as_str()),
+            Some("off")
+        );
+        assert!(!config.get_e2e_config().require);
+        let access_control = config.get_access_control().unwrap();
+        assert!(!access_control.require_card);
+        assert!(!access_control.verify_card_on_outbound);
+        let flags = config.get_flags();
+        assert_eq!(flags.mtu, 1380);
+        assert!(!flags.no_tun);
+    }
+
+    #[test]
     fn prepare_resolves_single_config_and_logging_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");

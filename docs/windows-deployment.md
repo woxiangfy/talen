@@ -50,6 +50,7 @@
 C:\talen\
 ├─ tl.exe               # full 版本
 ├─ tlm.exe          # mini 版本（二选一即可）
+├─ config.example.toml     # 配置模板（随发布包提供，字段与默认值说明见注释）
 ├─ config.toml             # 节点配置
 ├─ talen.log               # 运行日志（默认自动写入，滚动 100 MB × 10 个）
 ├─ talen.ui.token          # full 的管理页 token（运行期间生成，权限受限，退出时删除）
@@ -69,7 +70,7 @@ C:\talen\
 
 ### 4.1 准备配置
 
-新建 `C:\talen\config.toml`：
+发布包内自带 `config.example.toml`（完整字段模板与注释说明），可复制为 `config.toml` 后修改；也可以直接新建 `C:\talen\config.toml`，最小配置如下：
 
 ```toml
 instance_name = "node-a"
