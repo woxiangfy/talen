@@ -18,6 +18,7 @@ use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
+use zeroize::Zeroize as _;
 
 use super::conn::peer_conn::PeerConnId;
 use crate::config::PeerId;
@@ -79,6 +80,12 @@ pub struct IssuedCard {
     pub last_used_at: Option<i64>,
 }
 
+impl Drop for IssuedCard {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundCard {
     pub issuer_id: Uuid,
@@ -90,6 +97,12 @@ pub struct OutboundCard {
     /// Display/ordering hint only; the issuer validates expiry.
     pub issuer_expires_at: Option<i64>,
     pub imported_at: i64,
+}
+
+impl Drop for OutboundCard {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -213,10 +226,15 @@ fn encode_secret(secret: &[u8; SECRET_LEN]) -> String {
 /// Decodes a stored card secret (Base64URL -> 32 raw bytes) for proof
 /// computation and outbound-card use.
 pub(crate) fn decode_secret(secret: &str) -> anyhow::Result<[u8; SECRET_LEN]> {
-    let bytes = URL_SAFE_NO_PAD.decode(secret)?;
-    let bytes: [u8; SECRET_LEN] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("card secret must be 32 bytes"))?;
+    let mut decoded = URL_SAFE_NO_PAD.decode(secret)?;
+    let bytes: [u8; SECRET_LEN] = match decoded.as_slice().try_into() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            decoded.zeroize();
+            return Err(anyhow::anyhow!("card secret must be 32 bytes"));
+        }
+    };
+    decoded.zeroize();
     Ok(bytes)
 }
 
@@ -360,16 +378,20 @@ impl AccessCardManager {
                 state.last_persisted_at = now;
                 Ok(state)
             }
-            Some(serialized) => {
-                let file: CardStoreFile = serde_json::from_str(&serialized)?;
+            Some(mut serialized) => {
+                let parsed: Result<CardStoreFile, _> = serde_json::from_str(&serialized);
+                serialized.zeroize();
+                let file = parsed?;
                 if file.version != CARD_STORE_VERSION {
                     anyhow::bail!("unsupported card store version {}", file.version);
                 }
                 for card in &file.issued_cards {
-                    decode_secret(&card.secret)?;
+                    let mut secret = decode_secret(&card.secret)?;
+                    secret.zeroize();
                 }
                 for card in &file.outbound_cards {
-                    decode_secret(&card.secret)?;
+                    let mut secret = decode_secret(&card.secret)?;
+                    secret.zeroize();
                 }
                 let mut state = CardStoreState {
                     issuer_id: file.issuer_id,
@@ -434,9 +456,14 @@ impl AccessCardManager {
         state: &mut CardStoreState,
         storage: &Arc<dyn AccessCardStorage>,
     ) -> Result<(), String> {
+        let mut serialized = String::new();
         let result = serde_json::to_string(&Self::state_to_file(state))
             .map_err(anyhow::Error::from)
-            .and_then(|serialized| storage.store(&serialized));
+            .and_then(|json| {
+                serialized = json;
+                storage.store(&serialized)
+            });
+        serialized.zeroize();
         match result {
             Ok(()) => {
                 state.dirty = false;
@@ -492,16 +519,19 @@ impl AccessCardManager {
         }
         let mut secret = [0u8; SECRET_LEN];
         rand::rng().fill_bytes(&mut secret);
+        let encoded_secret = encode_secret(&secret);
         let card_id = Uuid::new_v4();
         let now = current_unix_timestamp();
         let mut state = self.state.lock().unwrap();
         let issuer_id = state.issuer_id;
+        let mut token = encode_card_token(issuer_id, card_id, &secret, expires_at);
+        secret.zeroize();
         state.issued.insert(
             card_id,
             IssuedCard {
                 card_id,
                 label: label.trim().to_owned(),
-                secret: encode_secret(&secret),
+                secret: encoded_secret,
                 expires_at,
                 state: CardState::Active,
                 created_at: now,
@@ -512,12 +542,13 @@ impl AccessCardManager {
         );
         if let Err(error) = Self::try_persist_locked(&mut state, &self.storage) {
             state.issued.remove(&card_id);
+            token.zeroize();
             return Err(format!("failed to persist access card: {error}"));
         }
         Ok(IssuedCardToken {
             issuer_id,
             card_id,
-            token: encode_card_token(issuer_id, card_id, &secret, expires_at),
+            token,
         })
     }
 
@@ -680,17 +711,21 @@ impl AccessCardManager {
     /// secret is rejected instead of silently overwriting.
     pub fn import_outbound_card(&self, token: &str, label: Option<String>) -> Result<Uuid, String> {
         self.ensure_storage_available().map_err(|e| e.to_string())?;
-        let (issuer_id, card_id, secret, issuer_expires_at) = parse_card_token(token)?;
-        let encoded_secret = encode_secret(&secret);
+        let (issuer_id, card_id, mut secret, issuer_expires_at) = parse_card_token(token)?;
+        let mut encoded_secret = encode_secret(&secret);
+        secret.zeroize();
         let mut state = self.state.lock().unwrap();
         if issuer_id == state.issuer_id {
+            encoded_secret.zeroize();
             return Err("cannot import a card issued by this node".to_owned());
         }
         let key = (issuer_id, card_id);
         if let Some(existing) = state.outbound.get(&key) {
             if existing.secret == encoded_secret {
+                encoded_secret.zeroize();
                 return Ok(card_id);
             }
+            encoded_secret.zeroize();
             return Err(format!(
                 "outbound card {issuer_id}/{card_id} already imported with a different secret"
             ));
@@ -793,10 +828,12 @@ impl AccessCardManager {
                     fixated_expired = true;
                 }
             } else {
-                let Ok(secret) = decode_secret(&card.secret) else {
+                let Ok(mut secret) = decode_secret(&card.secret) else {
                     return Err(CardVerifyError::Rejected(REASON_INVALID_PROOF));
                 };
-                if !verify_card_proof_constant_time(&secret, ctx, proof) {
+                let proof_valid = verify_card_proof_constant_time(&secret, ctx, proof);
+                secret.zeroize();
+                if !proof_valid {
                     return Err(CardVerifyError::Rejected(REASON_INVALID_PROOF));
                 }
                 if card.last_used_at != Some(now) {

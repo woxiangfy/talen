@@ -19,6 +19,7 @@ use tokio::{sync::broadcast, task::JoinSet};
 use uuid::Uuid;
 
 use tracing::Instrument;
+use zeroize::Zeroize as _;
 
 use crate::foundation::time::{Duration, timeout};
 
@@ -941,9 +942,9 @@ impl PeerConn {
 
     /// Receives the next card-auth packet, dropping anything else that may
     /// arrive while the connection is not yet registered.
-    async fn recv_card_auth_packet(&self) -> Result<ZCPacket, Error> {
-        let mut locked = self.recv.lock().await;
-        let recv = locked.as_mut().unwrap();
+    async fn recv_card_auth_packet(
+        recv: &mut Pin<Box<dyn ZCPacketStream>>,
+    ) -> Result<ZCPacket, Error> {
         loop {
             let Some(ret) = recv.next().await else {
                 return Err(Error::WaitRespError(
@@ -987,6 +988,19 @@ impl PeerConn {
     /// Caller responsibility: only invoke for same-network, non-attached
     /// connections (foreign/attached ring are exempt, see plan section 4.4).
     pub(crate) async fn run_card_auth(&mut self) -> Result<Option<Uuid>, Error> {
+        // Take the stream out of the slot for the whole auth phase so no
+        // mutex guard is held across the per-round `recv.next().await`
+        // timeouts above.
+        let mut recv = self.recv.lock().await.take().unwrap();
+        let ret = self.run_card_auth_with_stream(&mut recv).await;
+        *self.recv.lock().await = Some(recv);
+        ret
+    }
+
+    async fn run_card_auth_with_stream(
+        &mut self,
+        recv: &mut Pin<Box<dyn ZCPacketStream>>,
+    ) -> Result<Option<Uuid>, Error> {
         let is_client = self.is_client.unwrap_or(true);
         let local_challenges = self.context.access_control().is_some_and(|policy| {
             if is_client {
@@ -1092,7 +1106,7 @@ impl PeerConn {
             if wait.is_zero() {
                 continue;
             }
-            let pkt = match timeout(wait, self.recv_card_auth_packet()).await {
+            let pkt = match timeout(wait, Self::recv_card_auth_packet(&mut *recv)).await {
                 Ok(Ok(pkt)) => pkt,
                 Ok(Err(e)) => return Err(e),
                 Err(_) => continue,
@@ -1254,7 +1268,7 @@ impl PeerConn {
                             .await?;
                         }
                         Some(card) => {
-                            let secret = decode_secret(&card.secret).map_err(|_| {
+                            let mut secret = decode_secret(&card.secret).map_err(|_| {
                                 Error::WaitRespError("corrupted outbound card secret".to_owned())
                             })?;
                             let ctx = CardProofContext {
@@ -1266,6 +1280,7 @@ impl PeerConn {
                                 challenge,
                             };
                             let proof = compute_card_proof(&secret, &ctx);
+                            secret.zeroize();
                             last_answered_card = Some(card.card_id);
                             self.send_card_packet(
                                 CardAuthResponsePb {
