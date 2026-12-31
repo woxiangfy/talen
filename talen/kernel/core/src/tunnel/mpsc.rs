@@ -17,7 +17,10 @@ use tokio::{
 };
 
 use crate::{
-    foundation::time::{Instant, timeout},
+    foundation::{
+        stats::CounterHandle,
+        time::{Instant, timeout},
+    },
     packet::{PacketType, ZCPacket},
     peers::traffic_metrics::{TrafficKind, traffic_kind},
     proto::common::TunnelInfo,
@@ -260,14 +263,32 @@ pub struct MpscTunnel<T> {
 
 impl<T: Tunnel> MpscTunnel<T> {
     pub fn new(tunnel: T, send_timeout: Option<Duration>) -> Self {
-        Self::new_inner(tunnel, send_timeout, MpscTunnelReceiver::channel(false))
+        Self::new_inner(
+            tunnel,
+            send_timeout,
+            MpscTunnelReceiver::channel(false),
+            None,
+            None,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_peer_conn(tunnel: T, send_timeout: Duration) -> Self {
+        Self::new_peer_conn_with(tunnel, send_timeout, None, None)
+    }
+
+    pub(crate) fn new_peer_conn_with(
+        tunnel: T,
+        send_timeout: Duration,
+        drop_counter: Option<CounterHandle>,
+        on_close: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         Self::new_inner(
             tunnel,
             Some(send_timeout),
             MpscTunnelReceiver::channel(true),
+            drop_counter,
+            on_close,
         )
     }
 
@@ -275,11 +296,13 @@ impl<T: Tunnel> MpscTunnel<T> {
         tunnel: T,
         send_timeout: Option<Duration>,
         (tx, mut rx): (MpscTunnelSender, MpscTunnelReceiver),
+        drop_counter: Option<CounterHandle>,
+        on_close: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let (stream, mut sink) = tunnel.split();
 
         let task = tokio::spawn(async move {
-            let mut drop_log = PacketDropLog::new();
+            let mut drop_log = PacketDropLog::with_counter(drop_counter);
             loop {
                 if let Err(e) =
                     Self::forward_one_round(&mut rx, &mut sink, send_timeout, &mut drop_log).await
@@ -290,6 +313,12 @@ impl<T: Tunnel> MpscTunnel<T> {
             }
             rx.close();
             drop(rx);
+            // The writer owns the only long-lived sink; when it stops, the
+            // connection can never send again. Tell the peer connection right
+            // away instead of waiting for the next send/ping to discover it.
+            if let Some(on_close) = on_close {
+                on_close();
+            }
             let close_ret = timeout(Duration::from_secs(5), sink.close()).await;
             tracing::warn!(?close_ret, "mpsc close sink");
         });
@@ -784,7 +813,17 @@ mod tests {
                 TunnelError::ExceedMaxPacketSize(64, 128),
             ],
         );
-        let mut tunnel = MpscTunnel::new_peer_conn(tunnel, Duration::from_secs(7));
+        let stats = crate::foundation::stats::StatsManager::new();
+        let dropped = stats.get_counter(
+            crate::foundation::stats::MetricName::PeerSinkDropped,
+            crate::foundation::stats::LabelSet::new(),
+        );
+        let mut tunnel = MpscTunnel::new_peer_conn_with(
+            tunnel,
+            Duration::from_secs(7),
+            Some(dropped.clone()),
+            None,
+        );
         let sender = tunnel.get_sink();
 
         let payloads: [&[u8]; 4] = [b"drop-full", b"drop-invalid", b"drop-oversize", b"kept"];
@@ -806,6 +845,7 @@ mod tests {
             accepted_rx.try_recv().is_err(),
             "rejected packets must not reach the transport"
         );
+        assert_eq!(dropped.get(), 3);
 
         sender
             .send(ZCPacket::new_with_payload(b"after"))
@@ -825,7 +865,16 @@ mod tests {
     async fn transport_level_sink_error_closes_the_tunnel() {
         let (accepted_tx, _accepted_rx) = tokio::sync::mpsc::unbounded_channel();
         let tunnel = RejectingTunnel::new(accepted_tx, vec![TunnelError::Shutdown]);
-        let mut tunnel = MpscTunnel::new_peer_conn(tunnel, Duration::from_secs(7));
+        let writer_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed_flag = writer_closed.clone();
+        let mut tunnel = MpscTunnel::new_peer_conn_with(
+            tunnel,
+            Duration::from_secs(7),
+            None,
+            Some(Arc::new(move || {
+                closed_flag.store(true, std::sync::atomic::Ordering::SeqCst)
+            })),
+        );
         let sender = tunnel.get_sink();
         sender
             .send(ZCPacket::new_with_payload(b"first"))
@@ -842,6 +891,10 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(
+            writer_closed.load(std::sync::atomic::Ordering::SeqCst),
+            "writer exit must proactively notify the connection"
+        );
         tunnel.close();
     }
 }

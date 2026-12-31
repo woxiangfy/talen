@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | Phase 0 已评审（§10）；Phase 1 已实施（§12）；**Phase 2 已实施**（§13–§14），在 Linux netns 模拟 NAT 完成端到端实测（§15），并固化为自动化用例与 GitHub workflow（§16）；**打洞与反射服务改为显式 opt-in（§17）**；Phase 3 待评审 |
+| 文档状态 | Phase 0 已评审（§10）；Phase 1 已实施（§12）；**Phase 2 已实施**（§13–§14），在 Linux netns 模拟 NAT 完成端到端实测（§15），并固化为自动化用例与 GitHub workflow（§16）；**打洞与反射服务改为显式 opt-in（§17）**；**Phase 3 已实施（2026-12-30）**：移除常驻 STUN 分类器/外部 STUN 路径、旧 `SelectPunchListener`/`SendPunchPacket*`/`get_punch_hole_method` 与 `DirectConnector`/`DirectConnectorRpc`；`e2e.sh` 补齐 passive 场景并纳入发版门禁；真实组网 P2P 已验证可用 |
 | 日期 | 2026-12-23（2026-12-24 补 §15 实测、§16 自动化与三机复验、§17 显式开关） |
 | 涉及范围 | `kernel/core/src/connectivity/{stun,hole_punch,direct}`、`socket/udp/{listener,layer,packet}`、`peers/route`、`proto/peer_rpc.proto`、实例配置 |
 | 关联文档 | `docs/talen-design.md`、`docs/upstream-residue.md` §1.1、`docs/protocol.md` |

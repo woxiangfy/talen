@@ -10,13 +10,9 @@ use std::{
 use async_trait::async_trait;
 use tokio::sync::oneshot;
 
-use crate::events::{CoreEvent, CoreEventSink};
-
 const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(240);
 
 pub(crate) trait UdpPortMappingLease: Send + Sync + fmt::Debug {
-    fn public_addr_resolved(&self, _mapped_addr: SocketAddr) {}
-
     /// External port the gateway allocated for this mapping, when known.
     /// In-band direct uses it to derive a `Mapped` candidate from an observed
     /// public IP.
@@ -121,8 +117,6 @@ pub trait UdpPortMappingPlatform: Send + Sync + 'static {
 }
 
 struct ManagedUdpPortMappingLease {
-    events: Arc<dyn CoreEventSink>,
-    local_listener: url::Url,
     backend: UdpPortMappingBackend,
     gateway_external_port: u16,
     stop_tx: Option<oneshot::Sender<()>>,
@@ -149,26 +143,10 @@ impl UdpPortMappingLease for ManagedUdpPortMappingLease {
     fn gateway_external_port(&self) -> Option<u16> {
         Some(self.gateway_external_port)
     }
-
-    fn public_addr_resolved(&self, mapped_addr: SocketAddr) {
-        self.events.emit(CoreEvent::UdpPortMappingEstablished {
-            local_listener: self.local_listener.clone(),
-            mapped_listener: udp_url(mapped_addr),
-            backend: self.backend.name().to_owned(),
-        });
-        tracing::info!(
-            local_listener = %self.local_listener,
-            backend = self.backend.name(),
-            gateway_external_port = self.gateway_external_port,
-            stun_mapped_addr = %mapped_addr,
-            "udp public addr resolved after port mapping"
-        );
-    }
 }
 
 pub(crate) async fn start_udp_port_mapping(
     platform: Arc<dyn UdpPortMappingPlatform>,
-    events: Arc<dyn CoreEventSink>,
     local_listener: &url::Url,
 ) -> anyhow::Result<Option<Box<dyn UdpPortMappingLease>>> {
     if !should_map_udp_listener(local_listener) {
@@ -197,8 +175,6 @@ pub(crate) async fn start_udp_port_mapping(
     );
 
     Ok(Some(Box::new(ManagedUdpPortMappingLease {
-        events,
-        local_listener: local_listener.clone(),
         backend,
         gateway_external_port,
         stop_tx: Some(stop_tx),
@@ -315,15 +291,6 @@ fn listener_ipv4_host(local_listener: &url::Url) -> Option<Ipv4Addr> {
     local_listener.host_str()?.parse().ok()
 }
 
-fn udp_url(addr: SocketAddr) -> url::Url {
-    let mut url = url::Url::parse("udp://0.0.0.0").expect("static UDP URL should be valid");
-    url.set_ip_host(addr.ip())
-        .expect("socket IP should be a valid URL host");
-    url.set_port(Some(addr.port()))
-        .expect("UDP URL should accept a port");
-    url
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -424,14 +391,11 @@ mod tests {
             removals: removals.clone(),
         });
 
-        let lease = start_udp_port_mapping(
-            platform.clone(),
-            Arc::new(()),
-            &"udp://0.0.0.0:11010".parse().unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let lease =
+            start_udp_port_mapping(platform.clone(), &"udp://0.0.0.0:11010".parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(
             *platform.attempts.lock().unwrap(),
             vec![UdpPortMappingBackend::Igd, UdpPortMappingBackend::NatPmp]

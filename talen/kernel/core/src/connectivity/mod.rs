@@ -13,7 +13,6 @@ pub mod hole_punch;
 pub mod connector_host;
 pub mod manual;
 pub mod protocol;
-pub mod stun;
 pub mod transport;
 
 /// Supplies the URLs of the instance's currently running listeners.

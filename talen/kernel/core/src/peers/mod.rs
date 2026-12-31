@@ -32,7 +32,6 @@ use crate::config::PeerId;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PeerConnectionOrigin {
     Manual,
-    Direct,
     Listener,
     TcpHolePunch,
     UdpHolePunch,

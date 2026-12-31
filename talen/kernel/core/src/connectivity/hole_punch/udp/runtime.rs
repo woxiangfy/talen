@@ -1,5 +1,5 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -7,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use tokio::sync::watch;
 
-use super::super::{HolePunchTunnelSink, port_mapping::UdpPortMappingLease};
+use super::super::HolePunchTunnelSink;
 use super::direct::DirectCheckCoordinator;
 use super::reflector_health::ReflectorHealthView;
 
@@ -20,19 +20,14 @@ use crate::{
     foundation::task::ExternalTaskSignal,
     peers::PeerConnectionOrigin,
     socket::{
-        ListenerConnectionCounter, SocketContext,
+        SocketContext,
         udp::{
-            DirectAttemptId, InbandProbeNonce, InbandReflectRegistry, UdpBindOptions,
-            UdpHolePunchObserverRegistry, UdpSession, VirtualUdpSocket, VirtualUdpSocketFactory,
+            DirectAttemptId, InbandProbeNonce, InbandReflectRegistry, UdpBindOptions, UdpSession,
+            VirtualUdpSocket, VirtualUdpSocketFactory,
         },
     },
     tunnel::Tunnel,
 };
-
-#[async_trait]
-pub trait UdpPunchAcceptor: Send {
-    async fn accept(&mut self) -> anyhow::Result<UdpPunchSocket>;
-}
 
 pub struct UdpPunchSocket {
     session: UdpSession,
@@ -82,81 +77,15 @@ fn udp_url(addr: SocketAddr) -> url::Url {
     url
 }
 
-pub struct UdpPunchListener<S> {
-    pub socket: Arc<S>,
-    pub hole_punch_observers: UdpHolePunchObserverRegistry,
-    pub mapped_addr: SocketAddr,
-    pub conn_counter: Arc<dyn ListenerConnectionCounter>,
-    pub acceptor: Box<dyn UdpPunchAcceptor>,
-    pub(crate) port_mapping_lease: Option<Box<dyn UdpPortMappingLease>>,
+#[derive(Debug, thiserror::Error)]
+pub enum UdpHolePunchClientError {
+    #[error("signaling: {0}")]
+    Signaling(#[from] UdpHolePunchSignalError),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
 }
 
-pub struct UdpResolvedPublicAddr {
-    pub mapped_addr: SocketAddr,
-    pub(crate) port_mapping_lease: Option<Box<dyn UdpPortMappingLease>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectPunchListener {
-    pub force_new: bool,
-    pub prefer_port_mapping: bool,
-    pub transaction_id: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectPunchListenerResponse {
-    pub listener_mapped_addr: SocketAddr,
-    pub transaction_id: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendPunchPacketCone {
-    pub listener_mapped_addr: SocketAddr,
-    pub dest_addr: SocketAddr,
-    pub transaction_id: u32,
-    pub packet_count_per_batch: u32,
-    pub packet_batch_count: u32,
-    pub packet_interval_ms: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendPunchPacketHardSym {
-    pub listener_mapped_addr: SocketAddr,
-    pub public_ips: Vec<Ipv4Addr>,
-    pub transaction_id: u32,
-    pub port_index: u32,
-    pub round: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendPunchPacketHardSymResponse {
-    pub next_port_index: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendPunchPacketEasySym {
-    pub listener_mapped_addr: SocketAddr,
-    pub public_ips: Vec<Ipv4Addr>,
-    pub transaction_id: u32,
-    pub base_port_num: u32,
-    pub max_port_num: u32,
-    pub is_incremental: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendPunchPacketBothEasySym {
-    pub udp_socket_count: u32,
-    pub public_ip: Ipv4Addr,
-    pub transaction_id: u32,
-    pub dst_port_num: u32,
-    pub wait_time_ms: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendPunchPacketBothEasySymResponse {
-    pub is_busy: bool,
-    pub base_mapped_addr: Option<SocketAddr>,
-}
+pub type UdpHolePunchClientResult<T> = Result<T, UdpHolePunchClientError>;
 
 /// Kind of one direct check candidate (Phase 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -371,44 +300,6 @@ pub fn should_blacklist_signal_error(error: &UdpHolePunchSignalError) -> bool {
 
 #[async_trait]
 pub trait UdpHolePunchSignaling: Send + Sync {
-    // The legacy NAT-matrix client signaling calls below are no longer issued
-    // by the in-band direct path; implementations stay for wire-compat tests
-    // until the P3 cleanup (docs/p2p-config-redesign.md).
-    #[allow(dead_code)]
-    async fn select_punch_listener(
-        &self,
-        dst_peer_id: crate::config::PeerId,
-        request: SelectPunchListener,
-    ) -> Result<SelectPunchListenerResponse, UdpHolePunchSignalError>;
-
-    #[allow(dead_code)]
-    async fn send_punch_packet_cone(
-        &self,
-        dst_peer_id: crate::config::PeerId,
-        request: SendPunchPacketCone,
-    ) -> Result<(), UdpHolePunchSignalError>;
-
-    #[allow(dead_code)]
-    async fn send_punch_packet_hard_sym(
-        &self,
-        dst_peer_id: crate::config::PeerId,
-        request: SendPunchPacketHardSym,
-    ) -> Result<SendPunchPacketHardSymResponse, UdpHolePunchSignalError>;
-
-    #[allow(dead_code)]
-    async fn send_punch_packet_easy_sym(
-        &self,
-        dst_peer_id: crate::config::PeerId,
-        request: SendPunchPacketEasySym,
-    ) -> Result<(), UdpHolePunchSignalError>;
-
-    #[allow(dead_code)]
-    async fn send_punch_packet_both_easy_sym(
-        &self,
-        dst_peer_id: crate::config::PeerId,
-        request: SendPunchPacketBothEasySym,
-    ) -> Result<SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError>;
-
     async fn reflect_probe(
         &self,
         _dst_peer_id: crate::config::PeerId,
@@ -442,31 +333,6 @@ pub trait UdpHolePunchSignaling: Send + Sync {
 
 #[async_trait]
 pub trait UdpHolePunchInbound: Send + Sync {
-    async fn select_punch_listener(
-        &self,
-        request: SelectPunchListener,
-    ) -> Result<SelectPunchListenerResponse, UdpHolePunchSignalError>;
-
-    async fn send_punch_packet_cone(
-        &self,
-        request: SendPunchPacketCone,
-    ) -> Result<(), UdpHolePunchSignalError>;
-
-    async fn send_punch_packet_hard_sym(
-        &self,
-        request: SendPunchPacketHardSym,
-    ) -> Result<SendPunchPacketHardSymResponse, UdpHolePunchSignalError>;
-
-    async fn send_punch_packet_easy_sym(
-        &self,
-        request: SendPunchPacketEasySym,
-    ) -> Result<(), UdpHolePunchSignalError>;
-
-    async fn send_punch_packet_both_easy_sym(
-        &self,
-        request: SendPunchPacketBothEasySym,
-    ) -> Result<SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError>;
-
     /// Register a reflection claim owned by `owner` (the authenticated peer
     /// RPC caller) and return local listener addresses plus any observation.
     async fn reflect_probe(
@@ -595,8 +461,6 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
         false
     }
 
-    async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool;
-
     /// Peers that can reflect in-band probes for this node (see
     /// `docs/inband-direct-design.md`), most preferred first. The default
     /// (none) keeps hosts and tests that do not participate working.
@@ -611,6 +475,14 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
     /// Optional HTTPS endpoints queried for this reflector's own public IPv4.
     fn reflector_public_ip_urls(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Counts inbound direct-connect requests rejected by the responder guard.
+    fn direct_reject_counter(
+        &self,
+        _reason: &'static str,
+    ) -> Option<crate::foundation::stats::CounterHandle> {
+        None
     }
 }
 
@@ -680,6 +552,14 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         ReflectorHealthView::default()
     }
 
+    /// Counts inbound direct-connect requests rejected by the responder guard.
+    fn direct_reject_counter(
+        &self,
+        _reason: &'static str,
+    ) -> Option<crate::foundation::stats::CounterHandle> {
+        None
+    }
+
     /// Record an inbound-UDP-probe failure report and return the new view.
     fn note_reflector_probe_failure(&self, _reason: &str) -> ReflectorHealthView {
         ReflectorHealthView::default()
@@ -717,14 +597,6 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         false
     }
 
-    /// Whether this node actually configures UDP port mapping (UPnP/NAT-PMP).
-    /// When disabled, a legacy peer's `prefer_port_mapping` request must not
-    /// keep creating fresh punch listeners: every new socket gets a new NAT
-    /// mapping port and the listener pool churns forever.
-    fn udp_port_mapping_active(&self) -> bool {
-        true
-    }
-
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>>;
 
     async fn bind_direct_connect_udp(&self) -> anyhow::Result<Arc<Self::Socket>> {
@@ -737,27 +609,6 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         )
         .await
     }
-
-    async fn resolve_udp_public_addr(
-        &self,
-        socket: Arc<Self::Socket>,
-    ) -> anyhow::Result<UdpResolvedPublicAddr>;
-
-    async fn create_listener(
-        &self,
-        prefer_port_mapping: bool,
-    ) -> anyhow::Result<UdpPunchListener<Self::Socket>>;
-
-    async fn create_port_bound_listener(
-        &self,
-        port: u16,
-    ) -> anyhow::Result<UdpPunchListener<Self::Socket>>;
-
-    async fn connect_with_socket(
-        &self,
-        socket: Arc<Self::Socket>,
-        remote: SocketAddr,
-    ) -> anyhow::Result<UdpPunchSocket>;
 }
 
 #[async_trait]

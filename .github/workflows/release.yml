@@ -217,8 +217,16 @@ jobs:
     with:
       ref: ${{ needs.preflight.outputs.sha }}
 
+  # Direct-connectivity regression gate: the netns NAT e2e cases must pass on
+  # the commit being shipped, not just on the branch that was tagged.
+  netns-e2e:
+    needs: preflight
+    uses: ./.github/workflows/inband-direct-e2e.yml
+    with:
+      ref: ${{ needs.preflight.outputs.sha }}
+
   build:
-    needs: [preflight, gate]
+    needs: [preflight, gate, netns-e2e]
     strategy:
       fail-fast: false
       matrix:

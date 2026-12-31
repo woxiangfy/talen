@@ -1,17 +1,13 @@
 use crate::{
     config::{P2pPolicy, PeerId},
-    proto::common::{NatType, PeerFeatureFlag},
+    proto::common::PeerFeatureFlag,
 };
 
-use super::{
-    super::policy::{should_initiate_udp_direct, should_try_udp_direct},
-    UdpNatType,
-};
+use super::super::policy::{should_initiate_udp_direct, should_try_udp_direct};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpPunchCandidate {
     pub peer_id: PeerId,
-    pub udp_nat_type: NatType,
     pub feature_flag: Option<PeerFeatureFlag>,
     pub has_direct_connection: bool,
     pub has_recent_traffic: bool,
@@ -20,11 +16,6 @@ pub struct UdpPunchCandidate {
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub struct UdpPunchTaskInfo {
     pub dst_peer_id: PeerId,
-    pub dst_nat_type: UdpNatType,
-    pub my_nat_type: UdpNatType,
-    /// Both sides speak the in-band direct protocol and opted in. The
-    /// legacy NAT-type matrix has been retired, so every task is direct.
-    pub direct: bool,
 }
 
 /// Select peers to attempt an in-band UDP direct connection with.
@@ -38,7 +29,6 @@ pub struct UdpPunchTaskInfo {
 ///   traffic; `preconnect = true` selects every eligible peer.
 pub fn collect_udp_punch_tasks<I, F>(
     my_peer_id: PeerId,
-    my_nat_type: UdpNatType,
     policy: P2pPolicy,
     candidates: I,
     is_blacklisted: F,
@@ -75,9 +65,6 @@ where
 
             Some(UdpPunchTaskInfo {
                 dst_peer_id: peer_id,
-                dst_nat_type: candidate.udp_nat_type.into(),
-                my_nat_type,
-                direct: true,
             })
         })
         .collect()
@@ -114,7 +101,6 @@ mod tests {
     fn candidate(peer_id: PeerId, flag: Option<PeerFeatureFlag>) -> UdpPunchCandidate {
         UdpPunchCandidate {
             peer_id,
-            udp_nat_type: NatType::PortRestricted,
             feature_flag: flag,
             has_direct_connection: false,
             has_recent_traffic: false,
@@ -122,13 +108,7 @@ mod tests {
     }
 
     fn collect(policy: P2pPolicy, candidates: Vec<UdpPunchCandidate>) -> Vec<UdpPunchTaskInfo> {
-        collect_udp_punch_tasks(
-            1,
-            NatType::PortRestricted.into(),
-            policy,
-            candidates,
-            |_| false,
-        )
+        collect_udp_punch_tasks(1, policy, candidates, |_| false)
     }
 
     #[test]
@@ -161,7 +141,6 @@ mod tests {
         let tasks = collect(udp_policy(false), vec![idle.clone(), active.clone()]);
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].dst_peer_id, 3);
-        assert!(tasks[0].direct);
 
         let tasks = collect(udp_policy(true), vec![idle, active]);
         assert_eq!(tasks.len(), 2);
@@ -186,24 +165,12 @@ mod tests {
         };
         let passive_peer = candidate(2, Some(passive_peer_flag));
         // Local active peer (id 9) initiates to the lower-id passive peer.
-        let tasks = collect_udp_punch_tasks(
-            9,
-            NatType::PortRestricted.into(),
-            udp_policy(true),
-            vec![passive_peer],
-            |_| false,
-        );
+        let tasks = collect_udp_punch_tasks(9, udp_policy(true), vec![passive_peer], |_| false);
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].dst_peer_id, 2);
 
         // Both active: higher id still answers only.
-        let tasks = collect_udp_punch_tasks(
-            9,
-            NatType::PortRestricted.into(),
-            udp_policy(true),
-            vec![active_peer],
-            |_| false,
-        );
+        let tasks = collect_udp_punch_tasks(9, udp_policy(true), vec![active_peer], |_| false);
         assert!(tasks.is_empty());
     }
 
@@ -252,7 +219,6 @@ mod tests {
 
         let tasks = collect_udp_punch_tasks(
             1,
-            NatType::PortRestricted.into(),
             udp_policy(true),
             vec![
                 candidate(1, Some(opted_in_flag())),

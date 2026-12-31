@@ -22,6 +22,8 @@
 
 2026-12-23 带内直连 Phase 1（`83e743f`，见 `docs/inband-direct-design.md`）：公网地址观测优先走已认证成员间的 `ReflectProbe` + `TLP1` 探测（不再依赖 STUN 列表），无认证 STUN responder 默认关闭（仅 `flags.legacy_stun_responder` 开启）；打洞决策与 NAT 分类仍沿用旧逻辑，Phase 2/3 未实施。
 
+2026-12-30 带内直连 Phase 3 清理（全网已统一 0.1.22，无旧版节点）：移除 `connectivity/stun`（常驻 NAT 分类器、外部 STUN 查询与 STUN responder 实现）、旧 UDP NAT 矩阵客户端/服务端（`client.rs`、`common.rs`、`punch_listener.rs`、`socket_array.rs` 及 `SelectPunchListener`/`SendPunchPacket*`/`get_punch_hole_method`）、`DirectConnector` 实现与 `DirectConnectorRpc` 服务；`stun_servers*` 配置保留解析但忽略（启动 WARN 一次），socket 层对 STUN 探测不再响应。`e2e.sh` 补齐 `passive-udp`/`passive-tcp`/`passive-reflector` 并接入 `release.yml` 发版门禁。
+
 ### 1.2 用户可见品牌（2026-12-12，第二轮）
 
 | 位置 | 原值 | 现值 |

@@ -129,6 +129,16 @@ pub struct NoopUdpSessionStunResponder;
 #[async_trait]
 impl<S> UdpSessionStunResponder<S> for NoopUdpSessionStunResponder where S: VirtualUdpSocket {}
 
+// The legacy public STUN responder was removed together with the STUN NAT
+// classifier; socket factories keep the no-op default so session layers do not
+// answer unauthenticated STUN reflection requests.
+impl<S, F> UdpSessionStunResponder<S> for F
+where
+    S: VirtualUdpSocket,
+    F: VirtualUdpSocketFactory<Socket = S>,
+{
+}
+
 pub async fn send_v4_hole_punch_control_packet<F>(
     factory: &F,
     context: SocketContext,

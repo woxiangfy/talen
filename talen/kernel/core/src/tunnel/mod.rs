@@ -11,7 +11,11 @@ use std::{fmt::Debug, pin::Pin};
 
 use futures::{Sink, Stream};
 
-use crate::{foundation::time::error::Elapsed, packet::ZCPacket, proto::common::TunnelInfo};
+use crate::{
+    foundation::{stats::CounterHandle, time::error::Elapsed},
+    packet::ZCPacket,
+    proto::common::TunnelInfo,
+};
 
 pub use crate::socket::IpVersion;
 
@@ -95,11 +99,15 @@ impl TunnelError {
 /// line per packet at line rate.
 pub(crate) struct PacketDropLog {
     warned: bool,
+    counter: Option<CounterHandle>,
 }
 
 impl PacketDropLog {
-    pub(crate) fn new() -> Self {
-        Self { warned: false }
+    pub(crate) fn with_counter(counter: Option<CounterHandle>) -> Self {
+        Self {
+            warned: false,
+            counter,
+        }
     }
 
     /// Swallows a per-packet rejection; transport-level errors still propagate
@@ -107,6 +115,9 @@ impl PacketDropLog {
     pub(crate) fn drop_or_propagate(&mut self, error: TunnelError) -> Result<(), TunnelError> {
         if !error.is_packet_level() {
             return Err(error);
+        }
+        if let Some(counter) = &self.counter {
+            counter.inc();
         }
         if self.warned {
             tracing::debug!(?error, "dropping packet rejected by tunnel sink");

@@ -225,10 +225,6 @@ fn configure_runtime_core_host_adapters(
     mut adapters: CoreHostAdapters<NativeInstanceHost>,
     host_config: talen_core::instance::CoreInstanceHostConfig,
 ) -> CoreHostAdapters<NativeInstanceHost> {
-    #[cfg(test)]
-    adapters.replace_stun_provider(Arc::new(crate::common::stun::MockStunInfoCollector {
-        udp_nat_type: crate::proto::common::NatType::Unknown,
-    }));
     adapters.config = host_config.clone();
     adapters.access_card_storage = (!host_config.ignore_unsupported_config)
         .then(|| runtime_access_card_storage(&global_ctx))
@@ -351,9 +347,6 @@ mod tests {
         let mut config = test_core_instance_config(&global_ctx);
         config.connectivity.listeners = listeners;
         config.connectivity.startup_plan.gateway = false;
-        config.connectivity.stun.udp_servers.clear();
-        config.connectivity.stun.tcp_servers.clear();
-        config.connectivity.stun.udp_v6_servers.clear();
         config.connectivity.manual = Default::default();
         config.connectivity.direct.testing = true;
 
@@ -487,9 +480,6 @@ mod tests {
             config_a.connectivity.direct.tcp_bind.context.clone(),
         ));
         config_a.connectivity.runtime = Default::default();
-        config_a.connectivity.stun.udp_servers.clear();
-        config_a.connectivity.stun.tcp_servers.clear();
-        config_a.connectivity.stun.udp_v6_servers.clear();
         config_a.connectivity.manual = Default::default();
         config_a.connectivity.direct.testing = true;
         let instance_a = NativeCoreInstance::new(
@@ -506,9 +496,6 @@ mod tests {
         config_b.connectivity.initial_peers.clear();
         config_b.connectivity.listeners = None;
         config_b.connectivity.runtime = Default::default();
-        config_b.connectivity.stun.udp_servers.clear();
-        config_b.connectivity.stun.tcp_servers.clear();
-        config_b.connectivity.stun.udp_v6_servers.clear();
         config_b.connectivity.manual = Default::default();
         config_b.connectivity.direct.testing = true;
         let instance_b = NativeCoreInstance::new(

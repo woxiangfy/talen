@@ -13,7 +13,6 @@ use crate::{
     connectivity::{
         direct::DirectConnectorOptions,
         manual::{ManualConnectorOptions, discovery::ManualEndpointDiscoveryConfig},
-        stun::StunServerConfig,
     },
     gateway::vpn_portal::{PortalClientConfig, PortalRuntimeConfig},
     listener::plan::ListenerRuntimeConfig,
@@ -192,6 +191,21 @@ impl CoreInstanceConfig {
         let has_tcp_listener = listener_uris
             .iter()
             .any(|url| url.scheme().eq_ignore_ascii_case("tcp"));
+        let legacy_stun_configured = config
+            .get_stun_servers()
+            .is_some_and(|servers| !servers.is_empty())
+            || config
+                .get_tcp_stun_servers()
+                .is_some_and(|servers| !servers.is_empty())
+            || config
+                .get_stun_servers_v6()
+                .is_some_and(|servers| !servers.is_empty());
+        if legacy_stun_configured {
+            tracing::warn!(
+                target: "p2p",
+                "legacy stun_servers fields are deprecated and ignored; public address observation now uses same-network [p2p] mode = \"reflector\" peers"
+            );
+        }
         let raw_p2p = config.get_p2p_config();
         let raw_patch = config.get_flags_patch();
         let tcp_build_supported =
@@ -425,36 +439,6 @@ impl CoreInstanceConfig {
                 provider_supported: host.public_ipv6_provider_supported,
             },
         };
-        // A configuration using the new `[p2p]` section never consumes
-        // external STUN servers: public address observation comes from
-        // same-network reflectors. Legacy configs keep the old transition.
-        let legacy_stun_allowed = raw_p2p.is_none();
-        let stun_servers = if legacy_stun_allowed {
-            config.get_stun_servers()
-        } else {
-            None
-        };
-        let default_stun = StunServerConfig::default();
-        let tcp_stun_servers = if legacy_stun_allowed {
-            config
-                .get_tcp_stun_servers()
-                .or_else(|| stun_servers.clone())
-        } else {
-            None
-        };
-        let udp_v6_servers = if legacy_stun_allowed {
-            config
-                .get_stun_servers_v6()
-                .or_else(|| stun_servers.as_ref().map(|_| Vec::new()))
-        } else {
-            None
-        };
-        let tcp_v6_servers = if tcp_stun_servers.is_none() && udp_v6_servers.is_none() {
-            default_stun.tcp_v6_servers
-        } else {
-            Vec::new()
-        };
-
         Ok(Self {
             instance_name: config.get_inst_name(),
             peer,
@@ -481,12 +465,6 @@ impl CoreInstanceConfig {
                     gateway: host.gateway_enabled,
                     packet_proxy: host.proxy_enabled,
                     connectivity: host.connectivity,
-                },
-                stun: StunServerConfig {
-                    udp_servers: stun_servers.unwrap_or(default_stun.udp_servers),
-                    tcp_servers: tcp_stun_servers.unwrap_or(default_stun.tcp_servers),
-                    udp_v6_servers: udp_v6_servers.unwrap_or(default_stun.udp_v6_servers),
-                    tcp_v6_servers,
                 },
                 endpoint_discovery: ManualEndpointDiscoveryConfig {
                     user_agent: format!("talen/{}", host.easytier_version),
@@ -564,121 +542,6 @@ mod tests {
                 assert_eq!(config.get_ipv6().unwrap(), "fd12::7/64".parse().unwrap());
             }
         }
-    }
-
-    #[test]
-    fn tcp_stun_servers_follow_toml_override_rules() {
-        let normalized = CoreInstanceConfig::from_toml(&TomlConfig::default()).unwrap();
-        assert!(normalized.connectivity.stun.udp_servers.is_empty());
-        assert!(normalized.connectivity.stun.tcp_servers.is_empty());
-        assert!(normalized.connectivity.stun.udp_v6_servers.is_empty());
-        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
-
-        let fallback = TomlConfig::new_from_str(
-            r#"
-stun_servers = ["fallback.example.com:3478"]
-"#,
-        )
-        .unwrap();
-        let normalized = CoreInstanceConfig::from_toml(&fallback).unwrap();
-        assert_eq!(
-            normalized.connectivity.stun.tcp_servers,
-            ["fallback.example.com:3478"]
-        );
-        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
-
-        let overridden = TomlConfig::new_from_str(
-            r#"
-stun_servers = ["fallback.example.com:3478"]
-stun_servers_v6 = ["udp-v6.example.com:3478"]
-tcp_stun_servers = ["tcp.example.com:3478"]
-"#,
-        )
-        .unwrap();
-        let normalized = CoreInstanceConfig::from_toml(&overridden).unwrap();
-        assert_eq!(
-            normalized.connectivity.stun.tcp_servers,
-            ["tcp.example.com:3478"]
-        );
-        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
-
-        let disabled = TomlConfig::new_from_str(
-            r#"
-tcp_stun_servers = []
-"#,
-        )
-        .unwrap();
-        let normalized = CoreInstanceConfig::from_toml(&disabled).unwrap();
-        assert!(normalized.connectivity.stun.tcp_servers.is_empty());
-        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
-
-        let ipv6_overridden =
-            TomlConfig::new_from_str(r#"stun_servers_v6 = ["udp-v6.example.com:3478"]"#).unwrap();
-        let normalized = CoreInstanceConfig::from_toml(&ipv6_overridden).unwrap();
-        assert_eq!(
-            normalized.connectivity.stun.udp_v6_servers,
-            ["udp-v6.example.com:3478"]
-        );
-        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
-
-        let ipv6_disabled = TomlConfig::new_from_str("stun_servers_v6 = []").unwrap();
-        let normalized = CoreInstanceConfig::from_toml(&ipv6_disabled).unwrap();
-        assert!(normalized.connectivity.stun.tcp_servers.is_empty());
-        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
-    }
-
-    #[test]
-    fn custom_udp_stun_servers_disable_default_ipv6_servers() {
-        let config = TomlConfig::new_from_str(
-            r#"
-stun_servers = ["custom.example.com:3478"]
-"#,
-        )
-        .unwrap();
-        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
-        assert!(normalized.connectivity.stun.udp_v6_servers.is_empty());
-
-        let config = TomlConfig::new_from_str(
-            r#"
-stun_servers = ["custom.example.com:3478"]
-stun_servers_v6 = ["custom-v6.example.com:3478"]
-"#,
-        )
-        .unwrap();
-        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
-        assert_eq!(
-            normalized.connectivity.stun.udp_v6_servers,
-            ["custom-v6.example.com:3478"]
-        );
-    }
-
-    #[cfg(feature = "config-write")]
-    #[test]
-    fn explicit_stun_servers_survive_dump_reload() {
-        let assert_roundtrip = |config: TomlConfig| {
-            let before = CoreInstanceConfig::from_toml(&config)
-                .unwrap()
-                .connectivity
-                .stun;
-            let reloaded = TomlConfig::new_from_str(&config.dump()).unwrap();
-            let after = CoreInstanceConfig::from_toml(&reloaded)
-                .unwrap()
-                .connectivity
-                .stun;
-
-            assert_eq!(after, before);
-        };
-
-        let defaults = StunServerConfig::default();
-        let config = TomlConfig::default();
-        config.set_stun_servers(Some(defaults.udp_servers.clone()));
-        assert_roundtrip(config);
-
-        let config = TomlConfig::default();
-        config.set_stun_servers(Some(vec!["custom.example.com:3478".to_string()]));
-        config.set_tcp_stun_servers(Some(defaults.tcp_servers));
-        config.set_stun_servers_v6(Some(defaults.udp_v6_servers));
-        assert_roundtrip(config);
     }
 
     #[test]
@@ -1257,9 +1120,6 @@ disable_upnp = true
         let features = normalized.peer.snapshot.runtime.feature_flags;
         assert!(features.inband_direct);
         assert!(!features.disable_p2p);
-        assert!(normalized.connectivity.stun.udp_servers.is_empty());
-        assert!(normalized.connectivity.stun.tcp_servers.is_empty());
-        assert!(normalized.connectivity.stun.udp_v6_servers.is_empty());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     sync::Arc,
     time::Duration,
 };
@@ -42,6 +42,13 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
         PeerManagerCore::p2p_policy(self)
     }
 
+    fn direct_reject_counter(
+        &self,
+        reason: &'static str,
+    ) -> Option<crate::foundation::stats::CounterHandle> {
+        PeerManagerCore::direct_reject_counter(self, reason)
+    }
+
     fn set_reflector_degraded(&self, degraded: bool) {
         PeerManagerCore::set_inband_reflector_degraded(self, degraded);
     }
@@ -56,22 +63,11 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
         self.list_route_snapshots()
             .await
             .into_iter()
-            .filter_map(|route| {
-                let udp_nat_type = route
-                    .stun_info
-                    .as_ref()
-                    .map(|info| info.udp_nat_type)
-                    .unwrap_or_default();
-                let Ok(udp_nat_type) = crate::proto::common::NatType::try_from(udp_nat_type) else {
-                    return None;
-                };
-                Some(UdpPunchCandidate {
-                    peer_id: route.peer_id,
-                    udp_nat_type,
-                    feature_flag: route.feature_flag,
-                    has_direct_connection: peer_map.has_peer(route.peer_id),
-                    has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
-                })
+            .map(|route| UdpPunchCandidate {
+                peer_id: route.peer_id,
+                feature_flag: route.feature_flag,
+                has_direct_connection: peer_map.has_peer(route.peer_id),
+                has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
             })
             .collect()
     }
@@ -90,10 +86,6 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
 
     fn has_direct_peer_connection(&self, peer_id: PeerId) -> bool {
         self.get_peer_map().has_peer(peer_id)
-    }
-
-    async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool {
-        PeerManagerCore::is_easytier_managed_ipv6(self, ip).await
     }
 
     async fn inband_reflect_candidates(&self) -> Vec<PeerId> {
@@ -221,6 +213,13 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
 
     fn p2p_policy(&self) -> P2pPolicy {
         PeerManagerCore::p2p_policy(self)
+    }
+
+    fn direct_reject_counter(
+        &self,
+        reason: &'static str,
+    ) -> Option<crate::foundation::stats::CounterHandle> {
+        PeerManagerCore::direct_reject_counter(self, reason)
     }
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {

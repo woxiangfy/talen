@@ -7,9 +7,9 @@ pub mod stun;
 pub(crate) use flow::FlowHash;
 pub use flow::FlowKey;
 
-pub(crate) use hole_punch::{
-    HOLE_PUNCH_PACKET_BODY_LEN, hole_punch_packet_tid, new_hole_punch_packet,
-};
+#[cfg(test)]
+pub(crate) use hole_punch::hole_punch_packet_tid;
+pub(crate) use hole_punch::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet};
 
 use bytes::Buf;
 use bytes::Bytes;
@@ -690,14 +690,6 @@ impl ZCPacket {
         // (PacketType::Invalid) until the caller fills in a real header.
         ret.inner[..payload_off].fill(0);
         ret.mut_payload().copy_from_slice(payload);
-        ret
-    }
-
-    pub fn new_for_tun(cap: usize, packet_info_len: usize) -> Self {
-        let mut ret = Self::new_nic_packet();
-        ret.inner.reserve(cap);
-        let total_len = ret.packet_type.get_packet_offsets().payload_offset - packet_info_len;
-        unsafe { ret.inner.set_len(total_len) };
         ret
     }
 

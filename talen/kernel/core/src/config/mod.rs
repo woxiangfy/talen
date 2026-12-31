@@ -23,30 +23,10 @@ pub use p2p::{
 };
 pub use toml::AccessControlConfig;
 
-// Default STUN server lists are intentionally empty.
-//
-// talen ships no upstream-operated (`txt:*.easytier.cn`) and no third-party
-// STUN endpoints. Two reasons, both of which used to be unavoidable here:
-//
-//   1. Every `txt:` entry is a DNS TXT lookup, so the effective server pool was
-//      controlled remotely by a zone we do not own -- a config channel, not a
-//      constant.
-//   2. NAT probing reveals the local public ip:port to whichever operator runs
-//      the server, on every detection round.
-//
-// NAT detection needs at least two resolvable servers (`nat_type_udp` reports
-// `Unknown` otherwise), so hole punching stays off until an operator configures
-// `stun_servers` / `tcp_stun_servers` / `stun_servers_v6` explicitly. An empty
-// list is a supported state: probe requests fail, NAT type stays `Unknown`, and
-// traffic falls back to relay.
-pub(crate) const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[];
-pub(crate) const DEFAULT_TCP_STUN_SERVERS: &[&str] = &[];
-pub(crate) const DEFAULT_UDP_V6_STUN_SERVERS: &[&str] = &[];
-pub(crate) const DEFAULT_TCP_V6_STUN_SERVERS: &[&str] = &[];
-
-pub(crate) fn default_stun_servers(servers: &[&str]) -> Vec<String> {
-    servers.iter().map(ToString::to_string).collect()
-}
+// Legacy `stun_servers` / `tcp_stun_servers` / `stun_servers_v6` fields are
+// still parsed for backward compatibility but are deprecated and ignored:
+// public-address observation comes from same-network `mode = "reflector"`
+// peers over in-band probes.
 
 use std::{
     collections::{BTreeSet, hash_map::DefaultHasher},

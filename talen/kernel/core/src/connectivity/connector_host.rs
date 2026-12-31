@@ -318,21 +318,14 @@ mod tests {
 
     use crate::{
         connectivity::{
-            direct::{DirectConnectorHost, DirectConnectorRpcHandler},
-            hole_punch::tcp::TcpHolePunchHost,
+            direct::DirectConnectorHost, hole_punch::tcp::TcpHolePunchHost,
             manual::ManualConnectorHost,
-            stun::StunInfoProvider,
         },
         host::socket::{
             HostOperationId, HostSocketHandle, HostSocketIo, HostTcpIo,
             factory::{HostSocketFactoryIo, HostTcpConnectResult, HostUdpBindResult},
             listener::{HostTcpBindResult, HostTcpListenerIo},
             udp::{HostUdpDatagram, HostUdpIo},
-        },
-        proto::{
-            common::StunInfo,
-            peer_rpc::{DirectConnectorRpc as _, GetIpListRequest},
-            rpc_types::controller::BaseController,
         },
         socket::udp::UdpSocketSendMeta,
     };
@@ -345,8 +338,6 @@ mod tests {
         reject_preferred_source: AtomicBool,
     }
 
-    struct FixedStunProvider;
-
     struct ExternalFailingConnector;
 
     #[async_trait]
@@ -358,26 +349,6 @@ mod tests {
         async fn connect(&self, _url: &Url) -> anyhow::Result<Box<dyn crate::tunnel::Tunnel>> {
             anyhow::bail!("external connector called")
         }
-    }
-
-    #[async_trait]
-    impl StunInfoProvider for FixedStunProvider {
-        fn get_stun_info(&self) -> StunInfo {
-            StunInfo {
-                public_ip: vec!["198.51.100.7".to_owned(), "2001:db8::1".to_owned()],
-                ..Default::default()
-            }
-        }
-
-        async fn get_udp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
-            anyhow::bail!("unused by direct RPC projection test")
-        }
-
-        async fn get_tcp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
-            anyhow::bail!("unused by direct RPC projection test")
-        }
-
-        fn update_stun_info(&self) {}
     }
 
     fn unsupported<T>() -> io::Result<T> {
@@ -665,93 +636,6 @@ mod tests {
             .await
             .unwrap()
             .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn direct_rpc_projects_host_observations_without_instance_policy() {
-        let host = Arc::new(new_connector_host(
-            HostSocketRuntime::new(),
-            Arc::new(UnsupportedBackend::default()),
-            test_environment_snapshot(),
-            Arc::new(TestEnvironmentIo::default()),
-        ));
-        let handler = DirectConnectorRpcHandler::new_with_stun(
-            host,
-            SocketContext::default().with_socket_mark(Some(7)),
-            Some(Arc::new(FixedStunProvider)),
-        );
-
-        let response = handler
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
-            .await
-            .unwrap();
-
-        assert_eq!(
-            response.interface_ipv4s,
-            vec![std::net::Ipv4Addr::new(192, 0, 2, 1).into()]
-        );
-        assert_eq!(
-            response.interface_ipv6s,
-            vec!["2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().into()]
-        );
-        assert_eq!(
-            response.public_ipv4,
-            Some("198.51.100.7".parse::<std::net::Ipv4Addr>().unwrap().into())
-        );
-        assert_eq!(
-            response.public_ipv6,
-            Some("2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().into())
-        );
-        assert_eq!(
-            response
-                .listeners
-                .into_iter()
-                .map(Url::from)
-                .collect::<Vec<_>>(),
-            vec!["tcp://192.0.2.1:11010".parse::<Url>().unwrap()]
-        );
-    }
-
-    #[tokio::test]
-    async fn foreign_direct_rpc_preserves_parent_managed_ipv6_addresses() {
-        let host = Arc::new(new_connector_host(
-            HostSocketRuntime::new(),
-            Arc::new(UnsupportedBackend::default()),
-            test_environment_snapshot(),
-            Arc::new(TestEnvironmentIo::default()),
-        ));
-        let handler = DirectConnectorRpcHandler::new_for_foreign_network_with_stun(
-            host,
-            Arc::new(crate::connectivity::NoLocalListeners),
-            SocketContext::default().with_socket_mark(Some(7)),
-            Some(Arc::new(FixedStunProvider)),
-        );
-
-        let response = handler
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
-            .await
-            .unwrap();
-
-        assert_eq!(
-            response.interface_ipv6s,
-            vec!["2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().into()]
-        );
-        assert_eq!(
-            response.public_ipv6,
-            Some("2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().into())
-        );
-        assert_eq!(
-            response.public_ipv4,
-            Some("198.51.100.7".parse::<std::net::Ipv4Addr>().unwrap().into())
-        );
-        assert_eq!(
-            response
-                .listeners
-                .into_iter()
-                .map(Url::from)
-                .collect::<Vec<_>>(),
-            vec!["tcp://192.0.2.1:11010".parse::<Url>().unwrap()]
         );
     }
 

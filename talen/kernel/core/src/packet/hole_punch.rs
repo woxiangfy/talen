@@ -1,5 +1,6 @@
 use bytes::BytesMut;
 use rand::RngExt;
+#[cfg(test)]
 use zerocopy::FromBytes as _;
 
 use super::{UDP_TUNNEL_HEADER_SIZE, UDPTunnelHeader, UdpPacketType, ZCPacket, ZCPacketType};
@@ -34,6 +35,7 @@ pub(crate) fn new_hole_punch_packet(tid: u32, buf_len: u16) -> ZCPacket {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn hole_punch_packet_tid(data: &[u8], body_len: u16) -> Option<u32> {
     if data.len() != UDP_TUNNEL_HEADER_SIZE + body_len as usize {
         return None;

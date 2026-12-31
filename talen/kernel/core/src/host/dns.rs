@@ -21,6 +21,10 @@ impl DnsQuery {
     }
 }
 
+/// Combined DNS capability required by listener/connector runtime wiring.
+pub trait HostDnsRuntime: DnsResolver + DnsRecordResolver {}
+impl<T> HostDnsRuntime for T where T: DnsResolver + DnsRecordResolver {}
+
 #[async_trait]
 pub trait DnsResolver: Send + Sync + 'static {
     async fn resolve(&self, query: DnsQuery) -> anyhow::Result<Vec<IpAddr>>;

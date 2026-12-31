@@ -9,7 +9,6 @@ use std::{
     pin::Pin,
     str::FromStr,
     sync::Arc,
-    time::Duration,
     vec,
 };
 
@@ -21,17 +20,15 @@ use humansize::format_size;
 use rust_i18n::t;
 use service_manager::*;
 use tabled::settings::{Modify, Remove, Style, Width, location::ByColumnName, object::Columns};
-use talen_core::connectivity::stun::StunInfoProvider as _;
 use talen_native::ShellType;
 use terminal_size::{Width as TerminalWidth, terminal_size};
 use unicode_width::UnicodeWidthStr;
 
 use talen_native::service_manager::{Service, ServiceInstallOptions};
-use tokio::time::timeout;
 
 use talen_native::common::p2p_display::p2p_mode_label_opt;
 use talen_native::{
-    common::{constants::EASYTIER_VERSION, stun::runtime_stun_info_collector},
+    common::constants::EASYTIER_VERSION,
     proto::{
         acl::{Acl, AclStats},
         api::{
@@ -72,7 +69,7 @@ use talen_native::{
                 WebClientServiceClientFactory,
             },
         },
-        common::{NatType, PortForwardConfigPb, SocketType},
+        common::{PortForwardConfigPb, SocketType},
         peer_rpc::{GetGlobalPeerMapRequest, PeerCenterRpc, PeerCenterRpcClientFactory},
         rpc::standalone::{RuntimeRpcClient, runtime_rpc_client},
         rpc_types::{controller::BaseController, error::Error as RpcError},
@@ -3830,28 +3827,9 @@ async fn main() -> Result<(), Error> {
             Some(RouteSubCommand::Dump) => handler.handle_route_dump().await?,
         },
         SubCommand::Stun => {
-            timeout(Duration::from_secs(25), async move {
-                let collector = runtime_stun_info_collector(Default::default());
-                loop {
-                    let ret = collector.get_stun_info();
-                    if ret.udp_nat_type != NatType::Unknown as i32
-                        && ret.tcp_nat_type != NatType::Unknown as i32
-                    {
-                        if cli.output_format == OutputFormat::Json {
-                            match serde_json::to_string_pretty(&ret) {
-                                Ok(json) => println!("{}", json),
-                                Err(e) => eprintln!("Error serializing to JSON: {}", e),
-                            }
-                        } else {
-                            println!("stun info: {:#?}", ret);
-                        }
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            })
-            .await
-            .context("STUN probe timed out after 25 seconds")?;
+            anyhow::bail!(
+                "the external STUN NAT classifier has been removed; public address observation now comes from same-network peers with mode = \"reflector\""
+            );
         }
         SubCommand::PeerCenter => {
             handler.handle_peer_center().await?;

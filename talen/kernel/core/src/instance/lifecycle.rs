@@ -120,9 +120,6 @@ where
             .ok_or_else(|| anyhow::anyhow!("packet egress is one-shot and already started"))?;
         self.packet_egress.start(packet_receiver).await?;
         self.peer_manager.run().await.map_err(anyhow::Error::from)?;
-        if let Some(direct) = &self.direct {
-            direct.run();
-        }
         #[cfg(feature = "tcp-hole-punch")]
         if let Some(tcp_hole_punch) = &self.tcp_hole_punch {
             tcp_hole_punch.run();
@@ -212,9 +209,6 @@ where
         #[cfg(feature = "tcp-hole-punch")]
         if let Some(tcp_hole_punch) = &self.tcp_hole_punch {
             tcp_hole_punch.stop().await;
-        }
-        if let Some(direct) = &self.direct {
-            direct.stop().await;
         }
         self.peer_center.stop().await;
 

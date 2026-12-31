@@ -98,16 +98,9 @@ where
     }
 
     pub async fn node_snapshot(&self) -> crate::peers::peer_manager::NodeSnapshot {
-        let mut snapshot = self
-            .peer_manager
+        self.peer_manager
             .node_snapshot(self.running_listeners())
-            .await;
-        if let Some(direct) = &self.direct {
-            snapshot.ip_list = direct
-                .local_address_observations_with_stun(&snapshot.stun_info)
-                .await;
-        }
-        snapshot
+            .await
     }
 
     pub async fn route_snapshots(&self) -> Vec<crate::proto::core_peer::peer::Route> {

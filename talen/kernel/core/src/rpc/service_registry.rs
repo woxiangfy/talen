@@ -85,8 +85,7 @@ pub struct ServiceRegistry {
 fn is_peer_rpc_control_service(service_name: &str) -> bool {
     matches!(
         service_name,
-        "DirectConnectorRpc"
-            | "PeerCenterRpc"
+        "PeerCenterRpc"
             | "OspfRouteRpc"
             | "PublicIpv6AddrRpc"
             | "UdpHolePunchRpc"

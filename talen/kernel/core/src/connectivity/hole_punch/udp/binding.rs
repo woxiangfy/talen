@@ -1,13 +1,11 @@
 //! Core-owned UDP hole-punch socket/session runtime.
 
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::{Arc, Weak},
+    sync::Arc,
     time::Instant,
 };
 
-use anyhow::Context as _;
 use async_trait::async_trait;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -21,18 +19,16 @@ use crate::{
         },
         hole_punch::{HolePunchRpcRegistry, HolePunchTunnelSink},
         protocol::ClientProtocolUpgrader,
-        stun::{StunInfoProvider, StunSocketMapper},
     },
     foundation::time::sleep,
     proto::peer_rpc::UdpHolePunchRpcServer,
     socket::{
-        IpVersion, ListenerConnectionCounter, SocketContext,
+        IpVersion, SocketContext,
         tcp::VirtualTcpSocketFactory,
         udp::{
             DIRECT_CHECK_ATTEMPT_TTL, DirectAttemptId, DirectCheckRegistry, InbandProbeNonce,
             InbandReflectRegistry, UdpBindOptions, UdpSessionLayer, UdpSessionSocket,
-            UdpSessionStunResponder, VirtualUdpSocket, VirtualUdpSocketFactory,
-            build_inband_probe_packet,
+            VirtualUdpSocket, VirtualUdpSocketFactory, build_inband_probe_packet,
         },
     },
 };
@@ -43,8 +39,7 @@ use super::{
     ProtocolUdpHolePunchTransportSink, ReflectProbe, ReflectProbeFailureReport,
     ReflectorHealthView, ReflectorProbeBreaker, ReflectorProbeHealthState,
     ReflectorPublicIpFetcher, UdpHolePunchConnector, UdpHolePunchPeerSource, UdpHolePunchRuntime,
-    UdpHolePunchSignalError, UdpHolePunchSignaling, UdpPunchAcceptor, UdpPunchListener,
-    UdpPunchSocket, UdpResolvedPublicAddr, UdpSymPunchLock,
+    UdpHolePunchSignalError, UdpHolePunchSignaling, UdpPunchSocket,
     direct::{DirectCheckCoordinator, candidate_priority, sanitize_direct_candidates},
     rpc::{PeerRpcUdpHolePunchSignaling, UdpHolePunchRpcEndpoint, UdpHolePunchRpcSource},
     usable_reflect_endpoint_ipv4,
@@ -52,9 +47,6 @@ use super::{
 
 /// Max number of reflectors tried per address resolution attempt.
 const INBAND_REFLECT_MAX_REFLECTORS: usize = 4;
-/// Minimum interval between summary logs when in-band public mapping fails
-/// and resolution falls back to STUN / port mapping.
-const INBAND_FALLBACK_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// Claim lifetime requested from a reflector for one observation attempt.
 const INBAND_REFLECT_PROBE_TIMEOUT_MS: u32 = 800;
 /// Probe rounds per reflector; each round is followed by one RPC poll.
@@ -70,9 +62,6 @@ const INBAND_REFLECT_OBSERVE_TIMEOUT: std::time::Duration = std::time::Duration:
 const INBAND_PHASE2_OBSERVE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1800);
 /// UPnP/NAT-PMP port mapping budget during Phase 2 candidate preparation.
 const DIRECT_UPNP_MAP_BUDGET: std::time::Duration = std::time::Duration::from_millis(800);
-/// Short-lived cache for Phase 1 public observations keyed by the local UDP
-/// port they were observed from (NAT mappings are per local socket/port).
-const INBAND_PUBLIC_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 /// Upper bound on concurrent candidate check sockets per node.
 const DIRECT_CHECK_MAX_CONCURRENT: usize = 32;
 /// How often a reflector refreshes its public IPv4 using configured
@@ -177,26 +166,6 @@ pub(crate) fn filter_reflect_probe_targets(
             IpAddr::V6(_) => true,
         })
         .collect()
-}
-
-/// Try reflectors in preference order, up to [`INBAND_REFLECT_MAX_REFLECTORS`],
-/// stopping at the first successful observation.
-async fn try_inband_reflectors<F, Fut>(
-    reflectors: Vec<crate::config::PeerId>,
-    mut attempt: F,
-) -> Option<SocketAddr>
-where
-    F: FnMut(crate::config::PeerId) -> Fut,
-    Fut: std::future::Future<Output = Option<SocketAddr>>,
-{
-    for peer_id in reflectors.into_iter().take(INBAND_REFLECT_MAX_REFLECTORS) {
-        if let Some(observed) = attempt(peer_id).await
-            && is_public_unicast_observed_addr(observed)
-        {
-            return Some(observed);
-        }
-    }
-    None
 }
 
 /// Outcome of one in-band observation attempt against one reflector.
@@ -437,91 +406,6 @@ where
     .collect()
 }
 
-async fn resolve_public_addr_with_policy<S>(
-    stun: &dyn StunSocketMapper<S>,
-    platform: Option<Arc<dyn UdpPortMappingPlatform>>,
-    events: Arc<dyn crate::events::CoreEventSink>,
-    socket: Arc<S>,
-    local_listener: &url::Url,
-    disable_upnp: bool,
-    inband_addr: Option<SocketAddr>,
-) -> anyhow::Result<UdpResolvedPublicAddr>
-where
-    S: VirtualUdpSocket + 'static,
-{
-    let port_mapping_lease = if disable_upnp {
-        None
-    } else if let Some(platform) = platform {
-        match start_udp_port_mapping(platform, events, local_listener).await {
-            Ok(lease) => lease,
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    %local_listener,
-                    "failed to establish udp port mapping, fallback to in-band/stun public addr resolution"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let inband_addr = inband_addr.filter(|addr| {
-        let usable = is_public_unicast_observed_addr(*addr);
-        if !usable {
-            tracing::debug!(
-                observed = %addr,
-                "ignoring non-public in-band observed address; falling back to STUN mapping"
-            );
-        }
-        usable
-    });
-    let mapped_addr = match inband_addr {
-        Some(addr) => {
-            // Downstream hole-punch signaling still reads the node's public
-            // IPs from StunInfo; feed the in-band observation back in.
-            stun.report_observed_public_addr(addr);
-            tracing::debug!(
-                %local_listener,
-                inband_mapped_addr = %addr,
-                "udp public addr resolved via in-band reflection"
-            );
-            addr
-        }
-        None => stun
-            .get_udp_port_mapping_with_socket(socket)
-            .await
-            .with_context(|| format!("resolve udp public addr for {local_listener}"))?,
-    };
-    if let Some(lease) = &port_mapping_lease {
-        lease.public_addr_resolved(mapped_addr);
-    } else {
-        tracing::debug!(
-            %local_listener,
-            stun_mapped_addr = %mapped_addr,
-            "udp public addr resolved without port mapping"
-        );
-    }
-
-    Ok(UdpResolvedPublicAddr {
-        mapped_addr,
-        port_mapping_lease,
-    })
-}
-
-fn managed_local_addr_error(
-    local_addr: SocketAddr,
-    is_local_virtual_ipv4: bool,
-    is_easytier_managed_ipv6: bool,
-) -> Option<&'static str> {
-    match local_addr.ip() {
-        IpAddr::V4(_) if is_local_virtual_ipv4 => Some("local address is virtual ipv4"),
-        IpAddr::V6(_) if is_easytier_managed_ipv6 => Some("local address is easytier-managed ipv6"),
-        _ => None,
-    }
-}
-
 type HostUdpSocket<H> = <H as VirtualUdpSocketFactory>::Socket;
 type HostTcpSocket<H> = <H as VirtualTcpSocketFactory>::Socket;
 type CoreUdpSessionLayer<H> = UdpSessionLayer<HostUdpSocket<H>, H>;
@@ -580,9 +464,7 @@ where
     pub(crate) fn new(
         peer_source: Arc<P>,
         host: Arc<H>,
-        stun: Arc<dyn StunSocketMapper<HostUdpSocket<H>>>,
         platform: Option<Arc<dyn UdpPortMappingPlatform>>,
-        events: Arc<dyn crate::events::CoreEventSink>,
         socket_context: SocketContext,
         protocol: Arc<dyn ClientProtocolUpgrader<HostTcpSocket<H>>>,
         inband_reflect: Arc<InbandReflectRegistry>,
@@ -590,8 +472,6 @@ where
         local_listeners: Arc<dyn LocalListenerUrls>,
         reflector_public_ip_fetcher: Option<Arc<dyn ReflectorPublicIpFetcher>>,
     ) -> Self {
-        let stun_mapper = stun.clone();
-        let stun_info: Arc<dyn StunInfoProvider> = stun;
         let transport_sink = Arc::new(ProtocolUdpHolePunchTransportSink::new(
             protocol,
             peer_source.clone(),
@@ -599,32 +479,22 @@ where
         let runtime = Arc::new(CoreUdpHolePunchRuntime::new(
             host,
             peer_source.clone(),
-            stun_mapper,
             platform,
-            events,
             socket_context,
             inband_reflect,
             tcp_inband_reflect,
             local_listeners,
         ));
-        let sym_punch_lock = UdpSymPunchLock::default();
         let client = UdpHolePunchConnector::new(
             peer_source.clone(),
             Arc::new(PeerRpcUdpHolePunchSignaling::new(peer_source.clone())),
             transport_sink.clone(),
             runtime.clone(),
-            stun_info.clone(),
-            sym_punch_lock.clone(),
             Some(peer_source.p2p_demand_notify()),
         );
 
         Self {
-            server: UdpHolePunchRpcEndpoint::new(
-                stun_info,
-                transport_sink,
-                sym_punch_lock,
-                runtime,
-            ),
+            server: UdpHolePunchRpcEndpoint::new(transport_sink, runtime),
             client,
             peer_source,
             reflector_public_ip_fetcher,
@@ -802,66 +672,6 @@ where
     }
 }
 
-struct CoreUdpPunchAcceptor<H>
-where
-    H: VirtualUdpSocketFactory,
-    HostUdpSocket<H>: VirtualUdpSocket,
-{
-    layer: Arc<CoreUdpSessionLayer<H>>,
-}
-
-#[async_trait]
-impl<H> UdpPunchAcceptor for CoreUdpPunchAcceptor<H>
-where
-    H: VirtualUdpSocketFactory + UdpSessionStunResponder<HostUdpSocket<H>> + Send + Sync + 'static,
-    HostUdpSocket<H>: VirtualUdpSocket + 'static,
-{
-    async fn accept(&mut self) -> anyhow::Result<UdpPunchSocket> {
-        let session = self.layer.accept().await?;
-        let remote_addr = session.peer_addr()?;
-        Ok(UdpPunchSocket::new(
-            session,
-            remote_addr,
-            self.layer.clone(),
-        ))
-    }
-}
-
-struct CoreUdpPunchConnCounter<H>
-where
-    H: VirtualUdpSocketFactory,
-    HostUdpSocket<H>: VirtualUdpSocket,
-{
-    layer: Weak<CoreUdpSessionLayer<H>>,
-}
-
-impl<H> std::fmt::Debug for CoreUdpPunchConnCounter<H>
-where
-    H: VirtualUdpSocketFactory,
-    HostUdpSocket<H>: VirtualUdpSocket,
-{
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CoreUdpPunchConnCounter")
-            .finish_non_exhaustive()
-    }
-}
-
-impl<H> ListenerConnectionCounter for CoreUdpPunchConnCounter<H>
-where
-    H: VirtualUdpSocketFactory + UdpSessionStunResponder<HostUdpSocket<H>> + Send + Sync + 'static,
-    HostUdpSocket<H>: VirtualUdpSocket + 'static,
-{
-    fn get(&self) -> Option<u32> {
-        Some(
-            self.layer
-                .upgrade()
-                .map(|layer| layer.active_session_count() as u32)
-                .unwrap_or(0),
-        )
-    }
-}
-
 pub struct CoreUdpHolePunchRuntime<H, P>
 where
     H: DirectConnectorHost,
@@ -869,9 +679,7 @@ where
 {
     host: Arc<H>,
     peer_source: Arc<P>,
-    stun: Arc<dyn StunSocketMapper<HostUdpSocket<H>>>,
     platform: Option<Arc<dyn UdpPortMappingPlatform>>,
-    events: Arc<dyn crate::events::CoreEventSink>,
     socket_context: SocketContext,
     inband_reflect: Arc<InbandReflectRegistry>,
     tcp_inband_reflect: Arc<InbandReflectRegistry>,
@@ -882,40 +690,9 @@ where
     reflector_breaker: ReflectorProbeBreaker,
     nonpublic_reflect_cooldown: NonPublicReflectCooldown,
     last_reflect_failure: parking_lot::Mutex<Option<String>>,
-    last_inband_fallback_log: parking_lot::Mutex<Option<std::time::Instant>>,
     last_reflect_peer_discovery: parking_lot::Mutex<Option<std::time::Instant>>,
     direct_check_permits: Arc<Semaphore>,
     direct_check_coordinator: Arc<DirectCheckCoordinator>,
-    inband_public_cache: parking_lot::Mutex<HashMap<u16, (std::time::Instant, SocketAddr)>>,
-}
-
-fn get_cached_public_observation(
-    cache: &parking_lot::Mutex<HashMap<u16, (std::time::Instant, SocketAddr)>>,
-    port: u16,
-    now: std::time::Instant,
-) -> Option<SocketAddr> {
-    if port == 0 {
-        return None;
-    }
-    let mut entries = cache.lock();
-    entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < INBAND_PUBLIC_CACHE_TTL);
-    entries.get(&port).map(|(_, addr)| *addr)
-}
-
-fn put_cached_public_observation(
-    cache: &parking_lot::Mutex<HashMap<u16, (std::time::Instant, SocketAddr)>>,
-    port: u16,
-    addr: SocketAddr,
-    now: std::time::Instant,
-) {
-    if port == 0 || addr.port() == 0 || !is_public_unicast_observed_addr(addr) {
-        return;
-    }
-    let mut entries = cache.lock();
-    if entries.len() > 32 {
-        entries.clear();
-    }
-    entries.insert(port, (now, addr));
 }
 
 impl<H, P> CoreUdpHolePunchRuntime<H, P>
@@ -928,9 +705,7 @@ where
     pub fn new(
         host: Arc<H>,
         peer_source: Arc<P>,
-        stun: Arc<dyn StunSocketMapper<HostUdpSocket<H>>>,
         platform: Option<Arc<dyn UdpPortMappingPlatform>>,
-        events: Arc<dyn crate::events::CoreEventSink>,
         socket_context: SocketContext,
         inband_reflect: Arc<InbandReflectRegistry>,
         tcp_inband_reflect: Arc<InbandReflectRegistry>,
@@ -939,9 +714,7 @@ where
         Self {
             host,
             peer_source,
-            stun,
             platform,
-            events,
             socket_context,
             inband_reflect,
             tcp_inband_reflect,
@@ -952,91 +725,9 @@ where
             reflector_breaker: ReflectorProbeBreaker::default(),
             nonpublic_reflect_cooldown: NonPublicReflectCooldown::default(),
             last_reflect_failure: parking_lot::Mutex::new(None),
-            last_inband_fallback_log: parking_lot::Mutex::new(None),
             last_reflect_peer_discovery: parking_lot::Mutex::new(None),
             direct_check_permits: Arc::new(Semaphore::new(DIRECT_CHECK_MAX_CONCURRENT)),
             direct_check_coordinator: Arc::new(DirectCheckCoordinator::new()),
-            inband_public_cache: parking_lot::Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn session_layer(&self, socket: Arc<HostUdpSocket<H>>) -> Arc<CoreUdpSessionLayer<H>> {
-        Arc::new(UdpSessionLayer::new_with_parts(
-            socket,
-            self.host.clone(),
-            // The legacy unauthenticated STUN responder has been retired.
-            false,
-            Some(self.inband_reflect.clone()),
-        ))
-    }
-
-    async fn create_listener_with_mapping(
-        &self,
-        resolve_public_addr: bool,
-        port: Option<u16>,
-    ) -> anyhow::Result<UdpPunchListener<HostUdpSocket<H>>> {
-        let bind = match port {
-            Some(port) => UdpBindOptions::hole_punch_candidate().with_local_addr(Some(
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)),
-            )),
-            None => UdpBindOptions::hole_punch_control(),
-        }
-        .with_context(self.socket_context.clone().with_ip_version(IpVersion::V4));
-        let socket = self.host.bind_udp(bind).await?;
-        let local_port = socket.local_addr()?.port();
-        let resolved = if resolve_public_addr {
-            self.resolve_public_addr(socket.clone()).await?
-        } else {
-            UdpResolvedPublicAddr {
-                mapped_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local_port)),
-                port_mapping_lease: None,
-            }
-        };
-
-        let layer = self.session_layer(socket.clone());
-        let hole_punch_observers = layer.hole_punch_observers();
-        let conn_counter = Arc::new(CoreUdpPunchConnCounter {
-            layer: Arc::downgrade(&layer),
-        });
-        let acceptor = Box::new(CoreUdpPunchAcceptor { layer });
-
-        Ok(UdpPunchListener {
-            socket,
-            hole_punch_observers,
-            mapped_addr: resolved.mapped_addr,
-            conn_counter,
-            acceptor,
-            port_mapping_lease: resolved.port_mapping_lease,
-        })
-    }
-
-    async fn resolve_public_addr(
-        &self,
-        socket: Arc<HostUdpSocket<H>>,
-    ) -> anyhow::Result<UdpResolvedPublicAddr> {
-        let local_port = socket.local_addr()?.port();
-        let local_listener: url::Url = format!("udp://0.0.0.0:{local_port}").parse()?;
-        let inband_addr = self.resolve_inband_public_addr(&socket).await;
-        let reflect_failure = if inband_addr.is_none() {
-            self.last_reflect_failure.lock().clone()
-        } else {
-            None
-        };
-        let resolved = resolve_public_addr_with_policy(
-            self.stun.as_ref(),
-            self.platform.clone(),
-            self.events.clone(),
-            socket,
-            &local_listener,
-            !self.peer_source.p2p_policy().udp_port_mapping_active(),
-            inband_addr,
-        )
-        .await;
-        match (resolved, reflect_failure) {
-            (Err(error), Some(reason)) => Err(error).context(format!(
-                "in-band reflector probe failed before STUN fallback: {reason}"
-            )),
-            (result, _) => result,
         }
     }
 
@@ -1251,71 +942,6 @@ where
         observations
     }
 
-    /// Ask an authenticated member to observe the public source address of
-    /// probes sent from `socket` (in-band direct Phase 1). Returns `None`
-    /// when no reflector is available or reachable, letting the caller fall
-    /// back to the legacy STUN path.
-    async fn resolve_inband_public_addr(
-        &self,
-        socket: &Arc<HostUdpSocket<H>>,
-    ) -> Option<SocketAddr> {
-        // In-band reflection only runs for nodes that explicitly opted into
-        // UDP punching; otherwise the node stays passive.
-        if !self.peer_source.p2p_policy().accepts_udp() {
-            return None;
-        }
-        *self.last_reflect_failure.lock() = None;
-        let reflectors = self.peer_source.inband_reflect_candidates().await;
-        if reflectors.is_empty() {
-            return None;
-        }
-        let local_port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
-        if let Some(cached) = get_cached_public_observation(
-            &self.inband_public_cache,
-            local_port,
-            std::time::Instant::now(),
-        ) {
-            tracing::debug!(%cached, local_port, "reusing cached in-band public mapping");
-            return Some(cached);
-        }
-        let signaling = PeerRpcUdpHolePunchSignaling::new(self.peer_source.clone());
-        let resolved = try_inband_reflectors(reflectors.clone(), |peer_id| {
-            self.observe_via_reflector(socket, &signaling, peer_id)
-        })
-        .await;
-        if let Some(addr) = resolved {
-            put_cached_public_observation(
-                &self.inband_public_cache,
-                local_port,
-                addr,
-                std::time::Instant::now(),
-            );
-        }
-        if resolved.is_none() {
-            // Surface why no in-band public mapping is used at the default info
-            // log level (rate-limited so recurring listener retries stay quiet).
-            let now = Instant::now();
-            let non_public_cooldown = reflectors
-                .iter()
-                .filter(|peer_id| self.nonpublic_reflect_cooldown.in_cooldown(**peer_id, now))
-                .count();
-            let mut last_log = self.last_inband_fallback_log.lock();
-            let due = last_log
-                .is_none_or(|prev| now.duration_since(prev) >= INBAND_FALLBACK_LOG_INTERVAL);
-            if due {
-                *last_log = Some(now);
-                let reason = self.last_reflect_failure.lock().clone();
-                tracing::info!(
-                    candidates = reflectors.len(),
-                    non_public_cooldown,
-                    reason = reason.as_deref().unwrap_or("no usable observation"),
-                    "in-band public mapping unavailable; falling back to STUN/port mapping"
-                );
-            }
-        }
-        resolved
-    }
-
     /// Ask directly connected peers which IPv4 endpoint they see for us. A
     /// reflector behind 1:1 NAT / EIP / port forwarding only knows private
     /// interface addresses; if it dialed a peer (e.g. a public server) and
@@ -1418,31 +1044,6 @@ where
             self.peer_source.set_reflector_degraded(degraded);
         }
     }
-
-    async fn validate_socket_route(
-        &self,
-        context: SocketContext,
-        remote_addr: SocketAddr,
-    ) -> anyhow::Result<()> {
-        let local_addr = self
-            .host
-            .local_addr_for_remote(remote_addr, context)
-            .await?;
-        let is_local_virtual_ipv4 = match local_addr.ip() {
-            IpAddr::V4(ip) => self.peer_source.is_local_virtual_ip(&IpAddr::V4(ip)),
-            IpAddr::V6(_) => false,
-        };
-        let is_easytier_managed_ipv6 = match local_addr.ip() {
-            IpAddr::V4(_) => false,
-            IpAddr::V6(ip) => self.peer_source.is_easytier_managed_ipv6(&ip).await,
-        };
-        if let Some(error) =
-            managed_local_addr_error(local_addr, is_local_virtual_ipv4, is_easytier_managed_ipv6)
-        {
-            anyhow::bail!(error);
-        }
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -1486,6 +1087,13 @@ where
 
     fn initiates_inband_direct(&self) -> bool {
         self.peer_source.p2p_policy().initiates_udp()
+    }
+
+    fn direct_reject_counter(
+        &self,
+        reason: &'static str,
+    ) -> Option<crate::foundation::stats::CounterHandle> {
+        self.peer_source.direct_reject_counter(reason)
     }
 
     fn local_peer_id(&self) -> Option<crate::config::PeerId> {
@@ -1595,46 +1203,6 @@ where
             .await
     }
 
-    async fn resolve_udp_public_addr(
-        &self,
-        socket: Arc<Self::Socket>,
-    ) -> anyhow::Result<UdpResolvedPublicAddr> {
-        self.resolve_public_addr(socket).await
-    }
-
-    async fn create_listener(
-        &self,
-        _prefer_port_mapping: bool,
-    ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
-        self.create_listener_with_mapping(true, None).await
-    }
-
-    async fn create_port_bound_listener(
-        &self,
-        port: u16,
-    ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
-        self.create_listener_with_mapping(false, Some(port)).await
-    }
-
-    async fn connect_with_socket(
-        &self,
-        socket: Arc<Self::Socket>,
-        remote: SocketAddr,
-    ) -> anyhow::Result<UdpPunchSocket> {
-        self.validate_socket_route(socket.socket_context(), remote)
-            .await?;
-        let layer = self.session_layer(socket);
-        let session = layer.connect(remote).await?;
-        if session.peer_addr()? != remote {
-            tracing::debug!(
-                recv_addr = ?session.peer_addr()?,
-                ?remote,
-                "udp connect addr not match"
-            );
-        }
-        Ok(UdpPunchSocket::new(session, remote, layer))
-    }
-
     fn direct_check_coordinator(&self) -> Option<Arc<DirectCheckCoordinator>> {
         Some(self.direct_check_coordinator.clone())
     }
@@ -1645,10 +1213,6 @@ where
 
     fn is_virtual_network_ipv4(&self, ip: &Ipv4Addr) -> bool {
         self.peer_source.is_virtual_network_ipv4(ip)
-    }
-
-    fn udp_port_mapping_active(&self) -> bool {
-        self.peer_source.p2p_policy().udp_port_mapping_active()
     }
 
     async fn prepare_direct_check(
@@ -1682,7 +1246,7 @@ where
             }
             match tokio::time::timeout(
                 DIRECT_UPNP_MAP_BUDGET,
-                start_udp_port_mapping(platform, self.events.clone(), &local_listener),
+                start_udp_port_mapping(platform, &local_listener),
             )
             .await
             {
@@ -1765,14 +1329,8 @@ where
 mod tests {
     use std::{
         io,
-        net::{Ipv6Addr, SocketAddrV6},
-        sync::{
-            Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::atomic::{AtomicUsize, Ordering},
     };
-
-    use crate::{connectivity::stun::StunInfoProvider, proto::common::StunInfo};
 
     use super::*;
 
@@ -1794,306 +1352,6 @@ mod tests {
         async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
             std::future::pending().await
         }
-    }
-
-    struct MockStun {
-        mapped_addr: SocketAddr,
-        fail: bool,
-        calls: AtomicUsize,
-        reported: Mutex<Vec<SocketAddr>>,
-    }
-
-    impl MockStun {
-        fn succeeds_with(mapped_addr: SocketAddr) -> Self {
-            Self {
-                mapped_addr,
-                fail: false,
-                calls: AtomicUsize::new(0),
-                reported: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn failing() -> Self {
-            Self {
-                mapped_addr: "0.0.0.0:0".parse().unwrap(),
-                fail: true,
-                calls: AtomicUsize::new(0),
-                reported: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl StunInfoProvider for MockStun {
-        fn get_stun_info(&self) -> StunInfo {
-            StunInfo::default()
-        }
-
-        async fn get_udp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
-            Ok(self.mapped_addr)
-        }
-
-        async fn get_tcp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
-            Ok(self.mapped_addr)
-        }
-
-        fn update_stun_info(&self) {}
-
-        fn report_observed_public_addr(&self, addr: SocketAddr) {
-            self.reported.lock().unwrap().push(addr);
-        }
-    }
-
-    #[async_trait]
-    impl StunSocketMapper<MockSocket> for MockStun {
-        async fn get_udp_port_mapping_with_socket(
-            &self,
-            _socket: Arc<MockSocket>,
-        ) -> anyhow::Result<SocketAddr> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
-                anyhow::bail!("mock STUN failure");
-            }
-            Ok(self.mapped_addr)
-        }
-    }
-
-    #[derive(Debug, Default)]
-    struct LeaseState {
-        drops: AtomicUsize,
-    }
-
-    #[derive(Default)]
-    struct MockEvents {
-        established: Mutex<Vec<crate::events::CoreEvent>>,
-    }
-
-    impl crate::events::CoreEventSink for MockEvents {
-        fn emit(&self, event: crate::events::CoreEvent) {
-            self.established.lock().unwrap().push(event);
-        }
-    }
-
-    #[derive(Debug)]
-    struct MockMapping {
-        state: Arc<LeaseState>,
-        backend: crate::connectivity::hole_punch::port_mapping::UdpPortMappingBackend,
-    }
-
-    #[async_trait]
-    impl crate::connectivity::hole_punch::port_mapping::ActiveUdpPortMapping for MockMapping {
-        fn backend(&self) -> crate::connectivity::hole_punch::port_mapping::UdpPortMappingBackend {
-            self.backend
-        }
-
-        fn local_addr(&self) -> SocketAddr {
-            "192.168.1.5:30123".parse().unwrap()
-        }
-
-        fn gateway_external_port(&self) -> u16 {
-            40123
-        }
-
-        async fn renew(&self) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        async fn remove(&self) -> anyhow::Result<()> {
-            self.state.drops.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    struct MockPlatform {
-        calls: AtomicUsize,
-        fail: bool,
-        lease_state: Arc<LeaseState>,
-    }
-
-    impl MockPlatform {
-        fn failing() -> Self {
-            Self {
-                calls: AtomicUsize::new(0),
-                fail: true,
-                lease_state: Arc::default(),
-            }
-        }
-
-        fn with_lease(lease_state: Arc<LeaseState>) -> Self {
-            Self {
-                calls: AtomicUsize::new(0),
-                fail: false,
-                lease_state,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl UdpPortMappingPlatform for MockPlatform {
-        async fn establish_udp_port_mapping(
-            &self,
-            backend: crate::connectivity::hole_punch::port_mapping::UdpPortMappingBackend,
-            _local_listener: &url::Url,
-        ) -> Result<
-            Box<dyn crate::connectivity::hole_punch::port_mapping::ActiveUdpPortMapping>,
-            crate::connectivity::hole_punch::port_mapping::UdpPortMappingAttemptError,
-        > {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
-                return Err(
-                    crate::connectivity::hole_punch::port_mapping::UdpPortMappingAttemptError::establishment(
-                        anyhow::anyhow!("mock port-mapping failure"),
-                    ),
-                );
-            }
-            Ok(Box::new(MockMapping {
-                state: self.lease_state.clone(),
-                backend,
-            }))
-        }
-    }
-
-    fn socket() -> Arc<MockSocket> {
-        Arc::new(MockSocket {
-            local_addr: "0.0.0.0:30123".parse().unwrap(),
-        })
-    }
-
-    fn listener_url() -> url::Url {
-        "udp://0.0.0.0:30123".parse().unwrap()
-    }
-
-    #[tokio::test]
-    async fn port_mapping_failure_falls_back_to_stun() {
-        let mapped_addr = "198.51.100.8:40123".parse().unwrap();
-        let stun = MockStun::succeeds_with(mapped_addr);
-        let platform = Arc::new(MockPlatform::failing());
-
-        let resolved = resolve_public_addr_with_policy(
-            &stun,
-            Some(platform.clone()),
-            Arc::new(()),
-            socket(),
-            &listener_url(),
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(resolved.mapped_addr, mapped_addr);
-        assert!(resolved.port_mapping_lease.is_none());
-        assert_eq!(platform.calls.load(Ordering::SeqCst), 2);
-        assert_eq!(stun.calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn stun_failure_releases_mapping_without_notification() {
-        let lease_state = Arc::new(LeaseState::default());
-        let platform = Arc::new(MockPlatform::with_lease(lease_state.clone()));
-        let events = Arc::new(MockEvents::default());
-
-        let result = resolve_public_addr_with_policy(
-            &MockStun::failing(),
-            Some(platform),
-            events.clone(),
-            socket(),
-            &listener_url(),
-            false,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while lease_state.drops.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(lease_state.drops.load(Ordering::SeqCst), 1);
-        assert!(events.established.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn disable_upnp_is_applied_per_resolution() {
-        let mapped_addr = "198.51.100.9:40124".parse().unwrap();
-        let stun = MockStun::succeeds_with(mapped_addr);
-        let lease_state = Arc::new(LeaseState::default());
-        let platform = Arc::new(MockPlatform::with_lease(lease_state));
-
-        let disabled = resolve_public_addr_with_policy(
-            &stun,
-            Some(platform.clone()),
-            Arc::new(()),
-            socket(),
-            &listener_url(),
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(disabled.port_mapping_lease.is_none());
-        assert_eq!(platform.calls.load(Ordering::SeqCst), 0);
-
-        let enabled = resolve_public_addr_with_policy(
-            &stun,
-            Some(platform.clone()),
-            Arc::new(()),
-            socket(),
-            &listener_url(),
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(enabled.port_mapping_lease.is_some());
-        assert_eq!(platform.calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn successful_mapping_is_notified_and_held_with_result() {
-        let mapped_addr = "198.51.100.10:40125".parse().unwrap();
-        let lease_state = Arc::new(LeaseState::default());
-        let platform = Arc::new(MockPlatform::with_lease(lease_state.clone()));
-        let events = Arc::new(MockEvents::default());
-
-        let resolved = resolve_public_addr_with_policy(
-            &MockStun::succeeds_with(mapped_addr),
-            Some(platform),
-            events.clone(),
-            socket(),
-            &listener_url(),
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-
-        {
-            let established = events.established.lock().unwrap();
-            assert!(matches!(
-                established.as_slice(),
-                [crate::events::CoreEvent::UdpPortMappingEstablished {
-                    local_listener,
-                    mapped_listener,
-                    backend,
-                }] if local_listener == &listener_url()
-                    && mapped_listener.as_str() == "udp://198.51.100.10:40125"
-                    && backend == "igd"
-            ));
-        }
-        assert_eq!(lease_state.drops.load(Ordering::SeqCst), 0);
-        drop(resolved);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while lease_state.drops.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(lease_state.drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2207,53 +1465,6 @@ mod tests {
     }
 
     #[test]
-    fn inband_public_cache_is_scoped_per_local_port_ttl_and_public() {
-        let cache = parking_lot::Mutex::new(HashMap::new());
-        let t0 = std::time::Instant::now();
-        let public: SocketAddr = "117.144.66.20:13326".parse().unwrap();
-        put_cached_public_observation(&cache, 49237, public, t0);
-
-        assert_eq!(
-            get_cached_public_observation(&cache, 49237, t0),
-            Some(public)
-        );
-        // Another socket's local port must not reuse this socket's NAT port.
-        assert_eq!(get_cached_public_observation(&cache, 55681, t0), None);
-        // Non-public observations are never cached as public mappings.
-        put_cached_public_observation(&cache, 53001, "172.31.17.88:53001".parse().unwrap(), t0);
-        put_cached_public_observation(&cache, 53002, "100.64.0.5:12345".parse().unwrap(), t0);
-        assert_eq!(get_cached_public_observation(&cache, 53001, t0), None);
-        assert_eq!(get_cached_public_observation(&cache, 53002, t0), None);
-
-        // Expires after TTL.
-        let after = t0 + INBAND_PUBLIC_CACHE_TTL + std::time::Duration::from_millis(1);
-        assert_eq!(get_cached_public_observation(&cache, 49237, after), None);
-    }
-
-    #[tokio::test]
-    async fn inband_observation_bypasses_stun_mapping() {
-        let observed = "198.51.100.20:40126".parse().unwrap();
-        let stun = MockStun::failing();
-
-        let resolved = resolve_public_addr_with_policy(
-            &stun,
-            None,
-            Arc::new(()),
-            socket(),
-            &listener_url(),
-            false,
-            Some(observed),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(resolved.mapped_addr, observed);
-        assert!(resolved.port_mapping_lease.is_none());
-        assert_eq!(stun.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(*stun.reported.lock().unwrap(), vec![observed]);
-    }
-
-    #[test]
     fn observed_addr_classification_rejects_non_public_addresses() {
         for addr in [
             "203.0.113.10:40123",
@@ -2298,62 +1509,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn inband_private_observation_is_ignored_and_stun_is_used() {
-        let stun_mapped: SocketAddr = "198.51.100.8:40123".parse().unwrap();
-        let stun = MockStun::succeeds_with(stun_mapped);
-
-        let resolved = resolve_public_addr_with_policy(
-            &stun,
-            None,
-            Arc::new(()),
-            socket(),
-            &listener_url(),
-            false,
-            Some("172.31.17.88:64156".parse().unwrap()),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(resolved.mapped_addr, stun_mapped);
-        assert_eq!(stun.calls.load(Ordering::SeqCst), 1);
-        assert!(stun.reported.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn inband_private_observation_without_stun_fails() {
-        let result = resolve_public_addr_with_policy(
-            &MockStun::failing(),
-            None,
-            Arc::new(()),
-            socket(),
-            &listener_url(),
-            false,
-            Some("172.31.17.88:64156".parse().unwrap()),
-        )
-        .await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn inband_reflector_rotation_skips_non_public_observations() {
-        let mut attempts = Vec::new();
-        let public: SocketAddr = "203.0.113.30:40127".parse().unwrap();
-        let result = try_inband_reflectors(vec![7, 8, 9], |peer_id| {
-            attempts.push(peer_id);
-            let addr: Option<SocketAddr> = match peer_id {
-                7 => Some("172.31.17.88:64156".parse().unwrap()),
-                8 => Some(public),
-                _ => None,
-            };
-            async move { addr }
-        })
-        .await;
-        assert_eq!(result, Some(public));
-        assert_eq!(attempts, vec![7, 8]);
-    }
-
     #[test]
     fn public_listener_short_circuits_reflector_address_discovery() {
         let public_listener: url::Url = "udp://203.0.113.7:41990".parse().unwrap();
@@ -2394,29 +1549,6 @@ mod tests {
         assert_eq!(targets.len(), 1);
     }
 
-    #[tokio::test]
-    async fn inband_reflector_rotation_skips_failures_and_caps_attempts() {
-        let mut attempts = Vec::new();
-        let observed = "198.51.100.30:40127".parse().unwrap();
-        let result = try_inband_reflectors(vec![7, 8, 9, 10, 11], |peer_id| {
-            attempts.push(peer_id);
-            let addr = (peer_id == 9).then_some(observed);
-            async move { addr }
-        })
-        .await;
-        assert_eq!(result, Some(observed));
-        assert_eq!(attempts, vec![7, 8, 9]);
-
-        let mut attempts = Vec::new();
-        let result = try_inband_reflectors(vec![1, 2, 3, 4, 5, 6], |peer_id| {
-            attempts.push(peer_id);
-            async move { None }
-        })
-        .await;
-        assert_eq!(result, None);
-        assert_eq!(attempts, vec![1, 2, 3, 4]);
-    }
-
     struct HealthSyncMockRuntime {
         health: Arc<ReflectorProbeHealthState>,
         degraded_flag: std::sync::atomic::AtomicBool,
@@ -2435,35 +1567,6 @@ mod tests {
         }
 
         async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
-            unimplemented!("health sync only queries reflector_probe_health")
-        }
-
-        async fn resolve_udp_public_addr(
-            &self,
-            _socket: Arc<Self::Socket>,
-        ) -> anyhow::Result<UdpResolvedPublicAddr> {
-            unimplemented!("health sync only queries reflector_probe_health")
-        }
-
-        async fn create_listener(
-            &self,
-            _prefer_port_mapping: bool,
-        ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
-            unimplemented!("health sync only queries reflector_probe_health")
-        }
-
-        async fn create_port_bound_listener(
-            &self,
-            _port: u16,
-        ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
-            unimplemented!("health sync only queries reflector_probe_health")
-        }
-
-        async fn connect_with_socket(
-            &self,
-            _socket: Arc<Self::Socket>,
-            _remote: SocketAddr,
-        ) -> anyhow::Result<UdpPunchSocket> {
             unimplemented!("health sync only queries reflector_probe_health")
         }
     }
@@ -2502,27 +1605,5 @@ mod tests {
         .expect("degraded flag must auto-clear after cooldown");
         assert!(runtime.checks.load(Ordering::SeqCst) >= 2);
         drop(task);
-    }
-
-    #[test]
-    fn managed_local_addresses_are_rejected() {
-        let virtual_ipv4 = "10.144.0.2:1234".parse().unwrap();
-        assert_eq!(
-            managed_local_addr_error(virtual_ipv4, true, false),
-            Some("local address is virtual ipv4")
-        );
-        assert_eq!(managed_local_addr_error(virtual_ipv4, false, false), None);
-
-        let managed_ipv6 = SocketAddr::V6(SocketAddrV6::new(
-            "fd00::1".parse::<Ipv6Addr>().unwrap(),
-            1234,
-            0,
-            0,
-        ));
-        assert_eq!(
-            managed_local_addr_error(managed_ipv6, false, true),
-            Some("local address is easytier-managed ipv6")
-        );
-        assert_eq!(managed_local_addr_error(managed_ipv6, false, false), None);
     }
 }

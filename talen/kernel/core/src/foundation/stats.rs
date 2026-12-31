@@ -220,6 +220,14 @@ pub enum MetricName {
     /// Sends rejected because a peer connection's ordinary send queue was full
     PeerSendQueueFull,
 
+    /// Packets dropped because the connection's tunnel sink rejected them
+    /// (buffer full, invalid packet, or oversized packet)
+    PeerSinkDropped,
+
+    /// Inbound P2P direct-connect requests rejected by the responder guard
+    /// (per-peer cooldown or global rate limit)
+    P2pInboundReject,
+
     /// Access-card authentications rejected by this node, labeled with the
     /// rejection reason
     PeerCardAuthReject,
@@ -342,6 +350,8 @@ impl fmt::Display for MetricName {
             MetricName::TcpProxyConnect => write!(f, "tcp_proxy_connect"),
 
             MetricName::PeerSendQueueFull => write!(f, "peer_send_queue_full"),
+            MetricName::PeerSinkDropped => write!(f, "peer_sink_dropped"),
+            MetricName::P2pInboundReject => write!(f, "p2p_inbound_reject"),
 
             MetricName::PeerCardAuthReject => write!(f, "peer_card_auth_reject"),
             MetricName::E2eSessionNegotiations => write!(f, "e2e_session_negotiations"),

@@ -9,13 +9,28 @@ name: inband-direct-e2e
 # manual verification cannot drift apart.
 #
 # Cases (see the script header for the topology):
-#   cone-cone — direct expected, ping still works after R is killed
-#   cone-sym  — direct expected through the peer-reflexive path
-#   sym-sym   — direct must not establish; relay stays usable and retries are bounded
+#   cone-cone        — direct expected, ping still works after R is killed
+#   cone-sym         — direct expected through the peer-reflexive path
+#   sym-sym          — direct must not establish; relay stays usable and retries are bounded
+#   tcp-cone-cone    — TCP direct expected, survives killing the relay
+#   tcp-cone-sym     — TCP direct through the symmetric side dialing the cone mapping
+#   tcp-sym-sym      — TCP direct must not establish; relay stays usable
+#   passive-udp      — passive (accept-only) node accepts UDP direct from an active peer
+#   passive-tcp      — passive node accepts TCP direct from an active peer
+#   passive-reflector— reflector + passive node still reflects and accepts direct
 #
 # Trigger it from the Actions tab or with:
 #   gh workflow run inband-direct-e2e.yml --ref <branch>
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: >
+          Commit to check. Empty means "whatever triggered this run", so the
+          standalone push/PR runs pass nothing and release.yml passes the
+          commit being shipped.
+        type: string
+        required: false
   pull_request:
     paths:
       - "talen/**"
@@ -54,6 +69,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       # mold is a hard environment requirement of this repo's Linux targets
       # (see .cargo/config.toml); iproute2/iptables/ping drive the netns lab.

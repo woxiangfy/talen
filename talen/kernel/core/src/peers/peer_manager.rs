@@ -1582,6 +1582,13 @@ impl PeerManagerCore {
         self.context.p2p_policy()
     }
 
+    pub(crate) fn direct_reject_counter(
+        &self,
+        reason: &'static str,
+    ) -> Option<crate::foundation::stats::CounterHandle> {
+        self.context.direct_reject_counter(reason)
+    }
+
     pub(crate) fn reflector_public_ip_urls(&self) -> Vec<String> {
         self.context.reflector_public_ip_urls()
     }
@@ -5140,7 +5147,6 @@ mod tests {
         let packet = data_packet(77, 3);
         for origin in [
             PeerConnectionOrigin::Manual,
-            PeerConnectionOrigin::Direct,
             PeerConnectionOrigin::Listener,
             PeerConnectionOrigin::TcpHolePunch,
             PeerConnectionOrigin::UdpHolePunch,

@@ -39,11 +39,8 @@ use crate::{
     config::toml::TomlConfig,
     connectivity::hole_punch::port_mapping::UdpPortMappingPlatform,
     connectivity::hole_punch::tcp::TcpHolePunchHost,
-    connectivity::stun::{
-        StunDnsRuntime, StunInfoCollector, StunInfoProvider, StunServerConfig, StunSocketMapper,
-    },
     connectivity::{
-        direct::{DirectConnectorHost, DirectConnectorManager, DirectConnectorOptions},
+        direct::{DirectConnectorHost, DirectConnectorOptions},
         hole_punch::udp::CoreUdpHolePunchService,
         manual::{
             ManualConnectorManager, ManualConnectorOptions,
@@ -57,7 +54,7 @@ use crate::{
     events::CoreEventSink,
     gateway::dhcp::DhcpHost,
     host::{
-        dns::{DnsRecordResolver, DnsResolver},
+        dns::{DnsRecordResolver, DnsResolver, HostDnsRuntime},
         packet::{HostPacketReceiver, PacketSink, host_packet_channel},
     },
     listener::{
@@ -77,10 +74,7 @@ use crate::{
         public_ipv6::{CorePublicIpv6Runtime, PublicIpv6Host},
     },
     process_runtime::CoreProcessRuntime,
-    socket::{
-        tcp::VirtualTcpSocketFactory,
-        udp::{InbandReflectRegistry, VirtualUdpSocketFactory},
-    },
+    socket::{tcp::VirtualTcpSocketFactory, udp::InbandReflectRegistry},
 };
 
 use crate::gateway::proxy::cidr_table::{ProxyCidrSnapshot, ProxyCidrTable};
@@ -194,7 +188,6 @@ pub struct CoreConnectivityConfig {
     pub runtime: CoreRuntimeConfig,
     #[serde(default, skip_serializing_if = "CoreInstanceStartupPlan::is_default")]
     pub startup_plan: CoreInstanceStartupPlan,
-    pub stun: StunServerConfig,
     pub endpoint_discovery: ManualEndpointDiscoveryConfig,
     pub manual: ManualConnectorOptions,
     pub direct: DirectConnectorOptions,
@@ -287,10 +280,7 @@ where
     /// Host OS policy and build capabilities used during configuration
     /// normalization. It contains no portable TOML-derived state.
     pub config: CoreInstanceHostConfig,
-    #[cfg(any(test, feature = "test-utils"))]
-    /// Optional construction-time STUN provider used by deterministic tests.
-    stun_override: Option<Arc<dyn StunSocketMapper<<H as VirtualUdpSocketFactory>::Socket>>>,
-    dns: Arc<dyn StunDnsRuntime>,
+    dns: Arc<dyn HostDnsRuntime>,
     process_runtime: Arc<CoreProcessRuntime>,
     pub packet_egress: Arc<dyn PacketEgressHost>,
     pub instance_runtime: Arc<dyn InstanceRuntimeHost>,
@@ -326,7 +316,7 @@ where
     /// installed on the returned value before constructing the instance.
     pub fn new(
         host: Arc<H>,
-        dns: Arc<dyn StunDnsRuntime>,
+        dns: Arc<dyn HostDnsRuntime>,
         packet_sink: Arc<dyn PacketSink>,
         process_runtime: Arc<CoreProcessRuntime>,
     ) -> Self {
@@ -342,15 +332,13 @@ where
     /// bounded egress receiver directly.
     pub fn new_with_packet_egress(
         host: Arc<H>,
-        dns: Arc<dyn StunDnsRuntime>,
+        dns: Arc<dyn HostDnsRuntime>,
         packet_egress: Arc<dyn PacketEgressHost>,
         process_runtime: Arc<CoreProcessRuntime>,
     ) -> Self {
         Self {
             host,
             config: CoreInstanceHostConfig::default(),
-            #[cfg(any(test, feature = "test-utils"))]
-            stun_override: None,
             dns,
             process_runtime,
             packet_egress,
@@ -407,14 +395,6 @@ where
     }
 }
 
-struct CoreStunPeerInfoSource(Arc<dyn StunInfoProvider>);
-
-impl PeerStunInfoSource for CoreStunPeerInfoSource {
-    fn stun_info(&self) -> crate::proto::common::StunInfo {
-        self.0.get_stun_info()
-    }
-}
-
 /// Owns the portable peer and connectivity runtime for one EasyTier instance.
 ///
 /// An instance is intentionally one-shot: after it is stopped, construct a new
@@ -434,7 +414,6 @@ where
     pub(super) peer_manager: Arc<PeerManagerCore>,
     packet_plane: Arc<CorePacketPlane>,
     pub(super) manual: Option<ManualConnectorManager<H>>,
-    pub(super) direct: Option<DirectConnectorManager<H>>,
     #[cfg(feature = "tcp-hole-punch")]
     tcp_hole_punch: Option<TcpHolePunchConnector<H, PeerManagerCore>>,
     pub(super) listener: Option<Arc<CoreListenerRuntime<H>>>,
@@ -475,23 +454,6 @@ impl<H> CoreInstance<H>
 where
     H: CoreInstanceHost,
 {
-    fn prepare_stun(
-        adapters: &CoreHostAdapters<H>,
-        config: &CoreConnectivityConfig,
-    ) -> Arc<dyn StunSocketMapper<<H as VirtualUdpSocketFactory>::Socket>> {
-        #[cfg(any(test, feature = "test-utils"))]
-        if let Some(stun_override) = &adapters.stun_override {
-            return stun_override.clone();
-        }
-        Arc::new(StunInfoCollector::new_with_server_config(
-            adapters.host.clone(),
-            adapters.dns.clone(),
-            config.direct.udp_bind.context.clone(),
-            config.direct.tcp_bind.context.clone(),
-            config.stun.clone(),
-        ))
-    }
-
     /// Constructs the complete portable runtime for one EasyTier instance.
     ///
     /// This is the only instance construction entry. The normalized config is
@@ -551,14 +513,9 @@ where
         );
         let running_listeners = Arc::new(RunningListenerRegistry::default());
         let p2p_policy = runtime_config.snapshot().peer.p2p;
-        let stun = (connectivity_mode == CoreConnectivityMode::Full)
-            .then(|| Self::prepare_stun(&adapters, &config.connectivity));
-        // The legacy `DirectConnectorRpc` service is retired: foreign networks
-        // receive no direct-connector registrar.
-        let peer_stun: Arc<dyn PeerStunInfoSource> = match &stun {
-            Some(stun) => Arc::new(CoreStunPeerInfoSource(stun.clone())),
-            None => Arc::new(()),
-        };
+        // Public address observation is provided in-band by same-network
+        // reflectors; the legacy periodic STUN NAT classifier is removed.
+        let peer_stun: Arc<dyn PeerStunInfoSource> = Arc::new(());
         let foreign_rpc_registrar: Arc<
             dyn crate::peers::foreign_network::ForeignNetworkRpcRegistrar,
         > = Arc::new(());
@@ -585,8 +542,6 @@ where
         let CoreHostAdapters {
             host,
             config: _,
-            #[cfg(any(test, feature = "test-utils"))]
-                stun_override: _,
             dns,
             process_runtime,
             packet_egress,
@@ -626,7 +581,6 @@ where
             listeners: _,
             runtime: _,
             startup_plan,
-            stun: _,
             endpoint_discovery,
             manual: manual_options,
             direct: direct_options,
@@ -751,24 +705,19 @@ where
         let reflector_public_ip_fetcher: Option<
             Arc<dyn crate::connectivity::hole_punch::udp::ReflectorPublicIpFetcher>,
         > = None;
-        let udp_hole_punch = stun
-            .as_ref()
-            .zip(protocol.as_ref())
-            .map(|(stun, protocol)| {
-                CoreUdpHolePunchService::new(
-                    peer_manager.clone(),
-                    host.clone(),
-                    stun.clone(),
-                    udp_hole_punch_platform,
-                    events.clone(),
-                    direct_options.udp_bind.context.clone(),
-                    protocol.clone(),
-                    inband_reflect.clone(),
-                    tcp_reflect.clone(),
-                    running_listeners.clone(),
-                    reflector_public_ip_fetcher.clone(),
-                )
-            });
+        let udp_hole_punch = protocol.as_ref().map(|protocol| {
+            CoreUdpHolePunchService::new(
+                peer_manager.clone(),
+                host.clone(),
+                udp_hole_punch_platform,
+                direct_options.udp_bind.context.clone(),
+                protocol.clone(),
+                inband_reflect.clone(),
+                tcp_reflect.clone(),
+                running_listeners.clone(),
+                reflector_public_ip_fetcher.clone(),
+            )
+        });
         let proxy_cidr_table = Arc::new(ProxyCidrTable::from_snapshot(proxy_cidr_snapshot(
             runtime_config.snapshot().as_ref(),
         )));
@@ -844,10 +793,6 @@ where
                 )),
             )
         });
-        // The legacy STUN-based DirectConnector (old NAT-matrix UDP punching and
-        // `DirectConnectorRpc`) has been retired in favor of in-band direct.
-        // The module stays compiled until the cleanup release (P3).
-        let direct: Option<DirectConnectorManager<H>> = None;
         let peer_center = Arc::new(PeerCenterInstance::new(peer_manager.clone()));
         #[cfg(feature = "public-ipv6-provider")]
         let public_ipv6_provider = PublicIpv6ProviderRuntime::new(
@@ -887,7 +832,6 @@ where
             peer_manager,
             packet_plane,
             manual,
-            direct,
             #[cfg(feature = "tcp-hole-punch")]
             tcp_hole_punch,
             listener,

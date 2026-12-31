@@ -1039,47 +1039,6 @@ mod tests {
 
     #[async_trait]
     impl UdpHolePunchSignaling for RecordingSignaling {
-        async fn select_punch_listener(
-            &self,
-            _dst_peer_id: PeerId,
-            _request: super::super::SelectPunchListener,
-        ) -> Result<super::super::SelectPunchListenerResponse, UdpHolePunchSignalError> {
-            unimplemented!("not used by direct attempt tests")
-        }
-
-        async fn send_punch_packet_cone(
-            &self,
-            _dst_peer_id: PeerId,
-            _request: super::super::SendPunchPacketCone,
-        ) -> Result<(), UdpHolePunchSignalError> {
-            unimplemented!("not used by direct attempt tests")
-        }
-
-        async fn send_punch_packet_hard_sym(
-            &self,
-            _dst_peer_id: PeerId,
-            _request: super::super::SendPunchPacketHardSym,
-        ) -> Result<super::super::SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
-            unimplemented!("not used by direct attempt tests")
-        }
-
-        async fn send_punch_packet_easy_sym(
-            &self,
-            _dst_peer_id: PeerId,
-            _request: super::super::SendPunchPacketEasySym,
-        ) -> Result<(), UdpHolePunchSignalError> {
-            unimplemented!("not used by direct attempt tests")
-        }
-
-        async fn send_punch_packet_both_easy_sym(
-            &self,
-            _dst_peer_id: PeerId,
-            _request: super::super::SendPunchPacketBothEasySym,
-        ) -> Result<super::super::SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError>
-        {
-            unimplemented!("not used by direct attempt tests")
-        }
-
         async fn exchange_direct_candidates(
             &self,
             _dst_peer_id: PeerId,
@@ -1138,35 +1097,6 @@ mod tests {
             &self,
             _options: crate::socket::udp::UdpBindOptions,
         ) -> anyhow::Result<Arc<Self::Socket>> {
-            unimplemented!("not used by direct attempt tests")
-        }
-
-        async fn resolve_udp_public_addr(
-            &self,
-            _socket: Arc<Self::Socket>,
-        ) -> anyhow::Result<super::super::UdpResolvedPublicAddr> {
-            unimplemented!("not used by direct attempt tests")
-        }
-
-        async fn create_listener(
-            &self,
-            _prefer_port_mapping: bool,
-        ) -> anyhow::Result<super::super::UdpPunchListener<Self::Socket>> {
-            unimplemented!("not used by direct attempt tests")
-        }
-
-        async fn create_port_bound_listener(
-            &self,
-            _port: u16,
-        ) -> anyhow::Result<super::super::UdpPunchListener<Self::Socket>> {
-            unimplemented!("not used by direct attempt tests")
-        }
-
-        async fn connect_with_socket(
-            &self,
-            _socket: Arc<Self::Socket>,
-            _remote: SocketAddr,
-        ) -> anyhow::Result<UdpPunchSocket> {
             unimplemented!("not used by direct attempt tests")
         }
     }

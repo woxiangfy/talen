@@ -2,6 +2,8 @@
 
 本文是面向用户的配置说明；设计细节与迁移规则见 `docs/p2p-config-redesign.md`。
 
+> **旧 STUN 配置已废弃**：常驻 NAT 分类器与外部 STUN 查询已移除。TOML 里残留的 `stun_servers` / `tcp_stun_servers` / `stun_servers_v6` 仍可解析但不生效（启动时 WARN 一次），公网地址观测统一由同网络 `mode = "reflector"` 成员的带内探测提供。旧版打洞信令（`SelectPunchListener`、`SendPunchPacket*`、`DirectConnectorRpc`）已从协议与代码中删除；全网升级到清理后版本前，新旧节点直连会失败并自动回落中继。
+
 ## 1. 先选角色（`mode`）
 
 | 我想做什么 | 配置 |

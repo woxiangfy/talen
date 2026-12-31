@@ -1,31 +1,11 @@
-use std::sync::Arc;
+use crate::peers::conn::peer_conn::PeerConnId;
 
-use crate::{
-    connectivity::stun::StunSocketMapper, peers::conn::peer_conn::PeerConnId,
-    socket::udp::VirtualUdpSocketFactory,
-};
-
-use super::{
-    CoreHostAdapters, CoreInstance, CoreInstanceConfig, CoreInstanceHost, build_capabilities,
-};
+use super::{CoreInstance, CoreInstanceConfig, CoreInstanceHost, build_capabilities};
 
 impl CoreInstanceConfig {
     #[doc(hidden)]
     pub fn validate_build_capabilities_for_test(&self) -> anyhow::Result<()> {
         build_capabilities::validate(self)
-    }
-}
-
-impl<H> CoreHostAdapters<H>
-where
-    H: CoreInstanceHost,
-{
-    #[doc(hidden)]
-    pub fn replace_stun_provider(
-        &mut self,
-        provider: Arc<dyn StunSocketMapper<<H as VirtualUdpSocketFactory>::Socket>>,
-    ) {
-        self.stun_override = Some(provider);
     }
 }
 

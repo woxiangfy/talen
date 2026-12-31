@@ -12,10 +12,7 @@ use crate::igd_next::{
     search_gateway,
 };
 use anyhow::{Context, anyhow, bail};
-use talen_core::{
-    connectivity::stun::{StunInfoProvider, StunSocketMapper},
-    process_runtime::CoreProcessRuntime,
-};
+use talen_core::process_runtime::CoreProcessRuntime;
 use tempfile::TempDir;
 
 use super::{
@@ -27,10 +24,8 @@ use crate::{
         error::Error,
         global_ctx::GlobalCtxEvent,
         netns::NetNS,
-        stun::MockStunInfoCollector,
     },
     instance::test_instance::TestInstance as Instance,
-    proto::common::{NatType, StunInfo},
     tunnel::common::tests::wait_for_condition,
 };
 
@@ -189,54 +184,6 @@ impl Drop for DualGatewayUpnpIntegrationEnv {
         }
         cleanup_miniupnpd_processes();
         cleanup_dual_gateway_test_net();
-    }
-}
-
-#[derive(Clone)]
-struct GatewayBackedStunCollector {
-    netns: &'static str,
-    client_ip: Ipv4Addr,
-    external_ip: Ipv4Addr,
-}
-
-#[async_trait::async_trait]
-impl StunInfoProvider for GatewayBackedStunCollector {
-    fn get_stun_info(&self) -> StunInfo {
-        StunInfo {
-            udp_nat_type: NatType::PortRestricted as i32,
-            tcp_nat_type: NatType::Unknown as i32,
-            last_update_time: 0,
-            min_port: 0,
-            max_port: 0,
-            public_ip: vec![self.external_ip.to_string()],
-        }
-    }
-
-    async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
-        Ok(query_udp_mapping(self.netns, self.external_ip, self.client_ip, local_port).await?)
-    }
-
-    async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
-        Ok(SocketAddr::new(IpAddr::V4(self.external_ip), local_port))
-    }
-
-    fn update_stun_info(&self) {}
-}
-
-#[async_trait::async_trait]
-impl StunSocketMapper<crate::socket::udp::RuntimeUdpSocket> for GatewayBackedStunCollector {
-    async fn get_udp_port_mapping_with_socket(
-        &self,
-        udp: Arc<crate::socket::udp::RuntimeUdpSocket>,
-    ) -> anyhow::Result<SocketAddr> {
-        use talen_core::socket::udp::VirtualUdpSocket as _;
-        Ok(query_udp_mapping(
-            self.netns,
-            self.external_ip,
-            self.client_ip,
-            udp.local_addr()?.port(),
-        )
-        .await?)
     }
 }
 
@@ -906,7 +853,6 @@ fn create_test_instance_with_process_runtime(
     netns: Option<&str>,
     ipv4: &str,
     ipv6: &str,
-    stun_collector: Box<dyn StunSocketMapper<crate::socket::udp::RuntimeUdpSocket>>,
     configure_flags: impl FnOnce(&mut crate::common::config::Flags),
     process_runtime: Arc<CoreProcessRuntime>,
 ) -> Instance {
@@ -916,7 +862,7 @@ fn create_test_instance_with_process_runtime(
     configure_flags(&mut flags);
     config.set_flags(flags);
 
-    Instance::new_with_process_runtime_and_stun_provider(config, process_runtime, stun_collector)
+    Instance::new_with_process_runtime(config, process_runtime)
 }
 
 async fn wait_for_port_mapping_event(
@@ -1013,11 +959,6 @@ async fn instances_build_direct_connection_via_upnp_udp_hole_punch() {
         Some(DUAL_NS_A),
         "10.144.200.1/24",
         "fd20::1/64",
-        Box::new(GatewayBackedStunCollector {
-            netns: DUAL_NS_A,
-            client_ip: DUAL_CLIENT_A_IP,
-            external_ip: DUAL_EXTERNAL_A_IP,
-        }),
         |flags| flags.need_p2p = true,
         process_runtime.clone(),
     );
@@ -1028,9 +969,6 @@ async fn instances_build_direct_connection_via_upnp_udp_hole_punch() {
         None,
         "10.144.200.2/24",
         "fd20::2/64",
-        Box::new(MockStunInfoCollector {
-            udp_nat_type: NatType::Unknown,
-        }),
         |_| {},
         process_runtime.clone(),
     );
@@ -1040,11 +978,6 @@ async fn instances_build_direct_connection_via_upnp_udp_hole_punch() {
         Some(DUAL_NS_C),
         "10.144.200.3/24",
         "fd20::3/64",
-        Box::new(GatewayBackedStunCollector {
-            netns: DUAL_NS_C,
-            client_ip: DUAL_CLIENT_C_IP,
-            external_ip: DUAL_EXTERNAL_C_IP,
-        }),
         |flags| flags.need_p2p = true,
         process_runtime,
     );

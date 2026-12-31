@@ -1,34 +1,27 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration as StdDuration, Instant as StdInstant},
 };
 
 use anyhow::Error;
 use dashmap::DashMap;
 use quanta::Instant;
-use tokio::{
-    sync::{Mutex, OwnedMutexGuard, TryLockError},
-    task::JoinHandle,
-};
+use tokio::task::JoinHandle;
 
 use crate::{
     config::PeerId,
-    connectivity::stun::StunInfoProvider,
     foundation::task::{ExternalTaskSignal, PeerTaskLauncher, PeerTaskManager},
-    proto::common::NatType,
 };
 
 use crate::connectivity::hole_punch::policy::BackOff;
 
 use super::{
-    BLACKLIST_TIMEOUT_SEC, UdpBothEasySymPunchClient, UdpHolePunchClientError,
-    UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignaling, UdpHolePunchTransportSink,
-    UdpNatType, UdpPunchSocket, UdpPunchTaskInfo, UdpSymToConePunchClient, collect_udp_punch_tasks,
-    direct::run_direct_client_attempt, punch_cone_to_cone, should_blacklist_signal_error,
+    UdpHolePunchClientError, UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignaling,
+    UdpHolePunchTransportSink, UdpPunchTaskInfo, collect_udp_punch_tasks,
+    direct::run_direct_client_attempt, should_blacklist_signal_error,
 };
+
+const BLACKLIST_TIMEOUT_SEC: u64 = 3600;
 
 /// Minimum interval between repeated WARN/INFO failure lines for one peer's
 /// hole-punch task. Failures in between are counted and reported on the next
@@ -89,24 +82,9 @@ impl PunchFailureLog {
         Some(view)
     }
 
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct UdpSymPunchLock {
-    inner: Arc<Mutex<()>>,
-}
-
-impl UdpSymPunchLock {
-    #[allow(dead_code)]
-    pub(crate) async fn lock(&self) -> OwnedMutexGuard<()> {
-        self.inner.clone().lock_owned().await
-    }
-
-    pub(crate) fn try_lock(&self) -> Result<OwnedMutexGuard<()>, TryLockError> {
-        self.inner.clone().try_lock_owned()
     }
 }
 
@@ -146,7 +124,7 @@ impl UdpHolePunchBlacklist {
     }
 }
 
-struct UdpHolePunchConnectorParts<P, S, T, R>
+struct UdpHolePunchConnectorData<P, S, T, R>
 where
     P: UdpHolePunchPeerSource + 'static,
     S: UdpHolePunchSignaling + 'static,
@@ -157,31 +135,7 @@ where
     signaling: Arc<S>,
     transport_sink: Arc<T>,
     runtime: Arc<R>,
-    stun: Arc<dyn StunInfoProvider>,
-    sym_punch_lock: UdpSymPunchLock,
-    try_cone_before_sym: AtomicBool,
-}
-
-/// Fields used only by the retired legacy punch loops (`sym_punch_lock`,
-/// `try_cone_before_sym`, `both_easy_sym_client`) stay until P3 cleanup.
-#[allow(dead_code)]
-pub struct UdpHolePunchConnectorData<P, S, T, R>
-where
-    P: UdpHolePunchPeerSource + 'static,
-    S: UdpHolePunchSignaling + 'static,
-    T: UdpHolePunchTransportSink + 'static,
-    R: UdpHolePunchRuntime,
-{
-    peer_source: Arc<P>,
-    signaling: Arc<S>,
-    transport_sink: Arc<T>,
-    runtime: Arc<R>,
-    stun: Arc<dyn StunInfoProvider>,
-    sym_punch_lock: UdpSymPunchLock,
     blacklist: UdpHolePunchBlacklist,
-    try_cone_before_sym: Arc<AtomicBool>,
-    pub sym_to_cone_client: UdpSymToConePunchClient<R, S>,
-    pub both_easy_sym_client: UdpBothEasySymPunchClient<R, S>,
 }
 
 impl<P, S, T, R> UdpHolePunchConnectorData<P, S, T, R>
@@ -191,31 +145,6 @@ where
     T: UdpHolePunchTransportSink + 'static,
     R: UdpHolePunchRuntime,
 {
-    fn new(parts: Arc<UdpHolePunchConnectorParts<P, S, T, R>>) -> Arc<Self> {
-        Arc::new(Self {
-            peer_source: parts.peer_source.clone(),
-            signaling: parts.signaling.clone(),
-            transport_sink: parts.transport_sink.clone(),
-            runtime: parts.runtime.clone(),
-            stun: parts.stun.clone(),
-            sym_punch_lock: parts.sym_punch_lock.clone(),
-            blacklist: UdpHolePunchBlacklist::new(),
-            try_cone_before_sym: Arc::new(AtomicBool::new(
-                parts.try_cone_before_sym.load(Ordering::Relaxed),
-            )),
-            sym_to_cone_client: UdpSymToConePunchClient::new(
-                parts.runtime.clone(),
-                parts.signaling.clone(),
-                parts.stun.clone(),
-            ),
-            both_easy_sym_client: UdpBothEasySymPunchClient::new(
-                parts.runtime.clone(),
-                parts.signaling.clone(),
-                parts.stun.clone(),
-            ),
-        })
-    }
-
     fn should_skip_blacklisted(&self, peer_id: PeerId) -> bool {
         if self.blacklist.contains(peer_id) {
             tracing::debug!(
@@ -228,114 +157,9 @@ where
         }
     }
 
-    #[allow(dead_code)]
-    fn map_client_result(
-        &self,
-        dst_peer_id: PeerId,
-        ret: Result<Option<UdpPunchSocket>, UdpHolePunchClientError>,
-    ) -> Result<Option<UdpPunchSocket>, Error> {
-        match ret {
-            Ok(ret) => Ok(ret),
-            Err(UdpHolePunchClientError::Signaling(err)) => {
-                if should_blacklist_signal_error(&err) {
-                    self.blacklist.insert(dst_peer_id);
-                }
-                Err(err.into())
-            }
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    #[allow(dead_code)]
-    #[tracing::instrument(skip(self, ret, backoff, round, log_state), fields(dst_peer_id))]
-    async fn handle_punch_result(
-        &self,
-        dst_peer_id: PeerId,
-        ret: Result<Option<UdpPunchSocket>, Error>,
-        mut backoff: Option<&mut BackOff>,
-        round: Option<&mut u32>,
-        log_state: &mut PunchFailureLog,
-    ) -> bool {
-        let op = |rollback: bool| {
-            if rollback {
-                if let Some(backoff) = backoff.as_mut() {
-                    backoff.rollback();
-                }
-                if let Some(round) = round {
-                    *round = round.saturating_sub(1);
-                }
-            } else if let Some(round) = round {
-                *round += 1;
-            }
-        };
-
-        match ret {
-            Ok(Some(socket)) => {
-                log_state.reset();
-                let (connected, requested_url) = socket.into_connected();
-                if let Err(err) = self
-                    .transport_sink
-                    .add_client_transport(connected, requested_url)
-                    .await
-                {
-                    tracing::warn!(%dst_peer_id, ?err, "upgrade or add UDP hole-punch transport failed");
-                    op(true);
-                    false
-                } else {
-                    log_state.reset();
-                    tracing::info!(%dst_peer_id, "hole punching transport admitted; awaiting liveness measurement");
-                    true
-                }
-            }
-            Ok(None) => {
-                op(false);
-                if let Some(view) = log_state.record(StdInstant::now(), "no punched socket") {
-                    tracing::warn!(
-                        %dst_peer_id,
-                        failures = view.failures,
-                        suppressed = view.suppressed,
-                        next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
-                        "hole punching failed, no punched socket"
-                    );
-                } else {
-                    tracing::debug!(
-                        %dst_peer_id,
-                        next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
-                        "hole punching failed, no punched socket"
-                    );
-                }
-                false
-            }
-            Err(err) => {
-                // Advance backoff on errors too: persistent signaling or public
-                // address resolution errors must not hammer at the 1s floor.
-                op(false);
-                let reason = format!("{err:#}");
-                if let Some(view) = log_state.record(StdInstant::now(), &reason) {
-                    tracing::warn!(
-                        %dst_peer_id,
-                        failures = view.failures,
-                        suppressed = view.suppressed,
-                        next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
-                        error = %reason,
-                        "hole punching failed"
-                    );
-                } else {
-                    tracing::debug!(
-                        %dst_peer_id,
-                        error = %reason,
-                        next_backoff_ms = backoff.as_ref().map(|b| b.peek_next_backoff()),
-                        "hole punching failed"
-                    );
-                }
-                false
-            }
-        }
-    }
-
-    /// Phase 2 driver: candidate exchange + parallel connectivity checks.
+    /// Candidate exchange + parallel connectivity checks.
     /// Each attempt either admits one transport (`Ok(true)`) or times out and
-    /// retries after an exponential backoff, mirroring the legacy loops.
+    /// retries after an exponential backoff.
     #[tracing::instrument(skip(self))]
     async fn direct_attempt(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let dst_peer_id = task_info.dst_peer_id;
@@ -411,175 +235,6 @@ where
         }
         Ok(())
     }
-
-    #[allow(dead_code)]
-    #[tracing::instrument(skip(self))]
-    async fn cone_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
-        let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
-        let mut log_state = PunchFailureLog::default();
-
-        loop {
-            backoff.sleep_for_next_backoff().await;
-
-            if self.should_skip_blacklisted(task_info.dst_peer_id) {
-                break;
-            }
-
-            let ret = punch_cone_to_cone(
-                self.runtime.clone(),
-                self.signaling.clone(),
-                task_info.dst_peer_id,
-            )
-            .await;
-            let ret = self.map_client_result(task_info.dst_peer_id, ret);
-
-            if self
-                .handle_punch_result(
-                    task_info.dst_peer_id,
-                    ret,
-                    Some(&mut backoff),
-                    None,
-                    &mut log_state,
-                )
-                .await
-            {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    #[tracing::instrument(skip(self))]
-    async fn sym_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
-        let mut backoff =
-            BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
-        let mut round = 0;
-        let mut port_idx = rand::random::<u32>() as usize;
-        let mut log_state = PunchFailureLog::default();
-
-        loop {
-            backoff.sleep_for_next_backoff().await;
-
-            if self.should_skip_blacklisted(task_info.dst_peer_id) {
-                break;
-            }
-
-            if self.try_cone_before_sym.load(Ordering::Relaxed) {
-                let ret = punch_cone_to_cone(
-                    self.runtime.clone(),
-                    self.signaling.clone(),
-                    task_info.dst_peer_id,
-                )
-                .await;
-                let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self
-                    .handle_punch_result(task_info.dst_peer_id, ret, None, None, &mut log_state)
-                    .await
-                {
-                    break;
-                }
-                if self.should_skip_blacklisted(task_info.dst_peer_id) {
-                    break;
-                }
-            }
-
-            let ret = {
-                let _lock = self.sym_punch_lock.lock().await;
-                self.sym_to_cone_client
-                    .do_hole_punching(
-                        task_info.dst_peer_id,
-                        round,
-                        &mut port_idx,
-                        task_info.my_nat_type,
-                    )
-                    .await
-            };
-            let ret = self.map_client_result(task_info.dst_peer_id, ret);
-
-            if self
-                .handle_punch_result(
-                    task_info.dst_peer_id,
-                    ret,
-                    Some(&mut backoff),
-                    Some(&mut round),
-                    &mut log_state,
-                )
-                .await
-            {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    #[tracing::instrument(skip(self))]
-    async fn both_easy_sym(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
-        let mut backoff =
-            BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
-        let mut log_state = PunchFailureLog::default();
-
-        loop {
-            backoff.sleep_for_next_backoff().await;
-
-            if self.should_skip_blacklisted(task_info.dst_peer_id) {
-                break;
-            }
-
-            if self.try_cone_before_sym.load(Ordering::Relaxed) {
-                let ret = punch_cone_to_cone(
-                    self.runtime.clone(),
-                    self.signaling.clone(),
-                    task_info.dst_peer_id,
-                )
-                .await;
-                let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self
-                    .handle_punch_result(task_info.dst_peer_id, ret, None, None, &mut log_state)
-                    .await
-                {
-                    break;
-                }
-                if self.should_skip_blacklisted(task_info.dst_peer_id) {
-                    break;
-                }
-            }
-
-            let mut is_busy = false;
-            let ret = {
-                let _lock = self.sym_punch_lock.lock().await;
-                self.both_easy_sym_client
-                    .do_hole_punching(
-                        task_info.dst_peer_id,
-                        task_info.my_nat_type,
-                        task_info.dst_nat_type,
-                        &mut is_busy,
-                    )
-                    .await
-            };
-            let ret = self.map_client_result(task_info.dst_peer_id, ret);
-
-            if is_busy {
-                backoff.rollback();
-            } else if self
-                .handle_punch_result(
-                    task_info.dst_peer_id,
-                    ret,
-                    Some(&mut backoff),
-                    None,
-                    &mut log_state,
-                )
-                .await
-            {
-                break;
-            }
-        }
-
-        Ok(())
-    }
 }
 
 struct UdpHolePunchPeerTaskLauncher<P, S, T, R>(Arc<UdpHolePunchConnectorData<P, S, T, R>>)
@@ -614,20 +269,11 @@ where
 
     async fn collect_peers_need_task(&self) -> Vec<Self::CollectPeerItem> {
         let data = &self.0;
-        let my_nat_type = data.stun.get_stun_info().udp_nat_type;
-        let my_nat_type: UdpNatType = NatType::try_from(my_nat_type)
-            .unwrap_or(NatType::Unknown)
-            .into();
-        if !my_nat_type.is_sym() {
-            data.sym_to_cone_client.clear_udp_array().await;
-        }
-
-        // No `my_nat_type.is_open()` early return: in-band direct is driven by
-        // measured connectivity, and an open (public) node still has to be the
-        // initiator when it owns the lower peer id (see the filter below).
-
         data.blacklist.cleanup();
 
+        // No early return for open/public nodes: in-band direct is driven by
+        // measured connectivity, and an open node still has to be the
+        // initiator when it owns the lower peer id (see the filter below).
         let my_peer_id = data.peer_source.local_peer_id();
         let policy = data.peer_source.p2p_policy();
         let candidates = data.peer_source.candidates().await;
@@ -636,19 +282,11 @@ where
         // (lower peer id when both can initiate, or the active side when the
         // remote is passive). Letting both sides run a client check per peer
         // would race two independent check sockets to open the session.
-        let peers_to_connect =
-            collect_udp_punch_tasks(my_peer_id, my_nat_type, policy, candidates, |peer_id| {
-                data.blacklist.contains(peer_id)
-            })
-            .into_iter()
-            .collect::<Vec<_>>();
+        let peers_to_connect = collect_udp_punch_tasks(my_peer_id, policy, candidates, |peer_id| {
+            data.blacklist.contains(peer_id)
+        });
         for task in &peers_to_connect {
-            tracing::debug!(
-                peer_id = task.dst_peer_id,
-                peer_nat_type = ?task.dst_nat_type,
-                ?my_nat_type,
-                "found peer to do hole punching"
-            );
+            tracing::debug!(peer_id = task.dst_peer_id, "found peer to do hole punching");
         }
 
         peers_to_connect
@@ -659,15 +297,10 @@ where
         item: Self::CollectPeerItem,
     ) -> JoinHandle<Result<Self::TaskRet, Error>> {
         let data = self.0.clone();
-        // The legacy NAT-type matrix has been retired; only in-band direct
-        // attempts are collected.
-        debug_assert!(item.direct);
         tokio::spawn(data.direct_attempt(item))
     }
 
-    async fn all_task_done(&self) {
-        self.0.sym_to_cone_client.clear_udp_array().await;
-    }
+    async fn all_task_done(&self) {}
 
     fn loop_interval_ms(&self) -> u64 {
         5000
@@ -696,20 +329,15 @@ where
         signaling: Arc<S>,
         transport_sink: Arc<T>,
         runtime: Arc<R>,
-        stun: Arc<dyn StunInfoProvider>,
-        sym_punch_lock: UdpSymPunchLock,
         external_signal: Option<Arc<ExternalTaskSignal>>,
     ) -> Self {
-        let parts = Arc::new(UdpHolePunchConnectorParts {
+        let data = Arc::new(UdpHolePunchConnectorData {
             peer_source,
             signaling,
             transport_sink,
             runtime,
-            stun,
-            sym_punch_lock,
-            try_cone_before_sym: AtomicBool::new(true),
+            blacklist: UdpHolePunchBlacklist::new(),
         });
-        let data = UdpHolePunchConnectorData::new(parts);
         Self {
             client: PeerTaskManager::new_with_external_signal(
                 UdpHolePunchPeerTaskLauncher(data),
@@ -729,7 +357,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{PUNCH_FAILURE_LOG_INTERVAL, PunchFailureLog, UdpSymPunchLock};
+    use super::{PUNCH_FAILURE_LOG_INTERVAL, PunchFailureLog};
 
     #[test]
     fn failure_log_throttles_bursts_and_reports_suppressed_counts() {
@@ -807,16 +435,5 @@ mod tests {
         let base = format!("err {}", "x".repeat(300));
         assert!(log.record(t0, &base).is_some());
         assert!(log.record(t0, &base).is_none());
-    }
-
-    #[test]
-    fn symmetric_punch_locks_are_scoped_per_instance() {
-        let first = UdpSymPunchLock::default();
-        let first_clone = first.clone();
-        let second = UdpSymPunchLock::default();
-
-        let _first_guard = first.try_lock().unwrap();
-        assert!(first_clone.try_lock().is_err());
-        assert!(second.try_lock().is_ok());
     }
 }

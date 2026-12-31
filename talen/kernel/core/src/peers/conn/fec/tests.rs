@@ -80,7 +80,10 @@ fn active_io(tunnel: Box<dyn Tunnel>) -> (PeerConnFecIo, Arc<PeerConnFec>) {
         None,
     ));
     fec.set_remote_features(&[FEATURE.to_owned()]);
-    (PeerConnFecIo::new(tunnel, EmptyFilter, fec.clone()), fec)
+    (
+        PeerConnFecIo::new(tunnel, EmptyFilter, fec.clone(), None, None),
+        fec,
+    )
 }
 
 fn source(id: u8, len: usize) -> ZCPacket {
@@ -203,8 +206,8 @@ async fn udp_fec_metrics_accumulate_across_connections() {
             fec.set_remote_features(&[FEATURE.to_owned()]);
             fec
         });
-        let left_io = PeerConnFecIo::new(left, EmptyFilter, left_fec.clone());
-        let mut right_io = PeerConnFecIo::new(right, EmptyFilter, right_fec.clone());
+        let left_io = PeerConnFecIo::new(left, EmptyFilter, left_fec.clone(), None, None);
+        let mut right_io = PeerConnFecIo::new(right, EmptyFilter, right_fec.clone(), None, None);
         let mut stream = right_io.get_stream();
 
         left_io.get_sink().send(original.clone()).await.unwrap();
@@ -263,7 +266,7 @@ async fn udp_framed_data_can_overtake_plain_handshake_without_changing_the_parse
         let (_left_stream, mut sink) = left.split();
         let fec = Arc::new(PeerConnFec::new(&Flags::default(), None));
         assert!(fec.state.lock().rx.is_none());
-        let mut io = PeerConnFecIo::new(right, EmptyFilter, fec.clone());
+        let mut io = PeerConnFecIo::new(right, EmptyFilter, fec.clone(), None, None);
         let mut stream = io.get_stream();
         let original = source(42, 80);
         let mut handshake = marker();

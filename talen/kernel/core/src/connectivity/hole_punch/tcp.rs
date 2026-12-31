@@ -194,6 +194,14 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
         false
     }
 
+    /// Counts inbound direct-connect requests rejected by the responder guard.
+    fn direct_reject_counter(
+        &self,
+        _reason: &'static str,
+    ) -> Option<crate::foundation::stats::CounterHandle> {
+        None
+    }
+
     /// Whether `ip` belongs to our own overlay/virtual network rather than a
     /// physical interface.
     fn is_virtual_network_ipv4(&self, _ip: &Ipv4Addr) -> bool {
@@ -1432,6 +1440,9 @@ where
         let guard_enabled = !policy.initiates_tcp();
         if guard_enabled {
             if let Err(reject) = responder_guard.try_accept(owner, std::time::Instant::now()) {
+                if let Some(counter) = self.peer_source.direct_reject_counter(reject.reason()) {
+                    counter.inc();
+                }
                 tracing::debug!(
                     peer_id = owner,
                     reason = reject.reason(),

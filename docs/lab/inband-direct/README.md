@@ -4,7 +4,7 @@
 
 | 文件 | 用途 |
 |---|---|
-| `e2e.sh` | **自动化端到端用例**：单机 netns + iptables 模拟拓扑，跑 3 个 UDP 场景（cone↔cone、cone↔sym、sym↔sym）与 3 个 TCP 场景（tcp-cone-cone、tcp-cone-sym、tcp-sym-sym）并断言结果（root 运行，全量约 2 分钟） |
+| `e2e.sh` | **自动化端到端用例**：单机 netns + iptables 模拟拓扑，跑 3 个 UDP 场景（cone↔cone、cone↔sym、sym↔sym）、3 个 TCP 场景（tcp-cone-cone、tcp-cone-sym、tcp-sym-sym）与 3 个被动模式场景（passive-udp、passive-tcp、passive-reflector）并断言结果（root 运行，全量约 2 分钟） |
 | `lab.sh` | 手工交互式实验脚本：`up` / `start` / `status` / `ping` / `watch` / `down`，便于抓包和观察日志 |
 | `r.toml` / `a.toml` / `b.toml` | 三节点配置：R 为公网中继 + 反射点（`tcp://` + `udp://` 11010 双 listener），A/B 为 NAT 后节点；**不配置 `stun_servers`**。TCP 场景由 `e2e.sh` 在副本上追加 `udp_method = false` / `tcp_method = true` |
 
@@ -42,6 +42,9 @@ sudo BIN="$PWD/target/release/tlm" LOG_DIR=/tmp/inband-direct-e2e \
 | `tcp-cone-cone` | A/B 均为 full-cone NAT；A/B `udp_method=false tcp_method=true` | 同 `cone-cone`，且 `tunnel=tcp`；日志有 `tcp reflect probe observed` 与 `tcp direct check admitted a peer connection` |
 | `tcp-cone-sym` | A 为 cone，B 为对称 NAT（TCP 映射端口 40000–49999 随机） | 同上（对称侧主动拨号到锥形侧观测到的映射） |
 | `tcp-sym-sym` | A/B 均为对称 NAT | 20 秒后双方仍 `direct=false`、无 admitted 日志；经 R 中继双向 ping 3/3；每端 `tcp hole punch`/`tcp direct` 日志行数在 1..120 之间 |
+| `passive-udp` | A 改为 `mode="off"` + `passive=true`（只接受 UDP），B 保持主动 `mode="direct"` | 同 `cone-cone`：A/B `direct=true`、`tunnel=udp`，停 R 后双向 ping 仍 3/3 |
+| `passive-tcp` | A 改为 `mode="off"` + `passive=true` + `udp_method=false` + `tcp_method=true`，B 保持主动 TCP 直连 | 同 `tcp-cone-cone`：A/B `direct=true`、`tunnel=tcp`，停 R 后双向 ping 仍 3/3 |
+| `passive-reflector` | R 改为 `mode="reflector"` + `passive=true`，A/B 保持主动 UDP 直连 | 同 `cone-cone`：反射与直连均正常，A/B `direct=true`、`tunnel=udp`，停 R 后双向 ping 仍 3/3 |
 
 TCP 场景说明：
 
@@ -60,8 +63,13 @@ TCP 场景说明：
   ```
 - 流程：安装 `mold`/`iptables`/`iproute2`/`python3` 与固定版本 `protoc` → `cargo build -p talen --no-default-features --locked`（只编 `tlm`）→ 准备 `/dev/net/tun` → `sudo ... e2e.sh` → 失败时上传 `inband-direct-e2e-logs` artifact（7 天）。
 - workflow 和本地跑的是同一个 `e2e.sh`，避免 CI 与手工验证两套拓扑漂移。
+- **发版门禁**：`release.yml` 的 `netns-e2e` job 通过 `workflow_call` 调用同一 workflow，作为 `build` 的前置依赖；发版前必跑全部 9 个场景。
 
 ## 2. 三台真实机器手工复验
+
+> **复验状态（2026-12-30）**：已完成真实组网验证——用户侧 0.1.22 全网部署，P2P 直连可用。以下步骤保留作为后续版本发版前的参考手册。
+>
+> **版本要求**：Phase 3 清理后，旧 STUN 分类器、`SelectPunchListener` / `SendPunchPacket*` 与 `DirectConnectorRpc` 已移除；新版本的带内直连只与同代（清理后版本）节点互通，旧版本节点仍可经中继通信但不会建立直连。
 
 目的：在真实 NAT 环境（家宽 / 办公网 / 手机热点 / 云主机）复验 Phase 2 直连。三台机器必须使用**同一版本**二进制（含 `support_inband_direct` 能力位）。
 

@@ -10,6 +10,8 @@
 > 一句话：把现在散落在 `[flags]` 和顶层 STUN 列表里的 **14 项打洞相关配置**，收敛为一个独立的 `[p2p]` 配置段：**`mode`（角色四选一）+ `udp_method` / `tcp_method`（两个直连手段开关）+ 3 个默认即推荐的可选开关**。普通用户只写 `mode` 一行；要明确允许或禁止某种直连手段时才写手段开关。**配置面不出现任何外部 STUN 服务器地址**：地址观测统一由同网络 `mode` 含 `reflector` 的成员完成。
 >
 > 后续扩展：只被动接受打洞的 `passive = true`（与 `mode = "off"/"reflector"` 搭配）由 `docs/p2p-passive-plan.md` 定义；本文档仍描述主动直连模式的主体语义。
+>
+> **实施状态（2026-12-30）**：P1/P2 已发布；P3 清理已执行——移除 `connectivity/stun`（常驻分类器/外部 STUN/responder）、旧 UDP NAT 矩阵（`SendPunchPacket*`/`SelectPunchListener`/`get_punch_hole_method`）与 `DirectConnector`/`DirectConnectorRpc`。`stun_servers*` 仍保留 TOML 解析但已忽略并在启动时 WARN；旧 `Flags`/CLI/UI 字段暂未删除（后续可单独收口）。
 
 ---
 

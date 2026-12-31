@@ -297,6 +297,8 @@ pub(crate) struct CorePeerContext {
 struct CoreMetricCounters {
     control: Vec<ControlMetricEntry>,
     send_queue_full: Vec<(String, CounterHandle)>,
+    sink_dropped: Vec<(String, CounterHandle)>,
+    direct_reject: Vec<(String, &'static str, CounterHandle)>,
     card_auth_reject: Vec<(String, &'static str, CounterHandle)>,
 }
 
@@ -581,6 +583,12 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    /// Counts inbound P2P direct-connect requests rejected by the responder
+    /// guard (per-peer cooldown or global rate limit).
+    fn direct_reject_counter(&self, _reason: &'static str) -> Option<CounterHandle> {
+        None
+    }
+
     fn stun_info(&self) -> StunInfo {
         StunInfo::default()
     }
@@ -696,6 +704,11 @@ pub(crate) trait PeerContext: Send + Sync {
     /// Counts sends that this network's peer connections reject because
     /// their ordinary send queue is full.
     fn send_queue_full_counter(&self) -> Option<CounterHandle> {
+        None
+    }
+
+    /// Counts packets silently dropped after the tunnel sink rejected them.
+    fn sink_drop_counter(&self) -> Option<CounterHandle> {
         None
     }
 
@@ -974,6 +987,52 @@ impl PeerContext for CorePeerContext {
             caches.send_queue_full.clear();
         }
         caches.send_queue_full.push((network_name, counter.clone()));
+        Some(counter)
+    }
+
+    fn sink_drop_counter(&self) -> Option<CounterHandle> {
+        let network_name = self.network_name();
+        let mut caches = self.metric_counters.lock().unwrap();
+        if let Some((_, counter)) = caches
+            .sink_dropped
+            .iter()
+            .find(|(name, _)| name == &network_name)
+        {
+            return Some(counter.clone());
+        }
+        let counter = self.stats_manager.get_counter(
+            MetricName::PeerSinkDropped,
+            LabelSet::new().with_label_type(LabelType::NetworkName(network_name.clone())),
+        );
+        if caches.sink_dropped.len() >= EVENT_METRIC_CACHE_CAPACITY {
+            caches.sink_dropped.clear();
+        }
+        caches.sink_dropped.push((network_name, counter.clone()));
+        Some(counter)
+    }
+
+    fn direct_reject_counter(&self, reason: &'static str) -> Option<CounterHandle> {
+        let network_name = self.network_name();
+        let mut caches = self.metric_counters.lock().unwrap();
+        if let Some((_, _, counter)) = caches
+            .direct_reject
+            .iter()
+            .find(|(name, cached_reason, _)| name == &network_name && *cached_reason == reason)
+        {
+            return Some(counter.clone());
+        }
+        let counter = self.stats_manager.get_counter(
+            MetricName::P2pInboundReject,
+            LabelSet::new()
+                .with_label_type(LabelType::NetworkName(network_name.clone()))
+                .with_label_type(LabelType::RejectReason(reason)),
+        );
+        if caches.direct_reject.len() >= EVENT_METRIC_CACHE_CAPACITY {
+            caches.direct_reject.clear();
+        }
+        caches
+            .direct_reject
+            .push((network_name, reason, counter.clone()));
         Some(counter)
     }
 

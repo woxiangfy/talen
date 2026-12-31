@@ -113,6 +113,7 @@ pub fn should_initiate_tcp_direct(
 }
 
 /// Generic direct-connect eligibility for a peer (method-agnostic).
+#[cfg(test)]
 pub fn should_try_p2p_with_peer(
     feature_flag: Option<&PeerFeatureFlag>,
     allow_public_server: bool,
@@ -124,6 +125,7 @@ pub fn should_try_p2p_with_peer(
 /// Background (pre-connect) eligibility: same as [`should_try_p2p_with_peer`]
 /// when `preconnect` is enabled; the traffic-driven mode decides per peer from
 /// recent traffic instead.
+#[cfg(test)]
 pub fn should_background_p2p_with_peer(
     feature_flag: Option<&PeerFeatureFlag>,
     allow_public_server: bool,

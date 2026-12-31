@@ -19,9 +19,15 @@
 #   tcp-cone-sym  : TCP direct expected (the symmetric side dials the cone side's mapping)
 #   tcp-sym-sym   : TCP direct NOT expected; relay keeps working and retries stay bounded
 #
+# Cases (passive accept-only mode):
+#   passive-udp       : A is mode="off" + passive=true, B active; UDP direct still succeeds
+#   passive-tcp       : A passive with tcp_method=true; TCP direct still succeeds
+#   passive-reflector : R is mode="reflector" + passive=true; reflection and direct still work
+#
 # Usage:
 #   sudo BIN=/path/to/tlm bash e2e.sh [cone-cone] [cone-sym] [sym-sym] \
-#     [tcp-cone-cone] [tcp-cone-sym] [tcp-sym-sym]
+#     [tcp-cone-cone] [tcp-cone-sym] [tcp-sym-sym] \
+#     [passive-udp] [passive-tcp] [passive-reflector]
 #
 # Environment:
 #   BIN          tlm binary (default: <repo>/target/release/tlm, then target/debug/tlm)
@@ -209,6 +215,36 @@ PY
   fi
 }
 
+set_passive_only() { # tag
+  python3 - "$LOG_DIR/$1.toml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8", newline="").read()
+nl = "\r\n" if "\r\n" in text else "\n"
+old = "[p2p]" + nl + 'mode = "direct"' + nl
+if old not in text:
+    sys.exit(f'{path}: [p2p] mode = "direct" section not found')
+new = "[p2p]" + nl + 'mode = "off"' + nl + "passive = true" + nl
+text = text.replace(old, new, 1)
+text = text.replace("preconnect = true" + nl, "", 1)
+open(path, "w", encoding="utf-8", newline="").write(text)
+PY
+}
+
+set_reflector_passive() { # tag
+  python3 - "$LOG_DIR/$1.toml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8", newline="").read()
+nl = "\r\n" if "\r\n" in text else "\n"
+old = "[p2p]" + nl + 'mode = "reflector"' + nl
+if old not in text:
+    sys.exit(f'{path}: [p2p] mode = "reflector" section not found')
+text = text.replace(old, old + "passive = true" + nl, 1)
+open(path, "w", encoding="utf-8", newline="").write(text)
+PY
+}
+
 start_node() { # tag ns
   local tag=$1 ns=$2
   : > "$LOG_DIR/$tag.log"
@@ -364,12 +400,14 @@ dump_logs() {
 
 # --- cases ------------------------------------------------------------------
 
-case_direct() { # name mode_a mode_b
-  local name=$1 mode_a=$2 mode_b=$3
-  echo "=== case $name: expect DIRECT (nat_a=$mode_a nat_b=$mode_b) ==="
+case_direct() { # name mode_a mode_b [passive_a(0|1)] [passive_r(0|1)]
+  local name=$1 mode_a=$2 mode_b=$3 passive_a=${4:-0} passive_r=${5:-0}
+  echo "=== case $name: expect DIRECT (nat_a=$mode_a nat_b=$mode_b passive_a=$passive_a passive_r=$passive_r) ==="
   reset_env
   setup_topology "$mode_a" "$mode_b"
   prepare_configs udp
+  if [ "$passive_a" = "1" ]; then set_passive_only a; fi
+  if [ "$passive_r" = "1" ]; then set_reflector_passive r; fi
   start_nodes
 
   wait_for 60 "node a sees lab-b over a tunnel" peer_connected ad_a lab-b
@@ -421,12 +459,13 @@ case_sym_sym() {
   echo "PASS: sym-sym"
 }
 
-case_tcp_direct() { # name mode_a mode_b
-  local name=$1 mode_a=$2 mode_b=$3
-  echo "=== case $name: expect TCP DIRECT (nat_a=$mode_a nat_b=$mode_b) ==="
+case_tcp_direct() { # name mode_a mode_b [passive_a(0|1)]
+  local name=$1 mode_a=$2 mode_b=$3 passive_a=${4:-0}
+  echo "=== case $name: expect TCP DIRECT (nat_a=$mode_a nat_b=$mode_b passive_a=$passive_a) ==="
   reset_env
   setup_topology "$mode_a" "$mode_b"
   prepare_configs tcp
+  if [ "$passive_a" = "1" ]; then set_passive_only a; fi
   start_nodes
 
   wait_for 60 "node a sees lab-b over a tunnel" peer_connected ad_a lab-b
@@ -501,7 +540,8 @@ main() {
 
   local cases=("$@")
   if [ "${#cases[@]}" -eq 0 ]; then
-    cases=(cone-cone cone-sym sym-sym tcp-cone-cone tcp-cone-sym tcp-sym-sym)
+    cases=(cone-cone cone-sym sym-sym tcp-cone-cone tcp-cone-sym tcp-sym-sym \
+      passive-udp passive-tcp passive-reflector)
   fi
 
   local name
@@ -513,8 +553,11 @@ main() {
       tcp-cone-cone) case_tcp_direct tcp-cone-cone cone cone ;;
       tcp-cone-sym) case_tcp_direct tcp-cone-sym cone sym ;;
       tcp-sym-sym) case_tcp_sym_sym ;;
+      passive-udp) case_direct passive-udp cone cone 1 0 ;;
+      passive-tcp) case_tcp_direct passive-tcp cone cone 1 ;;
+      passive-reflector) case_direct passive-reflector cone cone 0 1 ;;
       *)
-        echo "e2e: unknown case '$name' (valid: cone-cone cone-sym sym-sym tcp-cone-cone tcp-cone-sym tcp-sym-sym)" >&2
+        echo "e2e: unknown case '$name' (valid: cone-cone cone-sym sym-sym tcp-cone-cone tcp-cone-sym tcp-sym-sym passive-udp passive-tcp passive-reflector)" >&2
         exit 2
         ;;
     esac

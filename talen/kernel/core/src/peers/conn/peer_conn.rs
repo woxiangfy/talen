@@ -169,6 +169,14 @@ impl PeerConn {
         let tunnel_info = tunnel.info();
         let (ctrl_sender, _ctrl_receiver) = broadcast::channel(8);
 
+        let conn_id = PeerConnId::new_v4();
+        let close_event_notifier = Arc::new(PeerConnCloseNotify::new(conn_id));
+        let on_writer_close: Option<Arc<dyn Fn() + Send + Sync>> = {
+            let notifier = close_event_notifier.clone();
+            Some(Arc::new(move || notifier.notify_close()))
+        };
+        let drop_counter = context.sink_drop_counter();
+
         let peer_conn_tunnel_filter = StatsRecorderTunnelFilter::new();
         let throughput = peer_conn_tunnel_filter.filter_output();
         let liveness = PeerConnLiveness::new();
@@ -178,20 +186,28 @@ impl PeerConn {
             .is_some_and(|info| info.tunnel_type == "udp")
             .then(|| Arc::new(PeerConnFec::new(&flags, context.udp_fec_metrics())));
         let (recv, sink, tunnel_owner): (_, _, Box<dyn Any + Send>) = if let Some(fec) = &fec {
-            let mut io = PeerConnFecIo::new(tunnel, filter_chain, fec.clone());
+            let mut io = PeerConnFecIo::new(
+                tunnel,
+                filter_chain,
+                fec.clone(),
+                drop_counter,
+                on_writer_close,
+            );
             (io.get_stream(), io.get_sink(), Box::new(io))
         } else {
             let peer_conn_tunnel = TunnelWithFilter::new(tunnel, filter_chain);
-            let mut mpsc_tunnel =
-                MpscTunnel::new_peer_conn(peer_conn_tunnel, Duration::from_secs(7));
+            let mut mpsc_tunnel = MpscTunnel::new_peer_conn_with(
+                peer_conn_tunnel,
+                Duration::from_secs(7),
+                drop_counter,
+                on_writer_close,
+            );
             (
                 mpsc_tunnel.get_stream(),
                 mpsc_tunnel.get_sink(),
                 Box::new(guard!([mut mpsc_tunnel] mpsc_tunnel.close())),
             )
         };
-
-        let conn_id = PeerConnId::new_v4();
 
         PeerConn {
             conn_id,
@@ -211,7 +227,7 @@ impl PeerConn {
             info: None,
             is_client: None,
 
-            close_event_notifier: Arc::new(PeerConnCloseNotify::new(conn_id)),
+            close_event_notifier,
 
             ctrl_resp_sender: ctrl_sender,
 
@@ -281,7 +297,6 @@ impl PeerConn {
             // TCP hole-punched connections need frequent traffic to stay alive.
             PeerConnectionOrigin::TcpHolePunch => Duration::from_secs(1),
             PeerConnectionOrigin::Manual
-            | PeerConnectionOrigin::Direct
             | PeerConnectionOrigin::Listener
             | PeerConnectionOrigin::UdpHolePunch
             | PeerConnectionOrigin::Attached => Duration::from_secs(32),
@@ -1386,7 +1401,7 @@ mod tests {
             let batch = ZCPacket::batch(
                 (0..207)
                     .map(|_| {
-                        let mut fragment = packet(PacketType::RpcReq);
+                        let fragment = packet(PacketType::RpcReq);
                         fragment
                     })
                     .collect(),
@@ -1475,7 +1490,6 @@ mod tests {
     async fn connection_origin_determines_hole_punch_and_ping_policy() {
         for (origin, is_hole_punched, max_interval) in [
             (PeerConnectionOrigin::Manual, false, 32),
-            (PeerConnectionOrigin::Direct, false, 32),
             (PeerConnectionOrigin::Listener, false, 32),
             (PeerConnectionOrigin::TcpHolePunch, true, 1),
             (PeerConnectionOrigin::UdpHolePunch, true, 32),

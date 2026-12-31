@@ -8,7 +8,10 @@ use futures::{SinkExt, Stream, StreamExt};
 use tokio::task::JoinHandle;
 
 use crate::{
-    foundation::time::{Duration, Instant, sleep_until, timeout},
+    foundation::{
+        stats::CounterHandle,
+        time::{Duration, Instant, sleep_until, timeout},
+    },
     packet::ZCPacket,
     tunnel::{
         PacketDropLog, StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
@@ -40,11 +43,20 @@ impl PeerConnFecIo {
         tunnel: Box<dyn Tunnel>,
         filter: impl TunnelFilter + 'static,
         fec: Arc<PeerConnFec>,
+        drop_counter: Option<CounterHandle>,
+        on_close: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let (stream, sink) = tunnel.split();
         let (sender, receiver) = MpscTunnelReceiver::channel(true);
         let filter = Arc::new(filter);
-        let task = tokio::spawn(writer(receiver, sink, filter.clone(), fec.clone()));
+        let task = tokio::spawn(writer(
+            receiver,
+            sink,
+            filter.clone(),
+            fec.clone(),
+            drop_counter,
+            on_close,
+        ));
         Self {
             sender: Some(sender),
             stream: Some(Box::pin(ReceiveStream {
@@ -116,10 +128,12 @@ async fn writer<F: TunnelFilter + 'static>(
     mut sink: Pin<Box<dyn ZCPacketSink>>,
     filter: Arc<F>,
     fec: Arc<PeerConnFec>,
+    drop_counter: Option<CounterHandle>,
+    on_close: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let _close = CloseOnDrop(fec.clone());
     let mut tx = Tx::new(super::MAX_SYMBOL_SIZE);
-    let mut drop_log = PacketDropLog::new();
+    let mut drop_log = PacketDropLog::with_counter(drop_counter);
     let result: Result<(), TunnelError> = async {
         loop {
             if fec.closed() {
@@ -195,6 +209,9 @@ async fn writer<F: TunnelFilter + 'static>(
     receiver.close();
     drop(receiver);
     fec.close();
+    if let Some(on_close) = on_close {
+        on_close();
+    }
     let _ = timeout(Duration::from_secs(5), sink.close()).await;
 }
 

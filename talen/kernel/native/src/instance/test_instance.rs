@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use talen_core::{
-    config::toml::TomlConfig, connectivity::stun::StunSocketMapper, instance::CoreInstance,
-    process_runtime::CoreProcessRuntime,
+    config::toml::TomlConfig, instance::CoreInstance, process_runtime::CoreProcessRuntime,
 };
 
 #[cfg(feature = "tun")]
@@ -15,7 +14,6 @@ use crate::{
         composition::{NativeCoreInstance, runtime_core_host_adapters_with_packet_egress},
         runtime_host::NativeInstanceRuntimeHost,
     },
-    socket::udp::RuntimeUdpSocket,
 };
 #[cfg(feature = "tun")]
 use tokio::sync::Mutex;
@@ -51,23 +49,6 @@ impl TestInstance {
     #[cfg(feature = "tun")]
     pub fn new_shared_virtual_nic_registry() -> ArcSharedVirtualNicRegistry {
         Arc::new(Mutex::new(SharedVirtualNicRegistry::new()))
-    }
-
-    pub fn new_with_process_runtime_and_stun_provider(
-        config: TomlConfig,
-        process_runtime: Arc<CoreProcessRuntime>,
-        provider: Box<dyn StunSocketMapper<RuntimeUdpSocket>>,
-    ) -> Self {
-        let provider: Arc<dyn StunSocketMapper<RuntimeUdpSocket>> = Arc::from(provider);
-        Self::compose(
-            config,
-            process_runtime,
-            #[cfg(feature = "tun")]
-            Arc::new(Mutex::new(SharedVirtualNicRegistry::new())),
-            move |adapters| {
-                adapters.replace_stun_provider(provider);
-            },
-        )
     }
 
     fn compose(
