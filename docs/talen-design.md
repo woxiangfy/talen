@@ -6,7 +6,7 @@
 | 日期 | 2026-12-12 |
 | 分析基线 | EasyTier 2.7.1（本仓库 vendored 基线） |
 | 目标产物 | Windows / Linux 单文件可执行程序，两个变体：full（内置本地管理界面）与 mini（无界面，仅基础状态） |
-| 界面形态 | 内嵌静态单页（手写 HTML/CSS/JS，无前端构建链、无第三方运行时） |
+| 界面形态 | 内嵌静态单页（shell.html + app.js + views.js，手写 HTML/CSS/JS，无前端构建链、无第三方运行时） |
 
 > 本文只回答两个问题：整体架构长什么样、是否可行。接口契约、文件结构、依赖声明、命令行参数属于施工图，在各阶段启动时另行产出，不进入本方案。
 
@@ -254,7 +254,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 
 ### 6.4 资源体积
 
-页面为单个 HTML 文件（9,643 B，样式与脚本内联），无第三方 UI 运行时与图表包。`ui` 特性只影响 full：mini 用 `--no-default-features` 构建，不编译页面与回环管理通道，因此比 full 小（体积见 §11.5）。
+页面由三个内嵌静态资源组成：`shell.html`（9.5 KB，样式与外框）、`app.js`（6.0 KB，通用渲染器与轮询）、`views.js`（45 KB，视图描述；诊断拓扑/时间线在内），无第三方 UI 运行时与图表包。`ui` 特性只影响 full：mini 用 `--no-default-features` 构建，不编译页面与回环管理通道，因此比 full 小（体积见 §11.5）。
 
 ---
 
@@ -439,7 +439,7 @@ easytier-windows-x86_64/
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| talen/assets/index.html | 9,643 B | 单文件，样式与脚本内联，含内联 SVG 图标 |
+| talen/assets/{shell.html,app.js,views.js} | 9.5 KB / 6.0 KB / 45 KB | 视图分离：外框 + 通用渲染器 + 视图描述，无外部依赖 |
 
 无第三方 UI 运行时、无图表包、无外部字体与网络请求。
 
@@ -458,7 +458,7 @@ easytier-windows-x86_64/
 | smoltcp 代码依赖 | `talen/kernel/native/src/instance/shared_virtual_nic/dispatcher.rs` 第 16 行 |
 | 精简参考实现 | `archive/upstream/easytier-contrib/easytier-mini/` |
 | 运行期配置补丁（§10.1 待定项） | `talen/kernel/core/src/management/full/config_patch.rs`；RPC 入口 `talen/kernel/core/src/management/instance_rpc/config.rs` |
-| 配置写入与页面 | `talen/src/ui/config.rs`；页面 `talen/assets/index.html` |
+| 配置写入与页面 | `talen/src/ui/config.rs`；页面 `talen/assets/shell.html`、`app.js`、`views.js` |
 
 ### 11.4 已确认决策
 

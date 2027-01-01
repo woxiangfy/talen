@@ -28,6 +28,8 @@ use std::{
 
 use anyhow::Context as _;
 use serde::Serialize;
+#[cfg(feature = "ui")]
+use talen_native::instance::factory::NativeInstanceManager;
 
 use crate::{cli::TraceOptions, projection, query, report};
 
@@ -89,7 +91,7 @@ impl Rtt {
 
 /// The whole answer, in the shape `--json` prints it.
 #[derive(Debug, Serialize)]
-struct TraceReport {
+pub(crate) struct TraceReport {
     from: Endpoint,
     target: Endpoint,
     hops: Vec<Hop>,
@@ -405,6 +407,96 @@ pub(crate) async fn run(options: &TraceOptions) -> anyhow::Result<()> {
     }
     print_trace(&report, options.count, last_error.as_deref());
     Ok(())
+}
+
+/// Collects the same report `tl trace` prints, for the management UI's
+/// path-tracing endpoint. `probe_count == 0` skips RTT probes so the answer is
+/// immediate; a positive value probes every hop within the shared budget.
+#[cfg(feature = "ui")]
+pub(crate) async fn collect_report(
+    manager: &NativeInstanceManager,
+    target: &str,
+    probe_count: u32,
+) -> anyhow::Result<TraceReport> {
+    let routes = projection::collect_routes(manager).await;
+    let target_route = resolve(&routes, target)?;
+    if target_route.cost == 0 {
+        anyhow::bail!(
+            "{} ({}) is this node itself, so there is no path to trace",
+            or_dash(&target_route.hostname),
+            target_route.peer_id
+        );
+    }
+    let instance = target_route.instance.clone();
+    let target_peer = target_route.peer_id;
+    let target_hostname = target_route.hostname.clone();
+    let target_ipv4 = target_route.ipv4.clone();
+    let same_instance: Vec<projection::RouteEntry> = routes
+        .into_iter()
+        .filter(|route| route.instance == instance)
+        .collect();
+    let advertised_cost = same_instance
+        .iter()
+        .find(|route| route.peer_id == target_peer)
+        .map(|route| route.cost);
+    let kernel_next_hop = same_instance
+        .iter()
+        .find(|route| route.peer_id == target_peer)
+        .map(|route| route.next_hop_peer_id);
+    let local = same_instance.iter().find(|route| route.cost == 0);
+
+    let (mut hops, source) =
+        match projection::trace_path(manager, Some(&instance), target_peer).await {
+            Some(ids) if !ids.is_empty() => (
+                build_path_from_ids(&same_instance, &ids),
+                PathSource::Topology,
+            ),
+            _ => (
+                build_path(&same_instance, target_peer)?,
+                PathSource::FirstHopOnly,
+            ),
+        };
+
+    if probe_count > 0 {
+        let instances = manager.instances();
+        if let Some(instance_ref) = instances
+            .iter()
+            .find(|candidate| candidate.instance_name() == instance)
+        {
+            let deadline = Instant::now() + PROBE_BUDGET;
+            for hop in &mut hops {
+                for _ in 0..probe_count {
+                    if Instant::now() >= deadline {
+                        hop.skipped = true;
+                        break;
+                    }
+                    match instance_ref.probe_peer(hop.peer_id).await {
+                        Ok(rtt_us) => hop.rtt.record(rtt_us),
+                        Err(_) => hop.rtt.lose(),
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(TraceReport {
+        from: Endpoint {
+            peer_id: local.map(|route| route.peer_id).unwrap_or_default(),
+            hostname: local
+                .map(|route| route.hostname.clone())
+                .unwrap_or_else(|| instance.clone()),
+            ipv4: local.and_then(|route| route.ipv4.clone()),
+        },
+        target: Endpoint {
+            peer_id: target_peer,
+            hostname: target_hostname,
+            ipv4: target_ipv4,
+        },
+        hops,
+        source,
+        advertised_cost,
+        kernel_next_hop,
+    })
 }
 
 fn print_trace(report: &TraceReport, count: u32, last_error: Option<&str>) {

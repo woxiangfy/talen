@@ -2,12 +2,14 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 规划稿（内核接口核对至 2026-12-12 工作树） |
+| 状态 | 规划稿（内核接口核对至 2026-12-12 工作树；P1 已全部实施，2027-01-01 复核） |
 | 对标 | easytier-web 2.7.1 控制台（`archive/upstream/easytier-web`） |
-| 现状 | 单页 4 区块 + 6 字段表单 + 5 个接口 |
+| 现状 | 诊断（拓扑 + 事件时间线）、路径追踪、概览 KPI、实例/节点/连接/路由表、分组配置表单 + 原始 TOML（脱敏/显示原文/保存回滚）；前端拆为 shell.html + app.js + views.js |
 | 目标 | 单机控制台：看清网络 → 定位问题 → 改配置 → 验证，闭环 |
 
 > 复核（2026-12-20，已实施）：P1 的「拓扑图 + 事件时间线」已单独复核，实施方案见 `docs/console-p1-topology-timeline-plan.md`。要点：全局拓扑可直接读 `global_peer_map_snapshot`（p2p 自选中心聚合，不依赖公共服务器）；**事件时间线不能直接读 `management_events()`**——`tl` 只启用 `talen-native/management-rpc` 而非 `management`，`EventJournal` 在当前构建里是空壳，改为在 talen 层通过 `subscribe_native_instance_event` 订阅实例事件总线自建环形日志（内核零改动）。§2.1 第 5、7 项与 §6 拓扑布局一项以新文档为准。最终范围：事件采集器为通用能力（`tl`/`tlm` 均编译运行，新增 `tl events` / `tlm events` 查询命令与本机环形 1024 条）；拓扑投影与诊断区页面仅在 `ui` 特性的 `tl` 控制台编译，`tlm`（mini，`--no-default-features`）不编译拓扑/页面。
+>
+> 复核（2027-01-01，P1 剩余已实施）：`ui/mod.rs` 拆出 `router.rs`（路径→用例）与 `service.rs`；静态资源拆为 `shell.html` + `app.js`（通用渲染器/轮询/错误提示）+ `views.js`（8 个视图描述，诊断拓扑与时间线原样迁入）；`ui/config.rs` 改用 `toml_edit` 局部编辑（保留注释与键序），新增原始 TOML 读写（默认脱敏，`?reveal=1` 显示原文后可编辑，保存校验→重建→失败回滚）；`projection::collect_peers` 补齐主机名/地址/隧道/P2P/版本/延迟丢包/收发，`trace::collect_report` 为页面提供路径追溯 + RTT 探测。接口保持同源无版本：`GET /api/{status,peers,routes,events,topology,trace,config,raw}`、`POST /api/config`、`POST /api/raw`、`GET /app.js`、`GET /views.js`；未引入 `/api/schema`、`/api/data?view=` 与 `/api/intent/*` 抽象，视图依赖与呈现均在 `views.js`（新增复用现有数据的只读视图只改 `views.js`），轮询仍为 HTTP 短轮询。P1 表单分组覆盖「需重启（网络身份/地址/监听/主机名/MTU）」与「只读（实例 id/peer id/版本/运行监听/连接统计）」；ACL/端口转发/代理网段/出口节点等热生效高级项留待 P2（功能 17–20），当前以原始 TOML 兜底。
 
 ---
 

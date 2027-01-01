@@ -1,10 +1,11 @@
 //! Embedded management UI for the `full` variant.
 //!
-//! The page is served over a loopback-only HTTP listener on a random port. A
-//! per-process token is written to a permission-restricted file; the first
-//! authenticated request also issues a session cookie. State reads use `GET`,
-//! configuration writes use `POST /api/config`, and all state is read from the
-//! in-process instance manager.
+//! The shell (HTML/CSS), the generic renderer (`app.js`) and the view
+//! descriptors (`views.js`) are embedded static assets served over a
+//! loopback-only HTTP listener on a random port. A per-process token is
+//! written to a permission-restricted file; the first authenticated request
+//! also issues a session cookie. State reads use `GET`, configuration writes
+//! use `POST`, and all state is read from the in-process instance manager.
 
 use std::{
     net::SocketAddr,
@@ -14,27 +15,31 @@ use std::{
 };
 
 use anyhow::Context as _;
+use serde::Deserialize;
 use talen_native::instance::factory::NativeInstanceManager;
 use tokio::net::{TcpListener, TcpStream};
 
 mod auth;
 mod config;
 mod http;
+mod router;
+mod service;
 
 use auth::{Auth, is_loopback_host, session_from_cookie_header};
-use config::{ConfigPatch, apply_config, read_config_view};
+use config::{ConfigPatch, apply_config, apply_raw_config, read_config_view, read_raw_config};
 use http::{read_request, respond, respond_json_error};
+use router::{GetRoute, Route, resolve};
 
-use crate::{
-    activity::EventLog,
-    projection::{collect_peers, collect_routes},
-    topology::collect_topology,
-};
+use crate::{activity::EventLog, fsutil};
 
-const INDEX_HTML: &str = include_str!("../../assets/index.html");
+const SHELL_HTML: &str = include_str!("../../assets/shell.html");
+const APP_JS: &str = include_str!("../../assets/app.js");
+const VIEWS_JS: &str = include_str!("../../assets/views.js");
 const TEXT_PLAIN: &str = "text/plain; charset=utf-8";
 const JSON_UTF8: &str = "application/json; charset=utf-8";
 const HTML_UTF8: &str = "text/html; charset=utf-8";
+const JS_UTF8: &str = "text/javascript; charset=utf-8";
+const MAX_PROBE_COUNT: u32 = 10;
 
 /// Startup information for the loopback UI listener.
 pub struct UiHandle {
@@ -84,7 +89,7 @@ pub(crate) async fn serve(
 
 /// Persists the per-process token with restricted permissions where supported.
 pub fn write_token_file(path: &Path, token: &str) -> anyhow::Result<()> {
-    crate::fsutil::write_atomic(path, token.as_bytes(), true)?;
+    fsutil::write_atomic(path, token.as_bytes(), true)?;
     restrict_token_file(path);
     Ok(())
 }
@@ -99,6 +104,22 @@ fn restrict_token_file(path: &Path) {
     }
     #[cfg(not(windows))]
     let _ = path;
+}
+
+#[derive(Deserialize)]
+struct RawPatch {
+    text: String,
+}
+
+async fn respond_use_case(
+    socket: &mut TcpStream,
+    result: anyhow::Result<Vec<u8>>,
+    set_cookie: Option<&str>,
+) -> anyhow::Result<()> {
+    match result {
+        Ok(body) => respond(socket, 200, JSON_UTF8, &body, set_cookie).await,
+        Err(error) => respond_json_error(socket, 400, &format!("{error:#}")).await,
+    }
 }
 
 async fn handle_connection(
@@ -134,78 +155,175 @@ async fn handle_connection(
     // polls do not need to carry the token in the URL.
     let set_cookie = token_ok.then(|| auth.session_cookie());
 
-    if request.method() == "POST" {
-        if path != "/api/config" {
-            return respond(&mut socket, 405, TEXT_PLAIN, b"method not allowed", None).await;
-        }
-        let patch: ConfigPatch = match serde_json::from_slice(request.body()) {
-            Ok(patch) => patch,
-            Err(error) => {
-                return respond_json_error(
-                    &mut socket,
-                    400,
-                    &format!("invalid JSON body: {error}"),
-                )
-                .await;
-            }
-        };
-        return match apply_config(&manager, &config_path, patch).await {
-            Ok(()) => {
-                // A save restarts the instance under a new UUID; subscribe to
-                // it right away instead of waiting for the one-second tick.
-                events.sync(&manager);
+    match resolve(request.method(), path) {
+        Route::Get(route) => match route {
+            GetRoute::Index => {
                 respond(
                     &mut socket,
                     200,
-                    JSON_UTF8,
-                    br#"{"ok":true}"#,
+                    HTML_UTF8,
+                    SHELL_HTML.as_bytes(),
                     set_cookie.as_deref(),
                 )
                 .await
             }
-            Err(error) => respond_json_error(&mut socket, 400, &format!("{error:#}")).await,
-        };
-    }
-
-    if request.method() != "GET" {
-        return respond(&mut socket, 405, TEXT_PLAIN, b"method not allowed", None).await;
-    }
-
-    match path {
-        "/" | "/index.html" => {
+            GetRoute::AppJs => {
+                respond(
+                    &mut socket,
+                    200,
+                    JS_UTF8,
+                    APP_JS.as_bytes(),
+                    set_cookie.as_deref(),
+                )
+                .await
+            }
+            GetRoute::ViewsJs => {
+                respond(
+                    &mut socket,
+                    200,
+                    JS_UTF8,
+                    VIEWS_JS.as_bytes(),
+                    set_cookie.as_deref(),
+                )
+                .await
+            }
+            GetRoute::Status => {
+                respond_use_case(
+                    &mut socket,
+                    service::status(&manager).await,
+                    set_cookie.as_deref(),
+                )
+                .await
+            }
+            GetRoute::Peers => {
+                respond_use_case(
+                    &mut socket,
+                    service::peers(&manager).await,
+                    set_cookie.as_deref(),
+                )
+                .await
+            }
+            GetRoute::Routes => {
+                respond_use_case(
+                    &mut socket,
+                    service::routes(&manager).await,
+                    set_cookie.as_deref(),
+                )
+                .await
+            }
+            GetRoute::Events => {
+                respond_use_case(&mut socket, service::events(&events), set_cookie.as_deref()).await
+            }
+            GetRoute::Topology => {
+                respond_use_case(
+                    &mut socket,
+                    service::topology(&manager).await,
+                    set_cookie.as_deref(),
+                )
+                .await
+            }
+            GetRoute::Trace => {
+                let target = router::query_param(query, "target")
+                    .unwrap_or_default()
+                    .to_owned();
+                let probe_count = router::query_param(query, "probe")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0)
+                    .min(MAX_PROBE_COUNT);
+                let result = if target.is_empty() {
+                    Err(anyhow::anyhow!("target query parameter is required"))
+                } else {
+                    service::trace_report(&manager, &target, probe_count).await
+                };
+                respond_use_case(&mut socket, result, set_cookie.as_deref()).await
+            }
+            GetRoute::Config => {
+                let result = read_config_view(&config_path)
+                    .and_then(|view| serde_json::to_vec(&view).map_err(Into::into));
+                respond_use_case(&mut socket, result, set_cookie.as_deref()).await
+            }
+            GetRoute::Raw => {
+                let reveal = router::query_param(query, "reveal") == Some("1");
+                let result = read_raw_config(&config_path, reveal)
+                    .and_then(|view| serde_json::to_vec(&view).map_err(Into::into));
+                respond_use_case(&mut socket, result, set_cookie.as_deref()).await
+            }
+        },
+        Route::PostConfig => {
+            let patch: ConfigPatch = match serde_json::from_slice(request.body()) {
+                Ok(patch) => patch,
+                Err(error) => {
+                    return respond_json_error(
+                        &mut socket,
+                        400,
+                        &format!("invalid JSON body: {error}"),
+                    )
+                    .await;
+                }
+            };
+            match apply_config(&manager, &config_path, patch).await {
+                Ok(()) => {
+                    // A save restarts the instance under a new UUID; subscribe to
+                    // it right away instead of waiting for the one-second tick.
+                    events.sync(&manager);
+                    respond(
+                        &mut socket,
+                        200,
+                        JSON_UTF8,
+                        br#"{"ok":true}"#,
+                        set_cookie.as_deref(),
+                    )
+                    .await
+                }
+                Err(error) => respond_json_error(&mut socket, 400, &format!("{error:#}")).await,
+            }
+        }
+        Route::PostRaw => {
+            let patch: RawPatch = match serde_json::from_slice(request.body()) {
+                Ok(patch) => patch,
+                Err(error) => {
+                    return respond_json_error(
+                        &mut socket,
+                        400,
+                        &format!("invalid JSON body: {error}"),
+                    )
+                    .await;
+                }
+            };
+            match apply_raw_config(&manager, &config_path, &patch.text).await {
+                Ok(()) => {
+                    events.sync(&manager);
+                    respond(
+                        &mut socket,
+                        200,
+                        JSON_UTF8,
+                        br#"{"ok":true}"#,
+                        set_cookie.as_deref(),
+                    )
+                    .await
+                }
+                Err(error) => respond_json_error(&mut socket, 400, &format!("{error:#}")).await,
+            }
+        }
+        Route::MethodNotAllowed => {
             respond(
                 &mut socket,
-                200,
-                HTML_UTF8,
-                INDEX_HTML.as_bytes(),
+                405,
+                TEXT_PLAIN,
+                b"method not allowed",
                 set_cookie.as_deref(),
             )
             .await
         }
-        "/api/status" => {
-            let body = serde_json::to_vec(&crate::collect_status(&manager).await)?;
-            respond(&mut socket, 200, JSON_UTF8, &body, set_cookie.as_deref()).await
+        Route::NotFound => {
+            respond(
+                &mut socket,
+                404,
+                TEXT_PLAIN,
+                b"not found",
+                set_cookie.as_deref(),
+            )
+            .await
         }
-        "/api/peers" => {
-            let body = serde_json::to_vec(&collect_peers(&manager).await)?;
-            respond(&mut socket, 200, JSON_UTF8, &body, set_cookie.as_deref()).await
-        }
-        "/api/routes" => {
-            let body = serde_json::to_vec(&collect_routes(&manager).await)?;
-            respond(&mut socket, 200, JSON_UTF8, &body, set_cookie.as_deref()).await
-        }
-        "/api/config" => {
-            let body = serde_json::to_vec(&read_config_view(&config_path)?)?;
-            respond(&mut socket, 200, JSON_UTF8, &body, set_cookie.as_deref()).await
-        }
-        "/api/events" => {
-            let body = serde_json::to_vec(&events.views())?;
-            respond(&mut socket, 200, JSON_UTF8, &body, set_cookie.as_deref()).await
-        }
-        "/api/topology" => {
-            let body = serde_json::to_vec(&collect_topology(&manager).await)?;
-            respond(&mut socket, 200, JSON_UTF8, &body, set_cookie.as_deref()).await
-        }
-        _ => respond(&mut socket, 404, TEXT_PLAIN, b"not found", None).await,
     }
 }

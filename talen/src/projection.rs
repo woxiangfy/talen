@@ -43,7 +43,18 @@ pub(crate) fn route_is_direct(route: &Route) -> bool {
 pub(crate) struct PeerEntry {
     instance: String,
     peer_id: u32,
+    hostname: String,
+    ipv4: Option<String>,
     directly_connected: bool,
+    next_hop: Option<u32>,
+    cost: Option<i32>,
+    tunnel: String,
+    p2p: String,
+    version: String,
+    latency_ms: f64,
+    loss_rate: f32,
+    rx_bytes: u64,
+    tx_bytes: u64,
     conns: Vec<ConnEntry>,
 }
 
@@ -53,6 +64,7 @@ struct ConnEntry {
     conn_id: String,
     peer_id: u32,
     network_name: String,
+    tunnel: String,
     is_client: bool,
     is_closed: bool,
     loss_rate: f32,
@@ -77,17 +89,29 @@ pub(crate) async fn collect_peers(manager: &NativeInstanceManager) -> Vec<PeerEn
         // A peer reached through a relay holds no connection of its own, so the
         // peer set cannot come from the connection table alone: it would list
         // the direct neighbours and hide everyone behind them.
-        let routes = instance.route_snapshots().await;
-        let direct: HashMap<u32, bool> = routes
+        let route_vec = instance.route_snapshots().await;
+        let routes: HashMap<u32, _> = route_vec
             .iter()
-            .map(|route| (route.peer_id, route_is_direct(route)))
+            .map(|route| (route.peer_id, route))
             .collect();
 
         for peer_id in merge_peer_ids(
-            routes.iter().map(|route| route.peer_id),
+            route_vec.iter().map(|route| route.peer_id),
             peers.keys().copied(),
         ) {
             let peer = peers.get(&peer_id);
+            let route = routes.get(&peer_id).copied();
+            let default_conn_id = peer
+                .and_then(|peer| peer.default_conn_id.as_ref())
+                .map(ToString::to_string);
+            let preferred = peer.and_then(|peer| {
+                peer.conns
+                    .iter()
+                    .find(|conn| Some(&conn.conn_id) == default_conn_id.as_ref())
+                    .or_else(|| peer.conns.iter().find(|conn| !conn.is_closed))
+                    .or_else(|| peer.conns.first())
+            });
+            let preferred_stats = preferred.and_then(|conn| conn.stats.as_ref());
             let conns = peer
                 .map(|peer| {
                     peer.conns
@@ -98,6 +122,11 @@ pub(crate) async fn collect_peers(manager: &NativeInstanceManager) -> Vec<PeerEn
                                 conn_id: conn.conn_id.clone(),
                                 peer_id: conn.peer_id,
                                 network_name: conn.network_name.clone(),
+                                tunnel: conn
+                                    .tunnel
+                                    .as_ref()
+                                    .map(|tunnel| tunnel.tunnel_type.clone())
+                                    .unwrap_or_default(),
                                 is_client: conn.is_client,
                                 is_closed: conn.is_closed,
                                 loss_rate: conn.loss_rate,
@@ -116,9 +145,31 @@ pub(crate) async fn collect_peers(manager: &NativeInstanceManager) -> Vec<PeerEn
             out.push(PeerEntry {
                 instance: instance_name.clone(),
                 peer_id,
-                directly_connected: direct.get(&peer_id).copied().unwrap_or_else(|| {
+                hostname: route
+                    .map(|route| route.hostname.clone())
+                    .unwrap_or_default(),
+                ipv4: route.and_then(ipv4_cidr),
+                directly_connected: route.map(route_is_direct).unwrap_or_else(|| {
                     peer.is_some_and(|peer| peer.conns.iter().any(|conn| !conn.is_closed))
                 }),
+                next_hop: route.map(|route| route.next_hop_peer_id),
+                cost: route.map(|route| route.cost),
+                tunnel: preferred
+                    .and_then(|conn| conn.tunnel.as_ref())
+                    .map(|tunnel| tunnel.tunnel_type.clone())
+                    .unwrap_or_default(),
+                p2p: p2p_mode_label_opt(route.and_then(|route| route.feature_flag.as_ref())),
+                version: route.map(|route| route.version.clone()).unwrap_or_default(),
+                latency_ms: preferred_stats
+                    .map(|stats| stats.latency_us as f64 / 1000.0)
+                    .unwrap_or_default(),
+                loss_rate: preferred.map(|conn| conn.loss_rate).unwrap_or_default(),
+                rx_bytes: preferred_stats
+                    .map(|stats| stats.rx_bytes)
+                    .unwrap_or_default(),
+                tx_bytes: preferred_stats
+                    .map(|stats| stats.tx_bytes)
+                    .unwrap_or_default(),
                 conns,
             });
         }
