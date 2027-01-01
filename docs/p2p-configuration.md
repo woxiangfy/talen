@@ -35,7 +35,7 @@
 | `passive` | `false` | `true`：只被动接受入站打洞、不主动发起；只能与 `mode = "off"/"reflector"` 搭配，不能与 `mode = "direct"/"both"` 同时使用；与 `preconnect = true` 冲突 |
 | `preconnect` | `false` | `false`：只有本机向某对端发过业务数据后 30 秒内才为该对端打洞（握手、保活、入站不算）；`true`：后台每 5 秒扫描，为所有可用对端提前打洞；仅主动直连可用，`passive = true` 时禁止 |
 | `fallback` | `true` | `true`：直连不可用时照常经中继发送；`false`：该消息直接丢弃、不回落中继（慎用）；纯被动（`mode = "off"/"reflector"` + `passive = true`）下禁止设为 `false` |
-| `udp_port_mapping` | `true` | 是否允许向本地网关自动申请 UDP 端口映射（UPnP-IGD / NAT-PMP）；`accepts_direct` 且 `udp_method = true` 时生效（被动节点每次入站准备也可能尝试映射，公网节点可设为 `false` 减少开销） |
+| `udp_port_mapping` | `true`（需构建启用 `upnp` 特性且主机支持） | 是否允许向本地网关自动申请 UDP 端口映射（UPnP-IGD / NAT-PMP）；`accepts_direct` 且 `udp_method = true` 时生效。主机不支持时强制折算为 `false`；**当前产品发布构建（`tl` / `tlm`）未启用 `upnp` 特性，该开关实际恒为 `false`，不发起端口映射** |
 | `reflector_public_ip_urls` | 空（关闭） | 仅 `mode` 含 `reflector` 可用。最多 4 个 HTTP(S) URL（`http://` 与 `https://` 均可，由用户自行选择），反射点每 5 分钟 GET 一次、要求响应体是单个公网 IPv4，用作自身公网地址的**低优先级兜底提示**（排在直连 peer 行为观测和 `public_ipv4` 之后、网卡地址之前）。非 reflector 模式配置或非法 URL 会启动失败。启用即表示本机主动访问该 URL，可能向对方暴露自身出口 IP |
 
 ## 4. 示例
@@ -59,8 +59,6 @@ mode = "reflector"
 mode = "off"
 passive = true
 # tcp_method = true
-# 公网节点可关闭端口映射以减少每次入站准备开销
-# udp_port_mapping = false
 
 # 公网反射点同时被动接受 UDP/TCP 打洞
 listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
@@ -69,7 +67,7 @@ mode = "reflector"
 passive = true
 tcp_method = true
 
-# 两者兼有；例如关闭自动端口映射、并后台预建连
+# 两者兼有；例如关闭自动端口映射（需 upnp 特性，产品构建默认不含）、并后台预建连
 [p2p]
 mode = "both"
 preconnect = true
@@ -97,8 +95,10 @@ udp_port_mapping = false
 启动时会打印一行生效摘要：
 
 ```
-p2p: mode=direct passive=false udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=true udp_listeners=1
+p2p: mode=direct passive=false udp_method=true tcp_method=false preconnect=false fallback=true udp_port_mapping=false udp_listeners=1
 ```
+
+`udp_port_mapping` 显示的是折算后的生效值：仅当构建启用 `upnp` 且主机支持时为 `true`，产品发布构建下恒为 `false`。
 
 `peers` 表格里的 `p2p` 列给出每个节点自报的 `[p2p] mode`：`off`、`direct(udp)`、`passive(udp)`、`passive-reflector(udp)`、`reflector`（仅配 `tcp://` listener 的反射点同样显示为 `reflector`，被动 TCP 反射点显示 `passive-reflector(tcp)`）、`both(udp)` 等；老版本节点（不支持带内直连）显示 `legacy`。它和 `direct` 列（当前是否真的直连）配合使用：`p2p=direct(...)` 却 `relay` 才说明打洞或反射点有问题；`legacy` 节点不会参与带内直连。`nat` 列已不再参与直连决策，只在 JSON 输出里保留兼容。
 

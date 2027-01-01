@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 适用版本 | Talen 0.1.14（内核 talen-native 2.7.1） |
+| 适用版本 | Talen 0.1.23（内核 talen-native 2.7.1） |
 | 适用系统 | Windows 10 / 11 x86_64 |
 | 产物 | `tl.exe`（约 13 MB，带内嵌管理页）、`tlm.exe`（无界面，不含 `ui` 特性） |
 | 文档范围 | 仅 Windows 单机与多机部署；Linux 产物不在本文范围 |
@@ -29,7 +29,7 @@
    - 控制面测试（`no_tun = true`）：普通用户即可。
    - 真实虚拟网卡（`no_tun = false`）：**必须以管理员身份运行**，且 exe 同目录需要 `wintun.dll`。
 3. **端口**：至少放行一个监听端口（示例用 `11010`，TCP + UDP）。
-4. **时间**：保持系统时间同步；节点发现与证书校验对时间偏差敏感。
+4. **时间**：保持系统时间同步；日志与事件时间戳取自本机时钟。
 5. **目录**：建议独立目录，例如 `C:\talen\`，配置、日志、token 文件都放这里。
 
 > `wintun.dll` **不内嵌在 exe 里**，但两个发布包
@@ -131,10 +131,10 @@ pid=9352 updated=1796889098 instances=1
 `peers` 给出每个对端的明细（第一行固定是本机）：
 
 ```
-ipv4              hostname  cost  lat(ms)  loss  rx       tx       tunnel  nat             version  direct
-10.144.199.11/24  node-a    0     -        -     -        -        -       Symmetric       2.7.1    yes
-10.144.199.12/24  hub-b     1     1.3      0.00  4.8 KiB  5.3 KiB  tcp     Symmetric       2.7.1    yes
-10.144.199.13/24  leaf-c    2     501.0    0.00  0 B      0 B      -       PortRestricted  2.7.1    relay
+ipv4              hostname  cost  lat(ms)  loss  rx       tx       tunnel  p2p          version  direct
+10.144.199.11/24  node-a    0     -        -     -        -        -       direct(udp)  0.1.23   yes
+10.144.199.12/24  hub-b     1     1.3      0.00  4.8 KiB  5.3 KiB  tcp     both(udp)    0.1.23   yes
+10.144.199.13/24  leaf-c    2     501.0    0.00  0 B      0 B      -       direct(udp)  0.1.23   relay
 ```
 
 `peers` 列的是**网络里所有对端**，不只是直连的。第三行就是经 `hub-b` 中继到达的 `leaf-c`：
@@ -142,6 +142,7 @@ ipv4              hostname  cost  lat(ms)  loss  rx       tx       tunnel  nat  
 - **第一行是本机**：`cost=0`、`ipv4` 就是本机地址，`lat` / `loss` / `rx` / `tx` / `tunnel` 一律是 `-`（这些列描述的是「本机到对端」的连接，本机自己没有连接，写 0 会读成「测过且为零」）。它就是 `easytier-cli peer` 里 `cost=Local` 那一行，所以两边行数不再差 1
 - `direct=yes` = 一跳可达（`cost=1`），**包括 NAT 打洞成功**的情况 —— 打洞成功走的就是直连，别看 `tunnel` 是不是 `udp` 去判断
 - `direct=relay` = 要经过别的节点，`cost≥2`；具体经过谁看 `routes` 的 `next_hop` 列
+- `p2p` 是该节点自报的直连角色（`off`、`direct(udp)`、`both(udp+tcp)`、`reflector`、`passive(udp)` 等；老版本节点为 `legacy`），与实际是否直连无关——`p2p=direct(...)` 却 `direct=relay` 才说明打洞或反射点有问题；JSON 输出仍保留兼容的 `nat` 字段
 - `tunnel` / `rx` / `tx` 为空或 0 → 中继流量不计在本机连接上，这是正常的，不是采集失败
 - `cost` 显示 `-` → 连接已建立但路由还没收敛，这时 `ipv4` / `hostname` 也会是 `-`，几秒后自愈
 - 表里不打印内部 peer id：`peers` 用 `hostname` + `ipv4` 认节点，`routes` 的 `next_hop` 也按同样方式显示下一跳（`hostname (ip)`，例如 `hub-b (10.144.199.12)`），两张表能直接对着看（`routes` 同样把本机放第一行，`cost=0`）
@@ -329,6 +330,8 @@ http://127.0.0.1:52341/?token=<TOKEN>
 | `flags.dev_name` | 虚拟网卡名；留空自动分配 `et_1`、`et_2`…（见第 7 节验证命令） |
 | `[[peer]].uri` | 主动连接的对端地址，例如 `tcp://10.0.0.2:11010` |
 | `[p2p]` | 直连角色与打洞开关，见下方「直连与打洞」 |
+| `[e2e]` | 端到端加密（默认关闭）；`require = true` 声明即用，详见 `docs/e2e-encryption-plan.md` |
+| `[access_control]` | 节点本地发卡准入（默认关闭），卡库由内核 `easytier-cli access-card` 管理，详见 `docs/access-cards-plan.md` |
 
 `flags` 里还有 `enable_ipv6` 等通用开关；旧的 `disable_p2p`、`disable_tcp_hole_punching`、`disable_udp_hole_punching`、`inband_direct`、`inband_reflector`、`lazy_p2p`、`p2p_only`、`disable_upnp` 已由 `[p2p]` 配置段取代（未写 `[p2p]` 时仍按迁移规则换算）。**不要照抄冒烟测试里的 `disable_* = true`**，那会让节点只能按 `[[peer]]` 直连，不适合生产。
 
@@ -561,7 +564,7 @@ Get-Content .\talen-node-a.log -Tail 50
 
 ## 13. 验收清单
 
-- [ ] `.\tlm.exe -V` 输出 `tlm 0.1.14`，`.\tl.exe -V` 输出 `tl 0.1.14`
+- [ ] `.\tlm.exe -V` 输出 `tlm 0.1.23`，`.\tl.exe -V` 输出 `tl 0.1.23`
 - [ ] `.\tlm.exe --help` 首行显示 `Talen (mini)`，`.\tl.exe --help` 首行显示 `Talen (full)`
 - [ ] `status --pipe <NAME>` 显示 `running=true`、`ipv4` 正确
 - [ ] `peers --pipe <NAME>` 能列出对端明细（地址、延迟、流量、`direct`）

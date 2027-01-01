@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | 现行规范 |
-| 日期 | 2026-12-23（同步接入卡、`require_e2e`、带内反射、带内直连候选交换与 `events` 查询） |
+| 日期 | 2027-01-01（同步 P2P Phase 3 清理后的 RPC 服务、TCP 直连与反射、查询字段与超时） |
 | 适用代码 | `talen/`（产品层）与 `talen/kernel/`（内核，EasyTier 2.7.1 基线） |
 | 文档定位 | 线协议与接口契约的速查手册，回答“字节长什么样、字段什么含义、谁负责处理” |
 
@@ -16,7 +16,7 @@
 ## 1. 分层总览
 
 ```text
-应用/呈现      内嵌静态页面（full）         CLI: status / peers / routes / trace / events
+应用/呈现      内嵌静态页面（full）         CLI: status / peers / routes / events / probe / trace
                  |                              |
 产品查询通道    talen 本机 IPC（JSON 行协议，命名管道 / unix socket）      ← 第 6 章
                  |
@@ -80,6 +80,7 @@ TCP 与 QUIC 流之上的 EasyTier 隧道共用同一种长度帧（WS/WSS 不�
 - `len` 必须 `>= 16`（至少容纳一个 `PeerManagerHeader`），否则判为 `body too short` 并关闭连接。
 - `len` 不得超过该传输的上限：TCP 为 2000；QUIC 为 4500 或 2000（取决于具体路径）。超过即 `body too long`。
 - 写侧按 `len = 16 + payload_len` 回填；读侧不做粘包假设，长度不足则继续读。
+- TCP listener 在读取长度帧前用 `poll_peek` 检查前 4 字节：为 `TLT1` 时按带内 TCP 反射探测处理（`TLT1` + 16 字节 nonce，共 20 字节），记录来源地址后以 FIN 关闭；半包/超时或非 `TLT1` 均不消费字节，直通正常隧道协议（§6.3 `ReflectProbe`）。
 
 ### 3.2 UDP 隧道帧
 
@@ -406,26 +407,23 @@ method_index u8 范围的方法序号
 | 服务（proto） | 方法 | 用途 |
 |---|---|---|
 | `peer_rpc.OspfRouteRpc` | `SyncRouteInfo` | 路由/拓扑同步（§6.4） |
-| `peer_rpc.DirectConnectorRpc` | `GetIpList`、`SendUdpHolePunchPacket` | 查询对端地址列表、请求对端向我方地址发打洞包 |
-| `peer_rpc.UdpHolePunchRpc` | `SelectPunchListener`、`SendPunchPacketCone`、`SendPunchPacketHardSym`、`SendPunchPacketEasySym`、`SendPunchPacketBothEasySym`、`ReflectProbe`、`ExchangeDirectCandidates` | UDP 打洞（对称/锥形 NAT 组合）；`ReflectProbe` 为带内直连的成员反射地址观测；`ExchangeDirectCandidates` 为带内直连候选交换与检查凭证下发（§3.2、[inband-direct-design.md](inband-direct-design.md)） |
-| `peer_rpc.TcpHolePunchRpc` | `ExchangeDirectCandidates` | TCP 打洞候选交换（固定发起方与握手角色；method index 1，旧 `ExchangeMappedAddr` 已删除） |
+| `peer_rpc.UdpHolePunchRpc` | `ReflectProbe`、`ExchangeDirectCandidates`、`ReportReflectProbeFailure` | 带内反射观测、UDP 直连候选交换与检查凭证下发、反射点健康反馈（[inband-direct-design.md](inband-direct-design.md)） |
+| `peer_rpc.TcpHolePunchRpc` | `ExchangeDirectCandidates` | TCP 直连候选交换（固定发起方与握手角色；method index 1，旧 `ExchangeMappedAddr` 已删除） |
 | `peer_rpc.PeerCenterRpc` | `ReportPeers`、`GetGlobalPeerMap` | 上报直连邻居与延迟、拉取全局邻居图（带 digest 增量） |
+| `peer_rpc.PeerEndpointObservationRpc` | `GetObservedEndpoint` | 返回调用方本机在其直连链路上被观测到的可达 IPv4 端点，供反射点学习自身公网地址 |
 | `peer_rpc.PublicIpv6AddrRpc` | `AcquireLease`、`RenewLease`、`ReleaseLease`、`GetLease` | 公网 IPv6 前缀租约 |
 | `peer_rpc.E2eSessionRpc` | `Negotiate` | 端到端加密会话协商（§5.6） |
 | `magic_dns.MagicDnsServerRpc` | `Handshake`、`Heartbeat`、`UpdateDnsRecord`、`GetDnsRecord` | Magic DNS 记录同步 |
 
-打洞 RPC 的关键语义：
+旧版打洞信令（`DirectConnectorRpc`、`SelectPunchListener`、`SendPunchPacket*`）已随 P2P Phase 3 清理删除，编号不复用。
 
-- `SelectPunchListener.transaction_id`（可选）：服务端在返回监听地址**之前**注册“源地址观察”，
-  回包 echo 该 id；不支持该字段的旧对端不回 echo，发起方退回“发送时注册”。未认领的注册 30 秒过期。
-- `SendPunchPacketCone`：向 `dest_addr` 连发 `packet_count_per_batch × packet_batch_count` 个包，
-  批次间隔 `packet_interval_ms`。
-- `SendPunchPacketHardSym`：生日攻击式端口扫描，响应返回 `next_port_index` 供下轮续扫。
-- `SendPunchPacketEasySym`：按 `base_port_num/max_port_num/is_incremental` 指定端口区间。
-- `SendPunchPacketBothEasySym`：双方可预测 NAT；`is_busy` 表示对端正在与别的节点打洞。
-- `ReflectProbe`：请求携带 16 字节随机 nonce 与 `timeout_ms`（服务端夹取 200–5000ms），服务端按认证调用方 `src_peer_id` 登记有界观测表（上限 256 条）并返回本机 `udp_listeners`/`interface_ipv4s` 与已观测到的源地址（仅本人可读）。对应 UDP 探测包为 `TLP1` + nonce（20 字节），listener 只记录源地址、绝不回包；无认证 STUN responder 默认关闭，仅 `flags.legacy_stun_responder` 开启时恢复。服务端只在 `flags.inband_reflector=true` 且有 `udp://` listener 时响应（否则 `RemoteRejected`），候选来自同网络内声明 `PeerFeatureFlag.inband_reflector` 的成员（不要求直连，公网成员优先）。`SendPunchPacket*`/`ExchangeDirectCandidates` 等打洞入站方法在 `flags.inband_direct=false` 时一律拒绝。
-- `ReflectProbe` 的 TCP 观测分支：请求带 `observe_tcp = true` 时使用独立的 TCP 反射表（不污染 UDP claim 表）并返回 `tcp_listeners`（反射点的 `tcp://` listener 列表）；无 TCP 观测服务时返回空结果。探测包为 20 字节 `TLT1` + nonce，由调用方从候选本地端口连接反射点 `tcp://` listener 写出；listener 用 `poll_peek` 分类（非 `TLT1` 不消费字节直接进入正常协议升级），记录来源地址后关闭连接（FIN）。节点提供 TCP 观测时广播 `PeerFeatureFlag.inband_tcp_reflector = 19`（仅 `tcp://` listener 的 reflector 不会广播 `inband_reflector`）。
-- `ExchangeDirectCandidates`（method index 7）：请求/响应均为 `{ uint32 attempt_id; bytes token(16); repeated DirectCandidate candidates }`；`DirectCandidate { Kind kind(0=HOST,1=MAPPED,2=REFLECTED); common.SocketAddr addr; uint32 priority; optional uint32 source_peer_id }`。服务端校验 `token` 必须 16 字节且调用方有认证 `src_peer_id`，绑定候选检查 socket 后返回本端候选与凭证，同时并行向请求方候选发 `TLD1` 探测；候选经过滤（端口非 0、非未指定/回环/组播/链路本地）按 `priority` 排序、按地址去重并截断至 8 条。超时 3000 ms。
+打洞与反射 RPC 的关键语义：
+
+- `ReflectProbe`：请求携带 16 字节随机 `nonce`、`timeout_ms`（服务端夹取 200–5000ms）、`reflector_endpoint_ipv4s`（调用方已拨通的反射点端点，供反射点学习自身可达地址）与 `observe_tcp`；服务端按认证调用方 `src_peer_id` 登记有界观测表（上限 256 条），返回本机 `udp_listeners`/`interface_ipv4s`/`tcp_listeners`、仅本人可读的已观测源地址，以及 `udp_probe_degraded`/`unstable_reason`。UDP 探测包为 `TLP1` + nonce（20 字节），listener 只记录已登记 nonce 的来源地址、绝不回包；无认证 STUN responder 已停用（`flags.legacy_stun_responder` 仅保留字段，配置规范化强制为 `false`）。服务端仅在 `[p2p] mode` 启用反射角色时响应（UDP 需 `udp://` listener，TCP 需 `tcp://` listener），否则 `RemoteRejected`；`observe_tcp = true` 使用独立 TCP 反射表（不污染 UDP claim 表），探测包为 `TLT1` + 16 字节 nonce（共 20 字节，见 §3.1），无 TCP 反射服务时返回空 `tcp_listeners`。候选来自同网络内声明 `PeerFeatureFlag.inband_reflector`（UDP）或 `inband_tcp_reflector`（TCP）的成员，不要求直连，公网成员优先。`ExchangeDirectCandidates` 等直连入站方法在 `inband_direct_enabled()` 为 false 时一律拒绝（`in-band direct disabled`）。
+- `ReportReflectProbeFailure`（method index 9）：调用方上报已登记但未观测到探测包；反射点只对匹配本调用方、未观测 claim 的 `nonce` 计 1 次失败，60s 内累计 3 次有效上报后临时置 `PeerFeatureFlag.inband_reflector_degraded`，并返回当前健康视图。
+- `ExchangeDirectCandidates`（`UdpHolePunchRpc` method index 7）：请求/响应均为 `{ uint32 attempt_id; bytes token(16); repeated DirectCandidate candidates }`；`DirectCandidate { Kind kind(0=HOST,1=MAPPED,2=REFLECTED); common.SocketAddr addr; uint32 priority; optional uint32 source_peer_id }`。服务端校验 `token` 必须 16 字节且调用方有认证 `src_peer_id`，主动节点只接受 peer id 更小的对端（固定发起方）且已直连时拒绝；绑定候选检查 socket 后返回本端候选与凭证，同时并行向请求方候选发 `TLD1` 探测；候选经过滤（端口非 0、非未指定/回环/组播/链路本地、剔除本机虚拟网段地址）按 `priority` 排序、按地址去重并截断至 8 条。RPC 超时 5000 ms。
+- `TcpHolePunchRpc.ExchangeDirectCandidates`（method index 1）：复用同一组请求/响应消息做 TCP 直连候选交换；同样固定低 peer id 为发起方、握手角色由 peer id 决定（低 id = server），要求本端启用 `tcp_method` 且对端未直连，否则 `RemoteRejected`。
+- `PeerEndpointObservationRpc.GetObservedEndpoint`：每个节点无条件注册的只读 RPC；只返回调用方自身在应答方视角下的可达 IPv4 端点（直连拨号端点或连接源地址），反射点在 NAT/EIP/端口转发后可据此学习自身公网地址。
 
 ### 6.4 路由同步（SyncRouteInfo）
 
@@ -566,8 +564,8 @@ method_index u8 范围的方法序号
 
 | op | `data` |
 |---|---|
-| `status` | `{pid, updated_unix, instances:[{instance_id, instance_name, peer_id, hostname, running, ipv4, peer_count, direct_peer_count, listeners}]}` |
-| `peers` | `[{instance, peer_id, ipv4, hostname, cost, latency_ms, loss_rate, rx_bytes, tx_bytes, tunnel, nat, version, direct, next_hop}]` |
+| `status` | `{pid, updated_unix, instances:[{instance_id, instance_name, peer_id, hostname, running, ipv4, peer_count, direct_peer_count, listeners, error?}]}`（`error` 仅在实例未运行时出现） |
+| `peers` | `[{instance, peer_id, ipv4, hostname, cost, latency_ms, loss_rate, rx_bytes, tx_bytes, tunnel, p2p, nat, version, direct, next_hop}]`（`p2p` 为从能力位还原的自报角色，如 `direct(udp)`、`reflector`、`both(udp+tcp)`、`passive(udp)`、`legacy`；`nat` 仅保留兼容，不参与直连决策） |
 | `routes` | `[{instance, peer_id, hostname, ipv4, next_hop_peer_id, cost, path_latency_ms, proxy_cidrs, version}]` |
 | `events` | `[{seq, unix_ms, instance, instance_id, category, kind, summary, peer_id?, error?, detail?}]`（最新在前；`peer_id`/`error`/`detail` 按需省略） |
 | `probe` | `{rtt_us}`（一次往返的微秒数） |
@@ -602,10 +600,10 @@ method_index u8 范围的方法序号
 | 带内直连 attempt 表 TTL / 上限 | 10 s / 8 条（每检查 socket） | socket/udp/direct |
 | 带内直连候选上限 | 8 条/方向 | connectivity/hole_punch/udp/direct |
 | 带内直连并发检查 socket | 32 | connectivity/hole_punch/udp/binding |
-| `ExchangeDirectCandidates` RPC 超时 | 3000 ms | connectivity/hole_punch/udp/rpc |
+| `ReflectProbe` / `ExchangeDirectCandidates` RPC 超时 | 1500 ms / 5000 ms | connectivity/hole_punch/udp/rpc |
+| TCP 直连检查 | attempt 5 s；connect 1 s；握手 2 s；并发 32（握手准入 4） | connectivity/hole_punch/tcp |
 | E2E 会话生命周期 | 1 h（默认）；旧会话宽限 30 s；首包队列 16 包 / 64 KiB / 2 s | config/e2e |
 | E2E 协商限速 | 全局 100 次/s；每 peer 应答缓存 8 条 | e2e/manager |
-| 打洞注册未认领过期 | 30 s | connectivity/hole_punch/udp/server |
 | 本机查询超时 | 请求 5 s / 应答 5 s | talen/ipc |
 
 ---

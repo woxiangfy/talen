@@ -68,7 +68,7 @@ entry `config.toml` (a single-instance network config or a manifest of instance
 files, parsed by native `common::entry` together with process-level logging),
 creates the native instance manager, starts every configured instance behind
 one readiness gate, answers read-only snapshots on a local IPC endpoint
-(`status` / `peers` / `routes` / `trace`), and, in the `full` variant, serves
+(`status` / `peers` / `routes` / `events` / `probe` / `trace_path`), and, in the `full` variant, serves
 an embedded static page over a loopback HTTP listener. It owns no protocol,
 routing, packet, or platform implementation and must not become a second owner
 of peer, route, instance, or connectivity state. `talen-native` remains the
@@ -205,8 +205,9 @@ the policy that combines those facts with TOML input. This is especially
 important for a WASI build: the compile-time guest target cannot be used as a
 proxy for the Host operating system.
 
-`packet/` owns EasyTier packet structures, compression, STUN and hole-punch
-wire codecs. It does not own socket I/O or connection policy.
+`packet/` owns EasyTier packet structures, compression, and wire codecs
+(including the legacy STUN codec). It does not own socket I/O or connection
+policy.
 
 ### Socket and Host seams
 
@@ -219,20 +220,16 @@ wire codecs. It does not own socket I/O or connection policy.
 - UDP session multiplexing, classification, and lifecycle;
 - in-process Ring sockets.
 
-UDP sessions expose a scoped hole-punch source observer keyed by transaction
-ID. Listeners carry a registration handle for their existing receive loop, which
-reports the first matching source; dropping the observer removes the registration.
-Cone clients optionally prepare that transaction in the listener-selection RPC;
-the response echoes its ID only after registration. The registration retains
-early UDP sources until the cone-sending RPC claims it. Unclaimed registrations
-expire after 30 seconds through the existing listener cleanup loop, covering
-local socket and STUN preparation without a separate receive or sending task.
-Clients omitting the optional transaction retain registration at the sending RPC;
-older servers omit the echoed ID and do not confirm early registration.
-Connectivity owns preparation expiry, the active RPC lifetime, candidate selection
-and bounded sending to the signaled and observed addresses.
-Cone clients start the existing UDP handshake without requiring a reverse
-hole-punch packet, and the session layer remains the sole receiver.
+UDP listeners classify datagrams before session dispatch: `TLP1` in-band reflect
+probes feed a bounded per-peer observation table, `TLD1` direct-check probes are
+answered only for live local attempt credentials and an expected peer, and
+unauthenticated legacy STUN handling is disabled. TCP listeners peek the first
+bytes so a 20-byte `TLT1` reflect probe is recorded and closed without consuming
+ordinary tunnel framing. The socket layer owns these wire classifications and
+registries; connectivity owns reflector selection, candidate exchange, and the
+bounded direct-check lifecycle for both UDP and TCP, and the peer layer consumes
+the resulting sockets as protocol-upgrade requests. The session layer remains
+the sole receiver.
 
 `host/` is the single home of Host capability seams:
 
@@ -256,7 +253,7 @@ transport-specific message validation and maps a clean close to tunnel EOF.
 
 Hosts without outbound sockets select `CoreConnectivityMode::InboundOnly` for
 one instance. That startup plan retains listeners and the peer/router while
-omitting STUN, outbound connectors, and hole punching. Cargo features only
+omitting outbound connectors and hole punching. Cargo features only
 compile Host Adapters; they do not change `CoreInstance` fields, lifecycle, or
 management semantics.
 
@@ -297,18 +294,15 @@ state; it must not advertise or partially activate the unavailable transport.
 `connectivity/` owns:
 
 - manual connection and endpoint discovery policy;
-- direct candidate selection;
-- retry, backoff, blacklists, and listener reuse;
-- STUN requests, responses, probing, NAT inference, and published endpoint
-  state;
-- TCP and UDP hole-punch state machines;
-- UDP port-mapping policy and lease lifecycle;
+- in-band address reflection (`ReflectProbe`) and reflector selection/health;
+- UDP and TCP direct state machines: candidate selection/exchange, bounded
+  connectivity checks, retry, backoff, blacklists, and listener reuse;
+- optional UDP port-mapping policy and lease lifecycle;
 - conversion of successful sockets into protocol-upgrade requests.
 
 The Host owns DNS execution, socket syscalls, interface enumeration, bind
-device/mark/namespace operations, and concrete UPnP/NAT-PMP calls. STUN-only
-hole punching remains available when the Host does not supply a port-mapping
-Adapter.
+device/mark/namespace operations, and concrete UPnP/NAT-PMP calls. In-band
+direct works without a port-mapping Adapter; UPnP/NAT-PMP only adds a candidate.
 
 Some connectivity files intentionally implement peer-facing adapter traits for
 `PeerManagerCore`. These are localized integration edges between adjacent
@@ -383,7 +377,7 @@ implemented architecture.
 `CoreInstance::new(CoreInstanceConfig, CoreHostAdapters)` is the sole direct
 construction path for a normalized instance. `CoreInstance::from_toml` uses
 the same normalization and construction path. Core constructs the peer graph,
-runtime store, STUN collector, connectivity managers, listener runtime, packet
+runtime store, connectivity managers (including in-band reflection), listener runtime, packet
 plane, gateway runtimes, and lifecycle owners.
 
 A core instance:
@@ -710,9 +704,9 @@ WASI ABI or Adapter changes require a `wasm32-wasip1` build and target-side
 tests. These compiler-resolved profiles are the authority for feature and
 target boundaries.
 
-CI has three workflows, and only one of them defines what "green" means:
+CI has four workflows:
 
-- `_gate.yml` (reusable, `workflow_call`) holds every check: formatting,
+- `_gate.yml` (reusable, `workflow_call`) holds the build checks: formatting,
   graded lints, both feature profiles, kernel CLI compilation, kernel lib tests,
   product tests, and compile-only native tests. It runs on two platforms
   because the product ships on Windows and `cfg(windows)` code — service
@@ -720,10 +714,15 @@ CI has three workflows, and only one of them defines what "green" means:
 - `ci.yml` runs that gate on pushes to `main` and on pull requests. It contains
   no checks of its own, so the definition cannot drift between "CI" and
   "release".
+- `inband-direct-e2e.yml` runs the netns NAT end-to-end script
+  (`docs/lab/inband-direct/e2e.sh`) on Linux; it triggers on `talen/**` and lab
+  changes, can be dispatched manually, and is also invoked by `release.yml`.
+  See [docs/lab/inband-direct/README.md](lab/inband-direct/README.md).
 - `release.yml` builds and publishes: `preflight` (version/tag agreement,
   licence material, no compiler invoked), then the same `_gate.yml` on the tag's
-  commit, then a two-platform build whose artefacts are smoke-tested by running
-  the shipped binaries, then checksums and a GitHub Release. See
+  commit, the `netns-e2e` job through `inband-direct-e2e.yml`, then a
+  two-platform build whose artefacts are smoke-tested by running the shipped
+  binaries, then checksums and a GitHub Release. See
   [release.md](release.md) for the tag and artefact rules.
 
 The gate deliberately does not run `talen-native` tests: multi-node, namespace,

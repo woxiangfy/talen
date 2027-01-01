@@ -23,7 +23,7 @@
 |---|---|---|
 | 什么都不想管，默认走中继 | **不写 `[p2p]`**（等价 `mode = "off"`） | 不开直连、不提供反射服务 |
 | 我想和别的节点直连 | 两端都加 `[p2p] mode = "direct"` | 默认用 UDP 手段；网内至少还要有一台公网节点配 `mode = "reflector"`（或 `both`）；只有一端开不会直连；不需要配 `udp://` listener |
-| 我是公网机器，愿意帮同网络节点测地址 | 保留 `udp://` listener，加 `[p2p] mode = "reflector"` | 必须公网可达、防火墙放行 UDP；内网/NAT 后节点不要开；TCP 观测后续也由 reflector 节点提供（需公网 `tcp://` listener，实现另排期） |
+| 我是公网机器，愿意帮同网络节点测地址 | 保留 `udp://` listener，加 `[p2p] mode = "reflector"` | 必须公网可达、防火墙放行 UDP；内网/NAT 后节点不要开；TCP 观测同样由 reflector 节点提供（需公网 `tcp://` listener，见 [tcp-direct-design.md](tcp-direct-design.md)） |
 | 既要直连，也愿意帮别人测地址 | `[p2p] mode = "both"` | 同时具备上面两种能力 |
 | 默认：只在本机要往某对端发数据时，才主动给它打洞 | 不用写（`preconnect = false` 默认） | 本机往谁发过业务数据，才在 30 秒内为谁尝试；没发过就不打扰；别人仍可主动与我建立直连 |
 | 想后台提前给所有可用邻居都打洞（预建连） | 加 `preconnect = true` | 每 5 秒扫描，为所有满足条件且未直连的对端尝试，不管有没有数据；探测与建连开销更大 |
@@ -34,7 +34,7 @@
 | 我想做什么 | 配置 | 说明 |
 |---|---|---|
 | 只要 UDP 直连（**默认，推荐**） | 不用写，或显式写 `udp_method = true` | `udp_method` 默认 `true`，`tcp_method` 默认 `false`；所以只写 `mode = "direct"` 就等于“允许 UDP 直连” |
-| 还要允许 TCP 打洞 | `tcp_method = true` | 两端都要写；TCP 观测同样由同网络反射点提供，**不需要也不允许配置外部 STUN**（反射点 TCP 观测实现前该值会明确启动报错，见 §2.5） |
+| 还要允许 TCP 打洞 | `tcp_method = true` | 两端都要写；TCP 观测同样由同网络 `reflector` 节点提供（需公网 `tcp://` listener），**不需要也不允许配置外部 STUN** |
 | 只要 TCP 打洞（UDP 出站被封的环境） | `udp_method = false` 且 `tcp_method = true` | 必须显式关掉默认的 UDP 手段；两端都要写 |
 
 ### 0.3 最短示例

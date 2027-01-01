@@ -190,10 +190,10 @@ message ExchangeDirectCandidatesResponse {
 
 ### 5.5 兼容、降级与开关
 
-- 能力协商：`PeerFeatureFlag` 增加新字段（如 `support_inband_direct`，取下一个可用编号 14），不删旧字段；双方都支持才走 §4 新流程；任一方不支持则按旧 STUN/punch 逻辑运行（`stun_servers` 配置的含义不变）。
-- 过渡期默认值：新流程“双方支持即启用”，不需要用户改配置；旧配置里的 `stun_servers` 仍被解析、仍可用于旧路径与诊断。
-- 退出条件：当网内不再有旧版本节点且新路径通过验收后，将 `stun_servers` 系列配置标为 deprecated（保留解析、启动提示），再下一版本移除常驻分类器与 responder。
-- 回滚：可加 `flags.direct_mode = "auto" | "legacy" | "off"`，默认 `auto`；`legacy` 强制旧路径。是否第一版就暴露此开关待评审（见 §10）。
+- 能力协商：`PeerFeatureFlag` 增加新字段（如 `support_inband_direct`，取下一个可用编号 14），不删旧字段；双方都支持才走 §4 新流程；任一方不支持则不建立带内直连、保持中继（旧 STUN/punch 路径已随 Phase 3 清理删除）。
+- 过渡期默认值：（历史设计）曾计划“双方支持即启用”；现已由 `[p2p]` 配置段取代（默认 `off`，见 [p2p-configuration.md](p2p-configuration.md)）；旧配置里的 `stun_servers` 仍被解析但在启动时 WARN 忽略。
+- 退出条件：已达成——Phase 3（2026-12-30）已移除常驻分类器、旧 RPC 与 STUN responder；`stun_servers*` 仅保留解析。
+- 关闭与回滚：以 `[p2p] mode = "off"` 关闭直连；旧 STUN/punch 路径已移除，不能回滚到旧实现。
 
 ## 6. 配置面变化
 
@@ -357,8 +357,8 @@ P1 只替换“公网地址从哪来”；P2 才动信令形态与策略矩阵�
 4. **黑名单范围**：检查超时/连接失败只退避重试，不入黑名单；只有 Signaling 错误按既有 `should_blacklist_signal_error` 规则入黑名单并终止该任务。与设计稿“失败记入黑名单”相比收窄，沿用旧打洞循环语义。
 5. **Mapped 候选条件**：仅在 UPnP/PCP/NAT-PMP 租约提供 gateway 外部端口且反射观测到公网 IP 时生成；无租约或无公网观测则跳过，不会用错误端口构造候选。
 6. **Open NAT 节点**：`collect_udp_punch_tasks` 仍在 `my_nat_type.is_open()` 时返回空，因此 open 节点不主动发起直连检查，但可作为 RPC 响应方执行 `ExchangeDirectCandidates` 并 accept 对端 SYN。（2026-12-26 更新：带内直连按 peer id 固定单一发起方后，若 open 节点恰为较低 peer id 会被该提前返回拦住导致无人发起，`collect_peers_need_task` 已移除该提前返回，open 节点同样按角色规则发起/响应。）
-7. **能力协商缺省**：对端 `feature_flag` 缺失或 `support_inband_direct=false` 视为不支持，继续走旧 NAT 矩阵与 `SendPunchPacket*` 路径。
-8. **模拟 NAT 端到端已验收（2026-12-24）**：Linux 单机 netns 三节点拓扑（cone↔cone、cone↔sym 直连成功且停中继仍通；sym↔sym 超时保持中继且无日志风暴）见 §15。已固化为自动化用例 `docs/lab/inband-direct/e2e.sh` 并接入 `.github/workflows/inband-direct-e2e.yml`（§16），三机手工复验步骤见 `docs/lab/inband-direct/README.md`。剩余事项：真实三机（家宽/热点/云主机）手工复验、§5.4 的 `nat` 展示降级与诊断字段、以及 Phase 3 清理（移除常驻分类器、旧 RPC 与 `SendPunchPacket*`）；现有旧路径保持可用。
+7. **能力协商缺省**：对端 `feature_flag` 缺失或 `support_inband_direct=false` 视为不支持，不建立带内直连并回落中继（旧 NAT 矩阵与 `SendPunchPacket*` 已于 Phase 3 移除）。
+8. **模拟 NAT 端到端已验收（2026-12-24）**：Linux 单机 netns 三节点拓扑（cone↔cone、cone↔sym 直连成功且停中继仍通；sym↔sym 超时保持中继且无日志风暴）见 §15。已固化为自动化用例 `docs/lab/inband-direct/e2e.sh` 并接入 `.github/workflows/inband-direct-e2e.yml`（§16），三机手工复验步骤见 `docs/lab/inband-direct/README.md`。剩余事项：真实三机（家宽/热点/云主机）手工复验、§5.4 的 `nat` 展示降级与诊断字段、以及 Phase 3 清理（移除常驻分类器、旧 RPC 与 `SendPunchPacket*`）；现有旧路径保持可用。（2026-12-30 更新：Phase 3 清理、passive 场景与真实组网复验均已完成，见 §17 与 [docs/lab/inband-direct/README.md](lab/inband-direct/README.md)。）
 
 ## 15. Linux 单机 netns 模拟 NAT 端到端实测（2026-12-24）
 

@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | **Phase A/B/C 已完成并合入**：反射点 TCP 观测、`tcp.rs` 引擎、产品构建开放与 netns e2e（UDP+TCP 共 6 场景）全部通过；三机真机复验步骤已写入 lab README，待真实 NAT 环境手工复验 |
+| 文档状态 | **Phase A/B/C 已完成并合入**：反射点 TCP 观测、`tcp.rs` 引擎、产品构建开放与 netns e2e（全量 9 场景，含 TCP 与 passive）全部通过；真实组网已于 2026-12-30 验证 P2P 直连可用，lab README 保留三机手工复验步骤 |
 | 日期 | 2026-12-28 |
 | 涉及范围 | `kernel/core/src/connectivity/hole_punch/tcp.rs`、`connectivity/hole_punch/udp/{binding,runtime,rpc,server}.rs`、`listener/transport.rs`、`socket/{tcp.rs,udp/inband.rs}`、`proto/{common,peer_rpc}.proto`、`config/p2p.rs`、`docs/lab/inband-direct/` |
 | 关联文档 | `docs/inband-direct-design.md`（UDP 模板）、`docs/p2p-config-redesign.md` §2.2/§2.5/§3.4（P2 反射点 TCP 观测）、`docs/p2p-configuration.md` |

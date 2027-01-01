@@ -61,7 +61,7 @@ mode = "off"                     # off | direct | reflector | both；off = 只�
 # tcp_method = false             # 允许 TCP 打洞
 # preconnect = false             # true = 后台为所有可用对端预建连
 # fallback = true                # 直连不可用时回落中继；false 则丢弃
-# udp_port_mapping = true        # 允许 UPnP-IGD / NAT-PMP 自动端口映射
+# udp_port_mapping = true        # 允许 UPnP-IGD / NAT-PMP 自动端口映射（需构建启用 upnp；当前发布构建未启用，实际恒为 false）
 # reflector_public_ip_urls = ["https://api.example.com/ip"]   # 仅 reflector/both 可用，最多 4 个
 
 # ===== 端到端加密（默认关闭）=====

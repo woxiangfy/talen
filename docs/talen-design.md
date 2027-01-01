@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档状态 | 架构评审稿（实现核对至 2026-12-12；2026-12-17 补记入口配置双模式；2026-12-23 标注下述已变更事实） |
+| 文档状态 | 架构评审稿（实现核对至 2026-12-12；2026-12-17 补记入口配置双模式；2026-12-23 标注下述已变更事实；2027-01-01 校正直连/凭证相关描述） |
 | 日期 | 2026-12-12 |
 | 分析基线 | EasyTier 2.7.1（本仓库 vendored 基线） |
 | 目标产物 | Windows / Linux 单文件可执行程序，两个变体：full（内置本地管理界面）与 mini（无界面，仅基础状态） |
@@ -10,7 +10,7 @@
 
 > 本文只回答两个问题：整体架构长什么样、是否可行。接口契约、文件结构、依赖声明、命令行参数属于施工图，在各阶段启动时另行产出，不进入本方案。
 
-> **变更注记（2026-12-23）**：上游 secure_mode / Noise / credential 栈已于 2026-12-19 整体删除（`c5d5a30`），加密改走 `[e2e] require`（[e2e-encryption-plan.md](e2e-encryption-plan.md)）；直连准入改为节点本地接入卡（[access-cards-plan.md](access-cards-plan.md)）；控制台已新增 `events` 查询与拓扑/时间线页面（[console-p1-topology-timeline-plan.md](console-p1-topology-timeline-plan.md)）。§4 原 Noise/凭证行与 §5 的 E1 已按现状改写或标注失效；现行实现以 [protocol.md](protocol.md) 与 [core-architecture.md](core-architecture.md) 为准。
+> **变更注记（2026-12-23，2027-01-01 校正）**：上游 secure_mode / Noise / credential 栈已于 2026-12-19 整体删除（`c5d5a30`），加密改走 `[e2e] require`（[e2e-encryption-plan.md](e2e-encryption-plan.md)）；直连准入改为节点本地接入卡（[access-cards-plan.md](access-cards-plan.md)）；直连统一走 `[p2p]` 配置段与带内反射/候选交换（UDP/TCP，旧 STUN/打洞信令已随 P2P Phase 3 清理删除，见 [p2p-configuration.md](p2p-configuration.md)）；控制台已新增 `events` 查询与拓扑/时间线页面（[console-p1-topology-timeline-plan.md](console-p1-topology-timeline-plan.md)）。§4 原 Noise/凭证/STUN 行与 §5 的 E1 已按现状改写或标注失效；现行实现以 [protocol.md](protocol.md) 与 [core-architecture.md](core-architecture.md) 为准。
 
 ---
 
@@ -46,7 +46,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 - 交付两个变体，共享同一套内核与产品层：
   - **full**：单个可执行文件，双击即用，启动后可打开本机管理界面。
   - **mini**：单个可执行文件，后台运行，无界面、无管理端口、无流量曲线，只提供基础运行状态（进程存活、实例状态、本机地址、在线节点数）。
-- 两个变体的网络能力一致：TCP/UDP 组网、TUN、UDP 打洞、STUN、AES-GCM、子网代理、端口转发、ICMP 代理、ACL、凭证、日志、服务注册。
+- 两个变体的网络能力一致：TCP/UDP 组网、TUN、带内直连（UDP/TCP 打洞）、AES-GCM、端到端加密（`[e2e]`）、接入卡准入（`[access_control]`）、子网代理、端口转发、ICMP 代理、ACL、日志、服务注册。
 - 与上游 EasyTier 节点保持协议互通（同 network_name / network_secret / 加密算法 / MTU）。
 - 体积：目标 full 在 Windows / Linux 控制在 8 MB 以内（Windows 侧另含必须落盘的 wintun.dll），mini 再低约 0.7 MB。2026-12-13 在**共享 `ui` 的单次构建**下实测两变体均约 12.9 MB，**未达目标**；此后 mini 改为单独构建，量级不变，见 §11.5。
 - 代码完全自有：源码在本仓库内，可自由删改，不依赖上游发布节奏；两变体同源构建，不维护两套实现。
@@ -140,10 +140,10 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 | 内核 | 多实例 instance_name | 配置 | 低 | 保留 | 无额外依赖 |
 | 内核 | netns（Linux） | 常驻 | 低 | 不使用 | 无 feature 门控，容器场景不启用即可；彻底删代码需另立改造 |
 | 内核 | 公网 IPv6 provider | feature | 低 | 移除 | 少见 |
-| NAT | UDP 打洞（cone / symmetric） | 常驻 | 中 | 保留 | 核心价值 |
-| NAT | TCP 打洞 | feature | 低 | 可选 | `tcp-hole-punch`，无额外依赖 |
-| NAT | STUN（UDP / TCP / txt 动态） | 常驻 | 低 | 保留 | 机制必需，**默认不内置任何服务器**：启用打洞须显式配 `stun_servers` / `tcp_stun_servers`（≥2 个可解析地址），否则 NAT 判定恒为 `Unknown`、退回 relay |
-| NAT | UPnP / NAT-PMP | feature | 中 | 移除 | 拉入 hyper + xmltree + natpmp |
+| NAT | 带内直连（UDP 打洞，cone / symmetric） | 常驻 | 中 | 保留 | 核心价值；同网络反射点观测地址 + 候选交换，无需外部 STUN；`[p2p]` 配置段默认 `off` |
+| NAT | 带内直连（TCP 打洞） | feature | 低 | 保留 | `tcp-hole-punch`（产品构建已启用），`[p2p] tcp_method = true` |
+| NAT | STUN / NAT 类型分类 | — | — | 移除 | 常驻分类器与外部 STUN 查询已随 P2P Phase 3 清理删除；`stun_servers*` 仅保留解析并 WARN 忽略 |
+| NAT | UPnP / NAT-PMP | feature | 中 | 移除 | 拉入 hyper + xmltree + natpmp；产品构建不含 `upnp` 特性，`udp_port_mapping` 实际恒为 `false` |
 | 传输 | TCP / UDP | 常驻 | 低 | 保留 | 基础 |
 | 传输 | WebSocket / WSS | feature | 中 | 可选 | 需要穿 HTTP 反代时打开 |
 | 传输 | QUIC | feature | 高 | 可选 | quinn + rustls |
@@ -162,7 +162,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 | DNS | DNS resolver 转发 | feature | 中 | 移除 | 与 Magic DNS 绑定；endpoint-discovery 自身的解析不受影响 |
 | 管理 | 本地管理界面 | 项目自有 | 中 | full 保留 | 仅 full；mini 不编译呈现层 |
 | 管理 | 实例管理 + 只读状态接口（management-rpc） | feature | 低 | 两形态保留 | 仅 `talen-proto/api`；实例句柄与快照入口依赖它 |
-| 管理 | 基础状态输出（status / peers / routes / trace） | 项目自有 | 低 | 两形态保留 | mini 的唯一对外能力；full 也可用，均经本机 IPC 按需查询 |
+| 管理 | 只读查询（status / peers / routes / events / probe / trace） | 项目自有 | 低 | 两形态保留 | mini 的唯一对外能力；full 也可用，均经本机 IPC 按需查询 |
 | 管理 | management 总特性（web-client / JSON-RPC / extended-services） | feature | 高 | 移除 | 含配置服务器客户端与扩展服务 |
 | 管理 | easytier-cli | feature | 高 | 移除 | 由 `status` / `peers` / `routes` / `trace` 子命令替代 |
 | 管理 | Web 客户端（连配置服务器） | feature | 中 | 移除 | 无配置服务器 |
@@ -196,7 +196,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 | 基础状态（存活、实例状态、本机地址、在线节点数） | 有 | 有，`status` 只读查询 |
 | 对端与路由明细（延迟/丢包/收发字节/下一跳/代理网段） | 有（页面表格） | 有，`peers` / `routes` 只读查询 |
 | 到指定对端的逐跳链路与时延 | 无 | 有，`trace` 只读查询 + 逐跳探测 |
-| 网络能力（组网、代理、转发、ACL、凭证） | 相同 | 相同 |
+| 网络能力（组网、代理、转发、ACL、E2E、接入卡） | 相同 | 相同 |
 | 服务模式 | 支持 | 支持，为主用法 |
 
 约束：mini 不引入界面运行时、图表包与 `ui` 特性，因此不产生管理端口，也不存在本地管理面的鉴权问题；状态通过本地 IPC（Windows 命名管道 / Unix socket）**按需查询**，不开放监听端口，也不在空闲时写盘。
@@ -299,7 +299,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 | 组成 | 估算 |
 |---|---|
 | 内核（含 smoltcp、加密、TCP/UDP、打洞、TUN） | 3.5–4.5 MB |
-| 子网代理 + 端口转发 + ACL + 凭证 + 日志 | +0.5 MB |
+| 子网代理 + 端口转发 + ACL + 日志 | +0.5 MB |
 | 本地 HTTP 与序列化 | +0.3 MB |
 | 内嵌页面（单个 HTML） | +0.1 MB |
 | 自有外壳代码 | +0.2 MB |
@@ -317,7 +317,7 @@ v2.6.4 Windows 发布包（zip 31.1 MB）解压后共 77.9 MB：
 
 ### 8.3 功能可行性
 
-子网代理、端口转发、ACL、凭证、日志在 2.7.1 中已有完整实现，本方案只做暴露与编排，不重写；实例句柄与只读快照接口也已由 `InstanceManager` 与 `CoreInstance` 公开。唯一需要补的 §5 E1 已完成并有回归用例。
+子网代理、端口转发、ACL、日志在 2.7.1 中已有完整实现，本方案只做暴露与编排，不重写；实例句柄与只读快照接口也已由 `InstanceManager` 与 `CoreInstance` 公开。§5 的 E1（凭证存储门控解耦）已随 credential 栈删除而失效。
 
 ### 8.4 互通可行性
 
@@ -473,8 +473,8 @@ easytier-windows-x86_64/
 | 7 | 管理能力边界 | 关闭 management，保留 management-rpc；页面走回环 HTTP，产品层与内核走进程内调用 |
 | 8 | 权限模型 | Windows 创建网卡/注册服务需提权；Linux 需 CAP_NET_ADMIN；便携模式不改变权限要求 |
 | 9 | 交付变体 | 同源构建 full 与 mini；差异仅在呈现层与状态通道，用 `ui` 特性隔离 |
-| 10 | mini 状态通道 | 无界面、无监听端口；本地 IPC 按需查询 `status` / `peers` / `routes` / `trace`，空闲不写盘 |
-| 11 | 默认 STUN 服务器 | 不内置任何服务器，开箱不打洞；需显式配 `stun_servers` / `tcp_stun_servers`（≥2 个可解析地址）才启用 NAT 判定与打洞 |
+| 10 | mini 状态通道 | 无界面、无监听端口；本地 IPC 按需查询 `status` / `peers` / `routes` / `events` / `probe` / `trace`，空闲不写盘 |
+| 11 | 直连与反射 | 不内置也不依赖外部 STUN；直连由 `[p2p]` 配置段显式开启（默认 `off`），地址观测由同网络 `mode` 含 `reflector` 的公网节点经带内探测提供 |
 | 12 | 上游品牌残留 | 用户可见文本、日志、默认文件名、UA、防火墙组名一律改 talen；协议契约（`easytier.flag`、`et.net.`、TUN GUID、`easytier_version` 字段）与 LGPL 署名保留。清单见 `docs/upstream-residue.md` |
 | 13 | 入口配置双模式与日志归属 | 入口恒为 `config.toml`：顶层无 `instance` 键为单实例网络配置，有 `instance` 键为 manifest 多实例；`[console_logger]`/`[file_logger]` 只从入口读取、进程级生效，按字段优先级 CLI 显式 > 配置文件 > 默认；manifest 模式下管理页配置区只读。详见 `docs/logging-config-plan.md` |
 
@@ -502,7 +502,7 @@ easytier-windows-x86_64/
 - 状态通道改为**按需查询**：节点启动后在本机 IPC 端点（Windows `\\.\pipe\talen-<名称>`，Unix `<tmp>/talen-<名称>.sock`，0600）上提供只读快照，`status` / `peers` / `routes` / `trace` 每执行一次才采集一次，空闲时零磁盘写入。查询有 5 秒超时，节点卡住时报错而不是挂死。`--state-file` 降级为**可选导出**（给外部监控采集），不给就不写；`--no-state-file` 可压过环境变量。启用导出时，文件在**正常退出**（Ctrl-C / 实例停止）时删除，被强杀会残留，此时靠 mtime 陈旧检测兜底（超过 30 秒提示进程可能已退出）。
 - 查询失败的三种结果**互不混淆**：端点无人监听 → `not running`、退出码 0（节点不在不算命令失败）；端点存在但当前账号无权访问 → `access ... was denied`、退出码 1，并提示改用提权终端或启动节点的账号（Windows 上节点以 SYSTEM 运行时普通账号必然撞到这条，实测见部署文档第 9.2 节）；其余错误原样抛出。把权限问题并进「未运行」会让值班的人去找一个其实活着的进程，所以不做这种合并。
 - 对端集合以**路由表**为准，再按 `peer_id` 关联连接计数。只遍历连接表会把经中继到达的对端整行丢掉——实测三节点拓扑（两个叶子都不监听、只出站连中心节点）：旧实现 `peers` 只出 1 行、`status` 也报 `peers=1`，而网络里实际有 2 个对端。现在 `status` 的 `peers=` 与 `peers` 的对端行同源同口径（`peers` / `routes` 的第一行是本机，`cost=0`、`next_hop` 指向自身，与 `easytier-cli` 的 `Local` 行对应，因此不参与 `peers=` 计数），中继对端标 `direct=relay`，下一跳见 `routes` 的 `next_hop` 列（`peer_id` 等于自身即直连），中继行的 `tunnel`/`rx`/`tx` 为空是正常的：流量不落在本机连接上。
-- 「是否直连」**不用** `directly_connected_conns` 判断，改用路由判据（`next_hop == peer_id`，即 `cost=1`）。原因：内核构造该列表时排除了打洞连接（`peers/conn/peer.rs::get_directly_connections` 过滤 `is_hole_punched`），而打洞成功的路径恰恰是 `cost=1` 的一跳直连——用旧判据会把打洞成功标成 `relay`，`status` 的 `direct=` 还会显示 0，正好与「打洞是否成功」这个最常问的问题相反。内核用例 `instances_build_direct_connection_via_upnp_udp_hole_punch` 断言了打洞成功后 `route.cost == 1` 且存在 UDP 连接，可作对照。该判据抽成纯函数并有单测；**完整打洞链路未在本机复现**（本机无 STUN/NAT，两个叶子之间打不出洞，`cost` 稳定为 2），端到端仍待真实 NAT 环境验证。
+- 「是否直连」**不用** `directly_connected_conns` 判断，改用路由判据（`next_hop == peer_id`，即 `cost=1`）。原因：内核构造该列表时排除了打洞连接（`peers/conn/peer.rs::get_directly_connections` 过滤 `is_hole_punched`），而打洞成功的路径恰恰是 `cost=1` 的一跳直连——用旧判据会把打洞成功标成 `relay`，`status` 的 `direct=` 还会显示 0，正好与「打洞是否成功」这个最常问的问题相反。内核用例 `instances_build_direct_connection_via_upnp_udp_hole_punch` 断言了打洞成功后 `route.cost == 1` 且存在 UDP 连接，可作对照。该判据抽成纯函数并有单测；**完整打洞链路未在本机复现**（本机无 STUN/NAT，两个叶子之间打不出洞，`cost` 稳定为 2），端到端当时仍待真实 NAT 环境验证（后续已由带内直连 netns e2e 与真实组网验证覆盖，见 [inband-direct-design.md](inband-direct-design.md)）。
 - 日志默认落盘：控制台与滚动文件（默认配置文件同目录 `talen.log`，100 MB × 10）都输出 `info`；文件写入用行缓冲，进程运行期间即可 `Get-Content -Tail`。`--log-file-level off` 可关闭文件日志。
 - 新增 `trace <对端>`：把「到某个对端的整条链路」和「每跳要多久」分开回答。**路径**来自中心节点的全局拓扑——路由表本身答不了这个问题，因为每个对端的 `next_hop_peer_id` 都是**本机**把包交给谁，远端对端全都指向同一个第一跳，只按它倒推会把三跳路径缩成「第一跳 → 目标」；真正的中转顺序在 `global_peer_map` 里（每个节点上报自己的直连邻居与实测时延），本机已缓存且每 10–15 秒刷新，本地按内核同一套规则重算即可，**不发查询包**。重算必须复现内核的两个细节才算等价而非近似：一是 `avoid_relay_data` 节点的出边代价加 `AVOID_RELAY_COST`（内核 `normalize_edge_cost`），否则会算出穿过「不转发数据」节点的路径——菱形拓扑实测过，内核选 A 分支、未复现时选了 B；二是未测链路按 500 ms 占位（`RouteCostCalculatorImpl::calculate_cost`）。用字典序 Dijkstra on `(跳数, 时延)` 一次搜索即可等价于内核「先最少跳数、再在等跳子图上最小 cost」的两步法。**已知与内核不一致的场景**：内核 OSPF 邻接（`conn_map`，`SyncRouteInfo` 交换）与中心上报（`ReportPeers` 的 `list_peers()`）不同源，瞬态下边集可能不同；`suppressed_peer_ids` 与 foreign network 拓扑产品层拿不到；`latency_first = true` 时内核按纯延迟选路而本实现固定按跳数优先。因此输出用 `kernel_next_hop` 与 `hops[0]` 对比做自检，不一致就提示「以 `routes` 的 `next_hop` 为准」；拓扑尚未同步时退化为「只显示第一跳」并在 `source` 字段标注，不把不完整路径当完整路径。**时延**只能现测——路由表的 `path_latency` 是各段链路代价之和，而链路代价在中心节点测到时延之前会退化成每段 `500` 的占位值（实测两跳拓扑为 `501`），所以它不能当延迟读。探测走内核已有的 peer RPC 通道，负载是 `PublicIpv6AddrRpc.GetLease`：选它是因为它是**每个节点都无条件注册**的只读 RPC（注册点在路由组件，不在可选特性里）、不改任何状态，而探针只关心「有没有回包、用了多久」——远端回一个「没有租约」的错误同样是完整的一去一回。RPC 包不受 `disable_relay_data` 约束（`is_relay_data_packet` 只归类数据面包），所以**中继对端无需任何额外配置即可探测**，实测两跳对端 0% 丢包。逐跳探测的累计 RTT 就是 traceroute 语义，相邻两跳的差值即该段链路时延。上限 6 秒总预算，超出把剩余跳标 `skipped`，避免命令看起来卡死。
 - 顺带修一个**单位 bug**：`Route::path_latency` 本身就是毫秒（`peer_center` 的代价函数返回 `DirectConnectedPeerInfo::latency_ms`，上游 `easytier-cli` 也原样打印），而 `peers` / `routes` 之前又除了一次 1000，把 `501 ms` 的两跳路径显示成 `0.5 ms`——这也解释了早前「中继行延迟恒为 0.0」的现象：不是采集不到，是显示口径错了。现在两处同源（`projection::path_latency_ms`）并有单测。
